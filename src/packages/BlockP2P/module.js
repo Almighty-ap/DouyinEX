@@ -59,7 +59,7 @@ export default defineModule({
 
       const switchRow = ui.createSwitchRow({
         label: "屏蔽 P2P 上传（禁用 WebRTC）",
-        desc: "启动早期拦截 RTCPeerConnection，减少直播间后台 P2P 上行带宽占用",
+        desc: "启动早期拦截 RTCPeerConnection。目前网页端实测未发现 PCDN / P2P 上传特征，默认关闭仅作预防性开关",
         key: "blockP2P",
         onChange(enabled) {
           syncBlockP2P(ctx, enabled);
@@ -99,7 +99,7 @@ export default defineModule({
           reloadBtn.classList.add("dyex-btn-primary");
         } else {
           hint.textContent =
-            "提示：WebRTC 连接会在进房初期建立，切换此开关后刷新页面可确保完全生效。";
+            "提示：目前网页端实测未发现 PCDN / WebRTC P2P 上传特征（拉流走传统 CDN HTTP-FLV）。WebRTC 连接会在进房初期建立，切换此开关后刷新页面可确保完全生效。";
           statusText.textContent = current
             ? "当前状态：已屏蔽 WebRTC / P2P"
             : "当前状态：未屏蔽（保持页面默认）";
