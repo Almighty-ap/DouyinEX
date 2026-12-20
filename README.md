@@ -7,9 +7,9 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Tampermonkey-✔-499C3B?style=for-the-badge&logo=tampermonkey&logoColor=white" />
-  <img src="https://img.shields.io/badge/version-0.1.3-fe2c55?style=for-the-badge" />
+  <img src="https://img.shields.io/badge/version-0.2.0-fe2c55?style=for-the-badge" />
   <img src="https://img.shields.io/badge/UserScript-ES2020-fe2c55?style=for-the-badge" />
-  <img src="https://img.shields.io/badge/抖音直播-live.douyin.com-000000?style=for-the-badge&logo=tiktok&logoColor=white" />
+  <img src="https://img.shields.io/badge/抖音直播-live.douyin.com_%7C_www.douyin.com-000000?style=for-the-badge&logo=tiktok&logoColor=white" />
   <img src="https://img.shields.io/badge/License-MIT-2ea44f?style=for-the-badge" />
 </p>
 
@@ -38,12 +38,12 @@
 
 **它做了什么**：
 
-- **直播流** —— 解析直播间的 FLV / HLS 地址，按原画 / 超清 / 高清 / 标清分档复制，可丢进 PotPlayer、VLC、OBS。
-- **播放体验** —— 进房自动最高画质（自动跳过需登录的档位）、可选进房自动网页全屏或自动完全全屏（二者互斥）、全屏时自动折叠评论区、独立隐藏底部礼物栏、播放器内滚轮调音量。
-- **弹幕治理** —— 接管画面悬浮弹幕，让关键词 / 等级 / 重复 / 进场屏蔽、悬停 **+1**、悬停**收藏**与**字号 / 不透明度 / 速度 / 显示区域**调节真正生效；右侧聊天列表同步支持。
-- **循环发送** —— 多行文本按间隔循环或随机发送，可限时，发送失败自动停止。
-- **自动抢福袋** —— 自动检测直播间左上角福袋，覆盖纯发送评论、无门槛手动参与、老粉已达成粉丝团、看播时长达标等待及可选自动关注主播等免费福袋，严格跳过需付费的粉丝团/灯牌福袋。
-- **简洁模式** —— 一键收起横幅、小黄车、榜单入口，并联动抖音自己的送礼信息 / 福袋口令 / 礼物特效开关，关闭时按原值还原。
+- **直播流与画质** —— 解析 FLV / HLS 地址按档位复制，支持音频线（`seamlessSwitch`）切换、画质偏好记忆、进房自动最高画质（自动跳过需登录档位）与延迟同步刷新（`Alt+R`）。
+- **画面与播放** —— 画面缩放/平移/镜像/旋转/滤镜预设、倍速与 ±3s 回看、滚轮调音量与中央胶囊 OSD、音量放大（100%–400%）与 EQ、截帧与录制（适配 2026 WebCodecs `MediaStream`）。
+- **弹幕治理与公屏** —— 接管画面悬浮弹幕（屏蔽 / 合并 / 样式 / 尾缀 / `+1` / 收藏）；右侧公屏零侵入 Shadow DOM 悬浮操作条（滚轮透传、SVG 紧凑图标、悬停暂停滚底、黑名单与关键词屏蔽）、公屏净化与简洁净化。
+- **循环发送与快捷操作** —— 循环发送与预设列表、自定义快捷键设置、配置备份与导入导出、防休眠挂机与禁 P2P。
+- **自动抢福袋** —— 检测直播间左上角免费福袋（纯评论 / 无门槛 / 老粉粉丝团 / 看播时长达标 / 可选自动关注），严格跳过付费粉丝团与灯牌福袋，默认关闭。
+- **简洁模式与全屏体验** —— 一键收起横幅、小黄车、榜单与推广卡片，联动抖音自带开关并在关闭时按原值还原；支持进房自动网页/完全全屏、全屏自动折叠评论区与全屏 Top Layer 5-Tab 设置面板。
 
 
 ---
@@ -150,7 +150,7 @@
    ```text
    https://cdn.jsdelivr.net/gh/Almighty-ap/DouyinEX@main/dist/douyinex.user.js
    ```
-3. 打开任意直播间（`https://live.douyin.com/<房间号>`），右下角出现悬浮球即安装成功。
+3. 打开任意直播间（`https://live.douyin.com/<房间号>` 或 `www.douyin.com` 内嵌直播浮层），右下角出现悬浮球即安装成功。
 
 脚本头部带有 `@updateURL` / `@downloadURL`，指向本仓库 `main` 分支的构建产物，后续更新可直接在 Tampermonkey 里检查更新。
 
@@ -209,17 +209,12 @@ DouyinEX/
 ├── package.json
 ├── src/
 │   ├── header.txt           # UserScript 元数据（@namespace / @updateURL 等）
-│   ├── main.js              # 入口：初始化各模块
-│   ├── common/              # 设置存储、DOM 工具、GM API 适配
-│   ├── lib/                 # 纯函数：流解析、过滤规则、弹幕轨道/外观、弹幕收藏、福袋条件判定
-│   └── packages/
-│       ├── Panel/           # 悬浮球与设置面板
-│       ├── Player/          # 播放器增强与简洁模式
-│       ├── Stream/          # 直播流解析与复制
-│       ├── Chat/            # 聊天列表屏蔽、发送、循环、弹幕收藏
-│       ├── Danmaku/         # 悬浮弹幕接管层
-│       └── Lottery/         # 直播间免费福袋自动检测与参与
-├── tests/                   # node:test 单元测试（纯函数）
+│   ├── main.js              # 两阶段启动入口（document-start earlyHooks + DOM 就绪挂载）
+│   ├── core/                # 内核：模块注册表、v2 存储迁移、双域名路由、生命周期、热键、事件总线等
+│   ├── common/              # 设置适配、DOM 工具、GM API 适配
+│   ├── lib/                 # 纯函数：流解析、过滤、弹幕轨道/合并/尾缀、音频增益、截帧、画面变换、备份等
+│   └── packages/            # 30 个活跃功能模块（Panel / PlaybackControl / VideoVisual / AudioBoost / CameraCapture / ChatOverlayBar / ChatPurify / CleanPurify / StreamPro / AudioLine / SyncTimePro / Danmaku / Lottery 等）
+├── tests/                   # node:test 单元测试
 └── dist/douyinex.user.js    # 构建产物，安装用的就是它
 ```
 
@@ -253,6 +248,24 @@ node --test tests/settings.test.js
 ---
 
 ## 更新日志
+
+### v0.2.0（2026-12-20）
+
+- **架构与基础设施升级**：
+  - 引入模块化内核 `src/core/`（模块注册表与 `replaces` 取代机制、v2 分片存储无损迁移、`live.douyin.com` + `www.douyin.com` 双域名路由、房间生命周期 `roomEpoch` / `AbortController`、`earlyHooks`、Shadow DOM 安全热键与事件总线），零新增运行时依赖与零跨域权限。
+  - 升级为 **5-Tab Open Shadow DOM 设置面板**，支持全屏 Top Layer 挂载，不污染宿主样式。
+- **新增与升级功能（30 个活跃模块）**：
+  - **画面与播放**：画面增强（缩放 / 平移 / 镜像 / 旋转 / 亮度 / 对比度 / 饱和度 / 色相 / 滤镜预设）、倍速与 ±3s 回看、滚轮调音量与中央胶囊 OSD、音量放大（100%–400%）与 EQ、截帧与录制。
+  - **网络与画质**：防休眠挂机、禁 P2P、画质偏好记忆、流信息与音频线（`seamlessSwitch` 切换）、延迟同步刷新（`Alt+R`）。
+  - **弹幕与公屏**：弹幕样式与合并、弹幕尾缀、循环发言预设、零侵入公屏悬浮操作条与双作用域黑名单、公屏净化、简洁净化、禁用关闭跳转、快捷键设置、配置备份与导入导出。
+  - **存量福袋**：去脆弱化重构并默认关闭，修复与简洁模式的冲突。
+- **2026 抖音网页端适配与修复**：
+  - 适配 WebCodecs `MediaStream` 播放管线：修复录制停止或刷新页面后黑屏问题（避免误停共享视频轨道），诚实标识实时流模式与倍速回退。
+  - 改良右侧公屏悬浮操作条：支持在操作条上直接滚动鼠标滚轮透传至公屏列表以便上滑找回旧弹幕；操作条大幅瘦身（`+1` 保留文字，其余 5 项改为紧凑 SVG 图标）并贴合当前行上沿避让文字；`chatHoverScrollLock` 默认开启（已存盘为关闭的旧配置需手动开启一次）。
+  - 修复设置面板所有滑块左侧红色比例条未渲染的问题（改用 `--dyex-slider-pct` 渐变进度条 + Firefox 伪元素兼容）。
+  - 修复播放器画面滚轮调音量 OSD 红色进度填充未渲染的问题（为 `.dyex-playback-osd-bar` 与 `.dyex-playback-osd-fill` 补充 `display: block`）。
+  - 修复 `www.douyin.com` 内嵌直播浮层（如搜索页 `?live_web_rid=`）不加载的问题。
+- 版本号更新至 `0.2.0`。
 
 ### v0.1.6（2026-11-14）
 
@@ -316,6 +329,7 @@ node --test tests/settings.test.js
 
 ## 已知限制
 
+- **WebCodecs `MediaStream` 直播流限制**：抖音网页端默认使用 WebCodecs FLV Worker 输出 `MediaStream` 时，Chromium 原生不支持调整 `playbackRate` 且 `video.buffered` 为空，脚本会自动回退至 `1.0x` 并诚实提示实时流状态，不会虚报倍速或回看生效。
 - **依赖页面结构**：弹幕接管通过 React fiber 反查插件实例，简洁模式通过 `data-e2e`、自绘开关的背景色判断状态。抖音前端改版可能导致对应功能失效，脚本会在下次轮询时自动重试，但结构大改仍需跟进适配。
 - **同步时间会有短暂重连**：按钮走抖音原生刷新逻辑，点击后会短暂重新加载；它只能追到平台已下发的最新画面，无法超前于直播源本身。
 - **关闭「接管悬浮弹幕」后**，画面弹幕回到原生 canvas，此时屏蔽、+1 与收藏仅作用于右侧聊天列表，弹幕字号 / 不透明度 / 速度 / 显示区域也不再生效。
