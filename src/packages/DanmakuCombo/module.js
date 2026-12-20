@@ -354,7 +354,7 @@ function renderDanmakuComboPanel(container, ctx = {}) {
     ui.createSliderRow({
       key: "dmComboMaxScaleFont",
       label: "热度放大字号上限",
-      desc: "按对数曲线随 ×N 增长，严格封顶不超过 40px",
+      desc: "按对数曲线随 ×N 增长，上限 40px",
       min: COMBO_MAX_FONT_MIN,
       max: COMBO_MAX_FONT_MAX,
       step: 1,

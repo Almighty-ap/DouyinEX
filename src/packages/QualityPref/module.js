@@ -326,13 +326,13 @@ export default defineModule({
 
       const autoRow = ui.createSwitchRow({
         label: "进房自动应用画质",
-        desc: "自动跳过「登录即享」档位，并严格排在自动全屏之前执行",
+        desc: "自动跳过「登录即享」档位，在自动全屏之前执行",
         key: "autoQuality",
       });
 
       const prefRow = ui.createSelectRow({
         label: "偏好画质档位",
-        desc: "目标档位缺席或需登录时，按可用档位平滑降级匹配",
+        desc: "目标档位不存在或需登录时，按可用档位降级匹配",
         key: "preferredQuality",
         options: QUALITY_SELECT_OPTIONS,
       });

@@ -37,7 +37,7 @@ function renderOverlayBarPanel(container, ctx = {}) {
     container.append(
       ui.createSwitchRow({
         label: "启用公屏悬浮操作条",
-        desc: "零侵入 Shadow DOM 单实例操作条，悬停触发 +1 / 收藏 / @回复 / 复制 / 屏蔽 / 拉黑",
+        desc: "Shadow DOM 单实例操作条，悬停显示 +1 / 收藏 / @回复 / 复制 / 屏蔽 / 拉黑",
         key: "chatOverlayEnabled",
       }),
       ui.createSwitchRow({
@@ -56,7 +56,7 @@ function renderOverlayBarPanel(container, ctx = {}) {
       }),
       ui.createSwitchRow({
         label: "悬停暂停公屏自动滚底",
-        desc: "鼠标悬停右侧公屏或操作条时温和暂停自动滚底，方便挑选弹幕 +1；滚轮仍可自由上下翻看",
+        desc: "鼠标悬停右侧公屏或操作条时暂停自动滚底，方便挑选弹幕 +1；滚轮仍可上下翻看",
         key: "chatHoverScrollLock",
       }),
       ui.createDivider()

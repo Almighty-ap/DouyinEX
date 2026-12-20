@@ -67,7 +67,7 @@ const autoLotteryModule = defineModule({
         {
           key: "autoLottery",
           label: "自动抢免费福袋",
-          desc: "支持口令/无门槛/老粉/看播达标，严格跳过付费与粉丝团门槛；可与简洁模式同时开启",
+          desc: "支持口令/无门槛/老粉/看播达标，跳过付费与粉丝团门槛；可与简洁模式同时开启",
         },
         {
           key: "autoLotteryFollow",

@@ -11,6 +11,7 @@
 // @downloadURL  https://raw.githubusercontent.com/Almighty-ap/DouyinEX/main/dist/douyinex.user.js
 // @match        *://live.douyin.com/*
 // @match        *://www.douyin.com/*
+// @icon         https://www.douyin.com/favicon.ico
 // @run-at       document-start
 // @noframes
 // @grant        GM_setClipboard
@@ -3201,7 +3202,7 @@
     const gainSlider = ui.createSliderRow({
       key: "audioGainPct",
       label: "\u97F3\u91CF\u589E\u76CA",
-      desc: "100%\u2013400%\uFF08\u6700\u9AD8 +12.0 dB\uFF09\uFF0C\u7A81\u7834\u7CFB\u7EDF 100% \u97F3\u91CF\u4E0A\u9650",
+      desc: "100%\u2013400%\uFF08\u6700\u9AD8 +12.0 dB\uFF09\uFF0C\u53EF\u8D85\u8FC7\u7CFB\u7EDF 100% \u97F3\u91CF\u4E0A\u9650",
       min: GAIN_PCT_MIN,
       max: GAIN_PCT_MAX,
       step: 5,
@@ -12314,7 +12315,7 @@
       container.append(
         ui.createSwitchRow({
           label: "\u542F\u7528\u516C\u5C4F\u60AC\u6D6E\u64CD\u4F5C\u6761",
-          desc: "\u96F6\u4FB5\u5165 Shadow DOM \u5355\u5B9E\u4F8B\u64CD\u4F5C\u6761\uFF0C\u60AC\u505C\u89E6\u53D1 +1 / \u6536\u85CF / @\u56DE\u590D / \u590D\u5236 / \u5C4F\u853D / \u62C9\u9ED1",
+          desc: "Shadow DOM \u5355\u5B9E\u4F8B\u64CD\u4F5C\u6761\uFF0C\u60AC\u505C\u663E\u793A +1 / \u6536\u85CF / @\u56DE\u590D / \u590D\u5236 / \u5C4F\u853D / \u62C9\u9ED1",
           key: "chatOverlayEnabled"
         }),
         ui.createSwitchRow({
@@ -12333,7 +12334,7 @@
         }),
         ui.createSwitchRow({
           label: "\u60AC\u505C\u6682\u505C\u516C\u5C4F\u81EA\u52A8\u6EDA\u5E95",
-          desc: "\u9F20\u6807\u60AC\u505C\u53F3\u4FA7\u516C\u5C4F\u6216\u64CD\u4F5C\u6761\u65F6\u6E29\u548C\u6682\u505C\u81EA\u52A8\u6EDA\u5E95\uFF0C\u65B9\u4FBF\u6311\u9009\u5F39\u5E55 +1\uFF1B\u6EDA\u8F6E\u4ECD\u53EF\u81EA\u7531\u4E0A\u4E0B\u7FFB\u770B",
+          desc: "\u9F20\u6807\u60AC\u505C\u53F3\u4FA7\u516C\u5C4F\u6216\u64CD\u4F5C\u6761\u65F6\u6682\u505C\u81EA\u52A8\u6EDA\u5E95\uFF0C\u65B9\u4FBF\u6311\u9009\u5F39\u5E55 +1\uFF1B\u6EDA\u8F6E\u4ECD\u53EF\u4E0A\u4E0B\u7FFB\u770B",
           key: "chatHoverScrollLock"
         }),
         ui.createDivider()
@@ -12804,12 +12805,12 @@
     container.append(
       ui.createSwitchRow({
         label: "\u7CBE\u7B80\u7528\u6237\u540D\u524D\u7F00\u5FBD\u7AE0",
-        desc: "\u9690\u85CF\u8D22\u5BCC\u7B49\u7EA7 / \u7C89\u4E1D\u56E2 / \u623F\u7BA1\u7B49\u524D\u7F00\u56FE\u6807\uFF0C\u4E25\u683C\u4FDD\u7559\u6D88\u606F\u6B63\u6587\u8868\u60C5",
+        desc: "\u9690\u85CF\u8D22\u5BCC\u7B49\u7EA7 / \u7C89\u4E1D\u56E2 / \u623F\u7BA1\u7B49\u524D\u7F00\u56FE\u6807\uFF0C\u4FDD\u7559\u6D88\u606F\u6B63\u6587\u8868\u60C5",
         key: "chatStripBadges"
       }),
       ui.createSwitchRow({
         label: "\u9690\u85CF\u53F3\u4FA7\u699C\u5355\u5E76\u62C9\u9AD8\u516C\u5C4F",
-        desc: "\u9690\u85CF\u53F3\u4FA7\u9876\u90E8\u89C2\u4F17\u699C\u4E0E\u6D3B\u52A8\u6A2A\u5E45\uFF0C\u8BA9\u516C\u5C4F\u804A\u5929\u5217\u8868\u7EB5\u5411\u62C9\u6EE1",
+        desc: "\u9690\u85CF\u53F3\u4FA7\u9876\u90E8\u89C2\u4F17\u699C\u4E0E\u6D3B\u52A8\u6A2A\u5E45\uFF0C\u8BA9\u516C\u5C4F\u5217\u8868\u5360\u6EE1\u7EB5\u5411\u7A7A\u95F4",
         key: "chatExpandHeight"
       }),
       ui.createSwitchRow({
@@ -14726,12 +14727,12 @@ header [data-e2e*="unread" i],
           ui.createSwitchRow({
             key: "hideGiftEffects",
             label: "\u9690\u85CF\u793C\u7269\u7279\u6548\u4E0E\u8FDE\u51FB\u6A2A\u5E45",
-            desc: "\u4F7F\u7528 visibility:hidden \u9759\u9ED8\u9690\u85CF\uFF0C\u4FDD\u6301\u793C\u7269\u52A8\u753B\u961F\u5217\u751F\u547D\u5468\u671F\u6B63\u5E38"
+            desc: "\u7528 visibility:hidden \u9690\u85CF\uFF0C\u4E0D\u6253\u65AD\u793C\u7269\u52A8\u753B\u961F\u5217"
           }),
           ui.createSwitchRow({
             key: "hideDynamicBg",
             label: "\u9690\u85CF\u76F4\u64AD\u95F4\u52A8\u6001\u80CC\u666F",
-            desc: "\u9690\u85CF\u623F\u95F4\u6C1B\u56F4\u52A8\u6548\u4E0E\u52A8\u6001\u80CC\u666F\u5C42\uFF0C\u964D\u4F4E\u753B\u9762\u5E72\u6270\u4E0E\u6E32\u67D3\u5F00\u9500"
+            desc: "\u9690\u85CF\u623F\u95F4\u6C1B\u56F4\u52A8\u6548\u4E0E\u52A8\u6001\u80CC\u666F\u5C42\uFF0C\u51CF\u5C11\u5E72\u6270\u548C\u6E32\u67D3\u5F00\u9500"
           }),
           ui.createSwitchRow({
             key: "hidePkAndActivity",
@@ -14746,7 +14747,7 @@ header [data-e2e*="unread" i],
           ui.createSwitchRow({
             key: "dismissPassiveLoginPrompt",
             label: "\u81EA\u52A8\u5173\u95ED\u88AB\u52A8\u767B\u5F55\u63D0\u793A",
-            desc: "\u4EC5\u6E29\u548C\u5173\u95ED\u88AB\u52A8\u767B\u5F55\u5F15\u5BFC\u6D6E\u7A97/\u6A2A\u5E45\uFF0C\u7EDD\u4E0D\u89E6\u78B0\u64AD\u653E\u5668\u3001\u516C\u5C4F\u3001\u4E3B\u52A8\u767B\u5F55\u6216\u5B89\u5168\u9A8C\u8BC1\u5F39\u7A97"
+            desc: "\u4EC5\u5173\u95ED\u88AB\u52A8\u767B\u5F55\u5F15\u5BFC\u6D6E\u7A97/\u6A2A\u5E45\uFF0C\u4E0D\u52A8\u64AD\u653E\u5668\u3001\u516C\u5C4F\u3001\u4E3B\u52A8\u767B\u5F55\u6216\u5B89\u5168\u9A8C\u8BC1\u5F39\u7A97"
           })
         );
       }
@@ -15679,7 +15680,7 @@ header [data-e2e*="unread" i],
     };
     const keepShardsRow = ui.createSwitchRow({
       label: "\u91CD\u7F6E\u65F6\u4FDD\u7559\u6536\u85CF\u4E0E\u53D1\u9001\u5386\u53F2",
-      desc: "\u5F00\u542F\u540E\u4EC5\u91CD\u7F6E\u53C2\u6570\u5F00\u5173\uFF0C\u4FDD\u62A4\u5F39\u5E55\u6536\u85CF\u4E0E\u53D1\u8A00\u5386\u53F2",
+      desc: "\u5F00\u542F\u540E\u4EC5\u91CD\u7F6E\u53C2\u6570\u5F00\u5173\uFF0C\u4FDD\u7559\u5F39\u5E55\u6536\u85CF\u4E0E\u53D1\u8A00\u5386\u53F2",
       checked: keepUserShards,
       onChange: (next) => {
         keepUserShards = !!next;
@@ -17691,7 +17692,7 @@ header [data-e2e*="unread" i],
       ui.createSliderRow({
         key: "dmComboMaxScaleFont",
         label: "\u70ED\u5EA6\u653E\u5927\u5B57\u53F7\u4E0A\u9650",
-        desc: "\u6309\u5BF9\u6570\u66F2\u7EBF\u968F \xD7N \u589E\u957F\uFF0C\u4E25\u683C\u5C01\u9876\u4E0D\u8D85\u8FC7 40px",
+        desc: "\u6309\u5BF9\u6570\u66F2\u7EBF\u968F \xD7N \u589E\u957F\uFF0C\u4E0A\u9650 40px",
         min: COMBO_MAX_FONT_MIN,
         max: COMBO_MAX_FONT_MAX,
         step: 1,
@@ -18277,7 +18278,7 @@ header [data-e2e*="unread" i],
     const enableRow = ui.createSwitchRow({
       key: "tailEnabled",
       label: "\u542F\u7528\u5F39\u5E55\u5C0F\u5C3E\u5DF4",
-      desc: "\u53D1\u9001\u5F39\u5E55\u65F6\u81EA\u52A8\u62FC\u63A5\u81EA\u5B9A\u4E49\u524D\u7F00 / \u540E\u7F00\uFF08\u603B\u957F\u81EA\u52A8\u6309 50 \u5B57\u7801\u70B9\u5B89\u5168\u622A\u65AD\uFF09"
+      desc: "\u53D1\u9001\u5F39\u5E55\u65F6\u81EA\u52A8\u62FC\u63A5\u524D\u7F00 / \u540E\u7F00\uFF08\u603B\u957F\u6309 50 \u5B57\u7801\u70B9\u622A\u65AD\uFF09"
     });
     const prefixRow = ui.createInputRow({
       key: "tailPrefix",
@@ -18298,7 +18299,7 @@ header [data-e2e*="unread" i],
     const autoRow = ui.createSwitchRow({
       key: "tailApplyToAuto",
       label: "\u540C\u65F6\u4F5C\u7528\u4E8E\u81EA\u52A8\u53D1\u9001\uFF08\u5FAA\u73AF / \u573A\u63A7\uFF09",
-      desc: "\u9ED8\u8BA4\u4EC5\u5BF9\u624B\u52A8\u53D1\u9001\u751F\u6548\uFF1B+1 \u8DDF\u53D1\u4E0E\u798F\u888B\u53E3\u4EE4\u59CB\u7EC8\u8C41\u514D\uFF0C\u7EDD\u4E0D\u6539\u5199\u53E3\u4EE4"
+      desc: "\u9ED8\u8BA4\u4EC5\u5BF9\u624B\u52A8\u53D1\u9001\u751F\u6548\uFF1B+1 \u8DDF\u53D1\u4E0E\u798F\u888B\u53E3\u4EE4\u59CB\u7EC8\u8DF3\u8FC7\uFF0C\u4E0D\u6539\u5199\u53E3\u4EE4"
     });
     const previewRow = doc.createElement("div");
     previewRow.className = "dyex-row";
@@ -20111,7 +20112,7 @@ header [data-e2e*="unread" i],
         });
         const continueRow = ui.createSwitchRow({
           label: "\u81EA\u52A8\u70B9\u51FB\u300C\u7EE7\u7EED\u89C2\u770B\u300D\u5F39\u7A97",
-          desc: "\u8BED\u4E49\u8BC6\u522B\u6302\u673A\u6682\u505C\u63D0\u793A\u5E76\u81EA\u52A8\u7EED\u64AD\uFF0C\u4E25\u683C\u8DF3\u8FC7\u767B\u5F55/\u5145\u503C\u7B49\u65E0\u5173\u6309\u94AE",
+          desc: "\u8BC6\u522B\u6302\u673A\u6682\u505C\u63D0\u793A\u5E76\u81EA\u52A8\u7EED\u64AD\uFF0C\u8DF3\u8FC7\u767B\u5F55/\u5145\u503C\u7B49\u65E0\u5173\u6309\u94AE",
           key: "keepaliveClickContinue"
         });
         const resumeRow = ui.createSwitchRow({
@@ -22105,7 +22106,7 @@ header [data-e2e*="unread" i],
           {
             key: "autoLottery",
             label: "\u81EA\u52A8\u62A2\u514D\u8D39\u798F\u888B",
-            desc: "\u652F\u6301\u53E3\u4EE4/\u65E0\u95E8\u69DB/\u8001\u7C89/\u770B\u64AD\u8FBE\u6807\uFF0C\u4E25\u683C\u8DF3\u8FC7\u4ED8\u8D39\u4E0E\u7C89\u4E1D\u56E2\u95E8\u69DB\uFF1B\u53EF\u4E0E\u7B80\u6D01\u6A21\u5F0F\u540C\u65F6\u5F00\u542F"
+            desc: "\u652F\u6301\u53E3\u4EE4/\u65E0\u95E8\u69DB/\u8001\u7C89/\u770B\u64AD\u8FBE\u6807\uFF0C\u8DF3\u8FC7\u4ED8\u8D39\u4E0E\u7C89\u4E1D\u56E2\u95E8\u69DB\uFF1B\u53EF\u4E0E\u7B80\u6D01\u6A21\u5F0F\u540C\u65F6\u5F00\u542F"
           },
           {
             key: "autoLotteryFollow",
@@ -25053,12 +25054,12 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
         const ui = ctx.ui;
         const autoRow = ui.createSwitchRow({
           label: "\u8FDB\u623F\u81EA\u52A8\u5E94\u7528\u753B\u8D28",
-          desc: "\u81EA\u52A8\u8DF3\u8FC7\u300C\u767B\u5F55\u5373\u4EAB\u300D\u6863\u4F4D\uFF0C\u5E76\u4E25\u683C\u6392\u5728\u81EA\u52A8\u5168\u5C4F\u4E4B\u524D\u6267\u884C",
+          desc: "\u81EA\u52A8\u8DF3\u8FC7\u300C\u767B\u5F55\u5373\u4EAB\u300D\u6863\u4F4D\uFF0C\u5728\u81EA\u52A8\u5168\u5C4F\u4E4B\u524D\u6267\u884C",
           key: "autoQuality"
         });
         const prefRow = ui.createSelectRow({
           label: "\u504F\u597D\u753B\u8D28\u6863\u4F4D",
-          desc: "\u76EE\u6807\u6863\u4F4D\u7F3A\u5E2D\u6216\u9700\u767B\u5F55\u65F6\uFF0C\u6309\u53EF\u7528\u6863\u4F4D\u5E73\u6ED1\u964D\u7EA7\u5339\u914D",
+          desc: "\u76EE\u6807\u6863\u4F4D\u4E0D\u5B58\u5728\u6216\u9700\u767B\u5F55\u65F6\uFF0C\u6309\u53EF\u7528\u6863\u4F4D\u964D\u7EA7\u5339\u914D",
           key: "preferredQuality",
           options: QUALITY_SELECT_OPTIONS
         });

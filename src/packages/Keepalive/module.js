@@ -230,7 +230,7 @@ export default defineModule({
 
       const continueRow = ui.createSwitchRow({
         label: "自动点击「继续观看」弹窗",
-        desc: "语义识别挂机暂停提示并自动续播，严格跳过登录/充值等无关按钮",
+        desc: "识别挂机暂停提示并自动续播，跳过登录/充值等无关按钮",
         key: "keepaliveClickContinue",
       });
 

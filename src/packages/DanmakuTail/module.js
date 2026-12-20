@@ -27,7 +27,7 @@ function renderDanmakuTailPanel(container, ctx = {}) {
   const enableRow = ui.createSwitchRow({
     key: "tailEnabled",
     label: "启用弹幕小尾巴",
-    desc: "发送弹幕时自动拼接自定义前缀 / 后缀（总长自动按 50 字码点安全截断）",
+    desc: "发送弹幕时自动拼接前缀 / 后缀（总长按 50 字码点截断）",
   });
 
   const prefixRow = ui.createInputRow({
@@ -51,7 +51,7 @@ function renderDanmakuTailPanel(container, ctx = {}) {
   const autoRow = ui.createSwitchRow({
     key: "tailApplyToAuto",
     label: "同时作用于自动发送（循环 / 场控）",
-    desc: "默认仅对手动发送生效；+1 跟发与福袋口令始终豁免，绝不改写口令",
+    desc: "默认仅对手动发送生效；+1 跟发与福袋口令始终跳过，不改写口令",
   });
 
   const previewRow = doc.createElement("div");

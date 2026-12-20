@@ -9,12 +9,12 @@ function renderChatPurifyPanel(container, ctx = {}) {
   container.append(
     ui.createSwitchRow({
       label: "精简用户名前缀徽章",
-      desc: "隐藏财富等级 / 粉丝团 / 房管等前缀图标，严格保留消息正文表情",
+      desc: "隐藏财富等级 / 粉丝团 / 房管等前缀图标，保留消息正文表情",
       key: "chatStripBadges",
     }),
     ui.createSwitchRow({
       label: "隐藏右侧榜单并拉高公屏",
-      desc: "隐藏右侧顶部观众榜与活动横幅，让公屏聊天列表纵向拉满",
+      desc: "隐藏右侧顶部观众榜与活动横幅，让公屏列表占满纵向空间",
       key: "chatExpandHeight",
     }),
     ui.createSwitchRow({

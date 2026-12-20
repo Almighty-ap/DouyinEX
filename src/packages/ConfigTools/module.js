@@ -426,7 +426,7 @@ function renderBackupAndResetSection(container, ctx) {
 
   const keepShardsRow = ui.createSwitchRow({
     label: "重置时保留收藏与发送历史",
-    desc: "开启后仅重置参数开关，保护弹幕收藏与发言历史",
+    desc: "开启后仅重置参数开关，保留弹幕收藏与发言历史",
     checked: keepUserShards,
     onChange: (next) => {
       keepUserShards = !!next;

@@ -56,12 +56,12 @@ export default defineModule({
         ui.createSwitchRow({
           key: "hideGiftEffects",
           label: "隐藏礼物特效与连击横幅",
-          desc: "使用 visibility:hidden 静默隐藏，保持礼物动画队列生命周期正常",
+          desc: "用 visibility:hidden 隐藏，不打断礼物动画队列",
         }),
         ui.createSwitchRow({
           key: "hideDynamicBg",
           label: "隐藏直播间动态背景",
-          desc: "隐藏房间氛围动效与动态背景层，降低画面干扰与渲染开销",
+          desc: "隐藏房间氛围动效与动态背景层，减少干扰和渲染开销",
         }),
         ui.createSwitchRow({
           key: "hidePkAndActivity",
@@ -76,7 +76,7 @@ export default defineModule({
         ui.createSwitchRow({
           key: "dismissPassiveLoginPrompt",
           label: "自动关闭被动登录提示",
-          desc: "仅温和关闭被动登录引导浮窗/横幅，绝不触碰播放器、公屏、主动登录或安全验证弹窗",
+          desc: "仅关闭被动登录引导浮窗/横幅，不动播放器、公屏、主动登录或安全验证弹窗",
         })
       );
     },

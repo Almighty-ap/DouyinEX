@@ -137,7 +137,7 @@ function renderAudioBoostPanel(container, ctx) {
   const gainSlider = ui.createSliderRow({
     key: "audioGainPct",
     label: "音量增益",
-    desc: "100%–400%（最高 +12.0 dB），突破系统 100% 音量上限",
+    desc: "100%–400%（最高 +12.0 dB），可超过系统 100% 音量上限",
     min: GAIN_PCT_MIN,
     max: GAIN_PCT_MAX,
     step: 5,

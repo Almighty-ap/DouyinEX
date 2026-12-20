@@ -11,6 +11,7 @@
 // @downloadURL  https://raw.githubusercontent.com/Almighty-ap/DouyinEX/main/dist/douyinex.user.js
 // @match        *://live.douyin.com/*
 // @match        *://www.douyin.com/*
+// @icon         https://www.douyin.com/favicon.ico
 // @run-at       document-start
 // @noframes
 // @grant        GM_setClipboard
