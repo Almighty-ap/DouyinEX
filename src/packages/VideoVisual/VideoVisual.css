@@ -1,0 +1,69 @@
+/* DouyinEX v0.2.0 — VideoVisual Light DOM Styles
+ * Strictly scoped to tagged media surface / isolated media wrapper & OSD pill.
+ * NEVER touches #dyex-dm-layer, .CanvasDanmakuPlugin, #DanmakuLayout, or controls.
+ */
+
+[data-dyex-vv-wrap="1"] {
+  overflow: hidden !important;
+}
+
+[data-dyex-vv-wrap="1"][data-dyex-vv-fit="cinema"] {
+  background-color: #000000 !important;
+}
+
+[data-dyex-vv-surface="1"][data-dyex-vv-fit="default"] {
+  object-fit: contain !important;
+}
+
+[data-dyex-vv-surface="1"][data-dyex-vv-fit="cover"],
+[data-dyex-vv-surface="1"][data-dyex-vv-fit="cinema"] {
+  width: 100% !important;
+  height: 100% !important;
+  object-fit: cover !important;
+}
+
+[data-dyex-vv-surface="1"][data-dyex-vv-fit="fill"] {
+  width: 100% !important;
+  height: 100% !important;
+  object-fit: fill !important;
+}
+
+.dyex-vv-can-pan [data-dyex-vv-surface="1"] {
+  cursor: grab !important;
+}
+
+.dyex-vv-panning,
+.dyex-vv-panning * {
+  cursor: grabbing !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+
+#dyex-vv-osd {
+  position: absolute;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%) translateY(-4px);
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(16, 16, 22, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #f8fafc;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  letter-spacing: 0.2px;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 2147482000;
+  opacity: 0;
+  transition: opacity 0.16s ease, transform 0.16s ease;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.42);
+}
+
+#dyex-vv-osd.is-show {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}

@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import {
   extractBarrage,
   getLaneCount,
-  createLaneAllocator,
   DM_AREAS,
   DM_AREA_DEFAULT,
   resolveArea,
@@ -17,9 +16,12 @@ import {
   clampSpeedMs,
   pickLane,
   clampActionsOffset,
+  resolveDanmakuStyle,
+  createDanmakuHoverController,
   OVERLAP_WAIT_MS,
   OVERLAP_DROP_MS,
 } from "../src/lib/barrage.js";
+import { createDanmakuBridge } from "../src/core/danmakuBridge.js";
 
 test("extractBarrage 拼接文字、识别图片与自己发的弹幕", () => {
   const b = extractBarrage({
@@ -181,30 +183,120 @@ test("clampActionsOffset：下方放不下时翻到文字上方，两边都放�
   assert.deepEqual(topLane, { dx: 0, dy: 0 });
 });
 
-test("同一时刻多条弹幕占用不同轨道，轨道满则放不下", () => {
-  const a = createLaneAllocator({ laneCount: 2 });
-  const p = { now: 0, screenW: 1000, width: 100, duration: 10000 };
-  assert.equal(a.place(p), 0);
-  assert.equal(a.place(p), 1);
-  assert.equal(a.place(p), -1);
+test("BUG-9：MAX_ITEMS 裁切当前悬停弹幕时调用 cancelLeave 并清空状态，不误伤新悬停目标", () => {
+  const timers = new Map();
+  let nextTid = 1;
+  const released = [];
+  const entered = [];
+  const layer = { id: "dyex-dm-layer" };
+  const oldest = { id: "dm-1", isConnected: true };
+  const newer = { id: "dm-2", isConnected: true };
+
+  const ctrl = createDanmakuHoverController({
+    graceMs: 180,
+    isConnected: (el) => !!el?.isConnected,
+    isPointerOver: (el) => el === newer,
+    isFocused: () => true,
+    onEnter: (el) => entered.push(el.id),
+    onRelease: (el) => released.push(el.id),
+    setTimer: (fn) => {
+      const id = nextTid++;
+      timers.set(id, fn);
+      return id;
+    },
+    clearTimer: (id) => {
+      timers.delete(id);
+    },
+  });
+
+  // 1. 悬停 oldest 并滑出，挂起宽限定时器
+  ctrl.begin(layer, oldest);
+  assert.equal(ctrl.getHoverEl(), oldest);
+  ctrl.scheduleEnd(layer, oldest);
+  assert.equal(ctrl.hasPendingLeave(), true);
+  assert.equal(timers.size, 1);
+
+  // 2. MAX_ITEMS 满屏裁切 oldest：必须取消宽限定时器并释放悬停态
+  assert.equal(ctrl.beforeRemove(layer, oldest), true);
+  assert.equal(ctrl.hasPendingLeave(), false);
+  assert.equal(timers.size, 0);
+  assert.equal(ctrl.getHoverEl(), null);
+  assert.deepEqual(released, ["dm-1"]);
+
+  // 3. 用户立即悬停新弹幕 newer：由于旧定时器已取消，新悬停态稳定保持
+  ctrl.begin(layer, newer);
+  assert.equal(ctrl.getHoverEl(), newer);
+  assert.deepEqual(entered, ["dm-1", "dm-2"]);
+  for (const fn of timers.values()) fn();
+  assert.equal(ctrl.getHoverEl(), newer);
 });
 
-test("尾部进入屏幕并留出间隙后，同一轨道才能放下一条", () => {
-  const a = createLaneAllocator({ laneCount: 1, gap: 30 });
-  const base = { screenW: 1000, width: 100, duration: 10000 };
-  assert.equal(a.place({ ...base, now: 0 }), 0);
-  // v = (1000+100)/10000 = 0.11 px/ms，尾部进入屏幕并留间隙需 (100+30)/0.11 ≈ 1182ms
-  assert.equal(a.place({ ...base, now: 1100 }), -1);
-  assert.equal(a.place({ ...base, now: 1200 }), 0);
+test("Keepalive 安全：dropStale 通过注入的 isRealDocumentFocused 判定真实焦点", () => {
+  let realFocused = true;
+  const layer = { id: "dyex-dm-layer" };
+  const item = { id: "dm-hover", isConnected: true };
+  let releasedCount = 0;
+
+  const ctrl = createDanmakuHoverController({
+    isConnected: (el) => !!el?.isConnected,
+    isPointerOver: () => true,
+    isFocused: () => realFocused,
+    onRelease: () => {
+      releasedCount += 1;
+    },
+  });
+
+  ctrl.begin(layer, item);
+  assert.equal(ctrl.dropStale(layer), false);
+  assert.equal(ctrl.getHoverEl(), item);
+
+  // 窗口真实失焦（即使 Keepalive 伪造了 document.hasFocus() === true，isRealDocumentFocused() 仍为 false）
+  realFocused = false;
+  assert.equal(ctrl.dropStale(layer), true);
+  assert.equal(ctrl.getHoverEl(), null);
+  assert.equal(releasedCount, 1);
 });
 
-test("后一条更长（更快）时，要等到不会追尾才放入", () => {
-  const a = createLaneAllocator({ laneCount: 1, gap: 30 });
-  assert.equal(a.place({ now: 0, screenW: 1000, width: 100, duration: 10000 }), 0);
-  // 长弹幕 v=(1000+800)/10000=0.18 > 0.11：条件 1 在约 1182ms 满足，
-  // 但条件 2 要求更晚：10000 - 970/0.18 ≈ 4611ms
-  const long = { screenW: 1000, width: 800, duration: 10000 };
-  assert.equal(a.place({ ...long, now: 1200 }), -1);
-  assert.equal(a.place({ ...long, now: 4500 }), -1);
-  assert.equal(a.place({ ...long, now: 4700 }), 0);
+test("resolveDanmakuStyle 与 danmakuBridge：样式覆写与 suppress/consume 预处理协同", () => {
+  const bridge = createDanmakuBridge();
+  bridge.registerStyleOverride({
+    fontSize: 28,
+    opacity: 90,
+    monoColor: "#00ff88",
+    strokeWidth: 2,
+    strokeColor: "#000",
+    area: "top",
+    stripBackground: true,
+  });
+
+  const baseStyle = {
+    fontSize: 20,
+    opacity: 0.8,
+    speedMs: 14400,
+    fallbackPps: 240,
+    area: null,
+    areaStart: 0,
+    areaEnd: 0.5,
+    color: "#fe2c55",
+    stripBackground: false,
+  };
+  const merged = bridge.getStyleOverrides(baseStyle, { item: { text: "测试" } });
+  const resolved = resolveDanmakuStyle(baseStyle, merged);
+
+  assert.equal(resolved.fontSize, 28);
+  assert.equal(resolved.opacity, 0.9);
+  assert.equal(resolved.color, "#00ff88");
+  assert.equal(resolved.areaStart, 0);
+  assert.equal(resolved.areaEnd, 0.25);
+  assert.equal(resolved.stripBackground, true);
+  assert.ok(resolved.textShadow.includes("2px 2px 0 #000"));
+
+  // 无描边开关支持
+  const noStroke = resolveDanmakuStyle(baseStyle, { stroke: false });
+  assert.equal(noStroke.textShadow, "none");
+
+  // 预处理器支持 { suppress: true } 与 { action: "consume" }
+  bridge.registerPreprocessor((it) => (it.text === "combo" ? { ...it, suppress: true } : it));
+  const preSuppress = bridge.runPreprocessors({ text: "combo" });
+  assert.equal(preSuppress.item.suppress, true);
 });

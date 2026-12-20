@@ -1,27 +1,62 @@
-import { getSettings, setSetting } from "../../common/settings.js";
-import { pushHistory } from "../../lib/history.js";
+import { storage, STORAGE_KEYS } from "../../core/storage.js";
+import { normalizeHistory, pushHistory } from "../../lib/history.js";
 
 /**
- * 「我发送过的弹幕」历史：持久化在 settings.chatHistory，供输入框上下键调取。
- * 清洗与上限逻辑在 src/lib/history.js，本模块只负责读写 settings。
+ * 「我发送过的弹幕」历史（F040，容量支持最高 200 条，分片键 `dyex:history`）：
+ * 清洗与上限逻辑在 src/lib/history.js，本模块负责读写 `dyex:history` 分片与脚本自发标记。
  */
 
-// 脚本自己发送（+1 / 收藏发送 / 循环发送）时置位：那条清空不算「用户手动发送」，
-// 是否入库由 sendChat 自己决定（循环发送不入库）。
+export const HISTORY_CAPACITY_MIN = 10;
+export const HISTORY_CAPACITY_MAX = 200;
+
 let selfSendAt = 0;
 
-export function markSelfSend() {
-  selfSendAt = Date.now();
+function resolveStorage(storeOrCtx) {
+  if (!storeOrCtx) return storage;
+  if (typeof storeOrCtx.getShard === "function") return storeOrCtx;
+  if (storeOrCtx.storage && typeof storeOrCtx.storage.getShard === "function") {
+    return storeOrCtx.storage;
+  }
+  return storage;
 }
 
-export function isSelfSendRecent(ms = 2000) {
-  return Date.now() - selfSendAt < ms;
+export function markSelfSend(now = Date.now()) {
+  selfSendAt = now;
 }
 
-export function recordSent(text) {
-  const cur = getSettings().chatHistory;
-  const next = pushHistory(cur, text);
+export function isSelfSendRecent(ms = 2000, now = Date.now()) {
+  return now - selfSendAt < ms;
+}
+
+export function resetSelfSendForTest() {
+  selfSendAt = 0;
+}
+
+export function getHistoryLimit(storeOrCtx) {
+  const store = resolveStorage(storeOrCtx);
+  const raw = Number(store.getSettings?.().chatHistoryMax);
+  if (!Number.isFinite(raw) || raw <= 0) return HISTORY_CAPACITY_MAX;
+  return Math.min(HISTORY_CAPACITY_MAX, Math.max(HISTORY_CAPACITY_MIN, Math.round(raw)));
+}
+
+export function getChatHistory(storeOrCtx) {
+  const store = resolveStorage(storeOrCtx);
+  const limit = getHistoryLimit(store);
+  const raw = store.getShard(STORAGE_KEYS.HISTORY, []);
+  return normalizeHistory(raw, limit);
+}
+
+export function recordSent(text, storeOrCtx) {
+  const store = resolveStorage(storeOrCtx);
+  const limit = getHistoryLimit(store);
+  const cur = getChatHistory(store);
+  const next = pushHistory(cur, text, limit);
   if (next.length === cur.length && next.every((v, i) => v === cur[i])) return false;
-  setSetting("chatHistory", next);
+  store.setShard(STORAGE_KEYS.HISTORY, next);
   return true;
+}
+
+export function clearChatHistory(storeOrCtx) {
+  const store = resolveStorage(storeOrCtx);
+  store.setShard(STORAGE_KEYS.HISTORY, []);
 }

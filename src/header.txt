@@ -10,10 +10,14 @@
 // @updateURL    https://raw.githubusercontent.com/Almighty-ap/DouyinEX/main/dist/douyinex.user.js
 // @downloadURL  https://raw.githubusercontent.com/Almighty-ap/DouyinEX/main/dist/douyinex.user.js
 // @match        *://live.douyin.com/*
-// @run-at       document-idle
+// @match        *://www.douyin.com/*
+// @run-at       document-start
+// @noframes
 // @grant        GM_setClipboard
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_addValueChangeListener
 // @grant        GM_registerMenuCommand
+// @grant        window.onurlchange
 // @grant        unsafeWindow
 // ==/UserScript==

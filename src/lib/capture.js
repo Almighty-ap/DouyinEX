@@ -1,0 +1,1046 @@
+/**
+ * 截图与原生 MediaRecorder 短视频录制纯函数库（零 DOM / GM / CSS 依赖，纯 Node 可测）。
+ *
+ * 提供：
+ * - 文件名清洗与时间戳构造（防 Windows 非法字符 / 保留设备名 / 截断断字）
+ * - 截图格式归一化与 Blob 空白帧检测（兼容 WebGL `preserveDrawingBuffer: false` 兜底判定）
+ * - `getDisplayMedia` 兜底裁剪矩形映射与越界钳位
+ * - `MediaRecorder` MIME 优先级探测
+ * - 录制时长硬上限钳位（<= 300s 防 OOM）
+ * - 安全轨道获取与停轨守卫（WebCodecs `video.srcObject` 强制 clone / 离屏画布兜底，严禁 stop 宿主直播轨或 AudioBoost 共享轨）
+ * - 视频轨 + 音频轨（含 F031 `AudioBoost` 增强音频流）合并规划与 WASM 画布无声告警判定
+ */
+
+export const RECORD_MIN_SECONDS = 10;
+export const RECORD_MAX_SECONDS = 300;
+export const RECORD_DEFAULT_SECONDS = 60;
+
+export const CAPTURE_FORMATS = Object.freeze({
+  png: Object.freeze({
+    format: "png",
+    mime: "image/png",
+    ext: "png",
+    quality: undefined,
+    label: "PNG（无损）",
+  }),
+  jpeg: Object.freeze({
+    format: "jpeg",
+    mime: "image/jpeg",
+    ext: "jpg",
+    quality: 0.92,
+    label: "JPEG（高画质）",
+  }),
+  webp: Object.freeze({
+    format: "webp",
+    mime: "image/webp",
+    ext: "webp",
+    quality: 0.92,
+    label: "WebP（均衡）",
+  }),
+});
+
+export const PREFERRED_RECORD_MIME_TYPES = Object.freeze([
+  "video/webm;codecs=vp9,opus",
+  "video/webm;codecs=vp8,opus",
+  "video/webm",
+]);
+
+export const VIDEO_ONLY_RECORD_MIME_TYPES = Object.freeze([
+  "video/webm;codecs=vp9",
+  "video/webm;codecs=vp8",
+  "video/webm",
+]);
+
+const WINDOWS_RESERVED_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+const ILLEGAL_FILENAME_CHARS_RE = /[<>:"/\\|?*]+/g;
+const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]+/g;
+
+function pad2(n) {
+  return String(Math.floor(Math.abs(n))).padStart(2, "0");
+}
+
+function isFinitePositive(n) {
+  return typeof n === "number" && Number.isFinite(n) && n > 0;
+}
+
+/** 归一化截图格式（"png" | "jpeg" | "webp"，兼容 "jpg" 别名，非法回退 "png"） */
+export function normalizeCaptureFormat(format) {
+  if (typeof format !== "string") return "png";
+  const key = format.trim().toLowerCase();
+  if (key === "jpg" || key === "jpeg") return "jpeg";
+  if (key === "webp") return "webp";
+  return "png";
+}
+
+/** 获取截图格式完整规格 */
+export function getCaptureFormatSpec(format) {
+  const key = normalizeCaptureFormat(format);
+  return CAPTURE_FORMATS[key];
+}
+
+/** 录制最大时长硬钳位：保证整数且严格落在 [10, 300] 秒（5 分钟 OOM 防护红线） */
+export function clampRecordMaxSeconds(value) {
+  if (value === null || value === undefined || value === "") {
+    return RECORD_DEFAULT_SECONDS;
+  }
+  const n = Number(value);
+  if (!Number.isFinite(n)) return RECORD_DEFAULT_SECONDS;
+  const rounded = Math.round(n);
+  if (rounded < RECORD_MIN_SECONDS) return RECORD_MIN_SECONDS;
+  if (rounded > RECORD_MAX_SECONDS) return RECORD_MAX_SECONDS;
+  return rounded;
+}
+
+/** 格式化录制时长为 MM:SS */
+export function formatDuration(seconds) {
+  const safe = Number.isFinite(Number(seconds)) ? Math.max(0, Math.floor(Number(seconds))) : 0;
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${pad2(mins)}:${pad2(secs)}`;
+}
+
+/** 格式化字节数为人类可读文本 */
+export function formatByteSize(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return "0 B";
+  if (n < 1024) return `${Math.round(n)} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** 格式化本地时间戳为 YYYYMMDD_HHmmss */
+export function formatCaptureTimestamp(dateInput = new Date()) {
+  let d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  if (Number.isNaN(d.getTime())) {
+    d = new Date();
+  }
+  const yyyy = String(d.getFullYear()).padStart(4, "0");
+  const mm = pad2(d.getMonth() + 1);
+  const dd = pad2(d.getDate());
+  const hh = pad2(d.getHours());
+  const mi = pad2(d.getMinutes());
+  const ss = pad2(d.getSeconds());
+  return `${yyyy}${mm}${dd}_${hh}${mi}${ss}`;
+}
+
+/**
+ * 清洗文件名片段：
+ * - 移除控制字符，替换 Windows/POSIX 非法路径字符（<>:"/\|?*）
+ * - 压缩多余空白/下划线，剥离首尾句点与空格（Windows 禁止尾部句点）
+ * - 规避 Windows 保留设备名（CON/PRN/AUX/NUL/COM1-9/LPT1-9）
+ * - 按 Unicode 码点安全截断，避免拆断 emoji 代理对
+ */
+export function sanitizeFilenamePart(raw, { maxLength = 40, fallback = "live" } = {}) {
+  const limit = Number.isFinite(Number(maxLength)) && Number(maxLength) > 0
+    ? Math.floor(Number(maxLength))
+    : 40;
+
+  let text = raw === null || raw === undefined ? "" : String(raw);
+  text = text
+    .replace(CONTROL_CHARS_RE, "")
+    .replace(ILLEGAL_FILENAME_CHARS_RE, "_")
+    .replace(/\s+/g, "_")
+    .replace(/_+/g, "_")
+    .replace(/^[._\s]+|[._\s]+$/g, "");
+
+  if (text) {
+    const chars = Array.from(text);
+    if (chars.length > limit) {
+      text = chars.slice(0, limit).join("").replace(/[._\s]+$/g, "");
+    }
+  }
+
+  if (!text) return fallback;
+
+  if (WINDOWS_RESERVED_RE.test(text)) {
+    const prefixed = `_${text}`;
+    return Array.from(prefixed).slice(0, limit).join("");
+  }
+
+  return text;
+}
+
+/**
+ * 构造导出文件名：
+ * - 标准格式：`DouyinEX_<webRid>_<YYYYMMDD_HHmmss>.<ext>`
+ * - 可选拼接清洗截断后的 `roomTitle`：`DouyinEX_<webRid>_<roomTitle>_<YYYYMMDD_HHmmss>.<ext>`
+ */
+export function buildCaptureFilename({
+  prefix = "DouyinEX",
+  webRid = "",
+  roomTitle = "",
+  ext = "png",
+  date = new Date(),
+  maxWebRidLength = 32,
+  maxTitleLength = 32,
+} = {}) {
+  const safePrefix = sanitizeFilenamePart(prefix, { maxLength: 24, fallback: "DouyinEX" });
+  const safeRid = sanitizeFilenamePart(webRid, { maxLength: maxWebRidLength, fallback: "live" });
+  const safeTitle =
+    roomTitle && String(roomTitle).trim()
+      ? sanitizeFilenamePart(roomTitle, { maxLength: maxTitleLength, fallback: "" })
+      : "";
+  const ts = formatCaptureTimestamp(date);
+  const safeExt =
+    String(ext || "png")
+      .trim()
+      .toLowerCase()
+      .replace(/^\.+/, "")
+      .replace(/[^a-z0-9]/g, "") || "png";
+
+  const parts = [safePrefix, safeRid];
+  if (safeTitle && safeTitle !== safeRid) {
+    parts.push(safeTitle);
+  }
+  parts.push(ts);
+
+  return `${parts.join("_")}.${safeExt}`;
+}
+
+/**
+ * 按优先级选择当前浏览器支持的 `MediaRecorder` WebM MIME 类型。
+ * - 含音轨默认优先级：`video/webm;codecs=vp9,opus` → `video/webm;codecs=vp8,opus` → `video/webm`
+ * - 无音轨（纯画面）优先：`video/webm;codecs=vp9` → `video/webm;codecs=vp8` → `video/webm`
+ * - 全部不可判定或无匹配时返回 `""`（由浏览器使用默认编码器）。
+ */
+export function selectRecordingMimeType(
+  isTypeSupported,
+  { hasAudio = true, candidates = null } = {}
+) {
+  if (typeof isTypeSupported !== "function") return "";
+
+  const list = Array.isArray(candidates) && candidates.length > 0
+    ? candidates
+    : hasAudio
+      ? PREFERRED_RECORD_MIME_TYPES
+      : [...VIDEO_ONLY_RECORD_MIME_TYPES, ...PREFERRED_RECORD_MIME_TYPES];
+
+  const seen = new Set();
+  for (const mime of list) {
+    if (typeof mime !== "string" || !mime || seen.has(mime)) continue;
+    seen.add(mime);
+    try {
+      if (isTypeSupported(mime)) return mime;
+    } catch {}
+  }
+  return "";
+}
+
+export const SURFACE_MODE_LABELS = Object.freeze({
+  mediastream: "WebCodecs 实时流 (MediaStream)",
+  mse: "MSE 视频",
+  "wasm-canvas": "WASM 软解画布",
+  unknown: "视频画面",
+});
+
+const VALID_STREAM_MODES = new Set(["mediastream", "mse", "wasm-canvas", "unknown"]);
+
+/**
+ * 将 `streamMode` 或 `resolveSurfaceInfo` / `getMediaSurface` 结果格式化为准确的中文表面诊断标签。
+ */
+export function formatSurfaceModeLabel(streamModeOrSurface) {
+  let mode = "unknown";
+  if (typeof streamModeOrSurface === "string") {
+    mode = streamModeOrSurface;
+  } else if (streamModeOrSurface && typeof streamModeOrSurface === "object") {
+    if (typeof streamModeOrSurface.streamMode === "string" && VALID_STREAM_MODES.has(streamModeOrSurface.streamMode)) {
+      mode = streamModeOrSurface.streamMode;
+    } else if (
+      streamModeOrSurface.isCanvas ||
+      streamModeOrSurface.mode === "canvas" ||
+      streamModeOrSurface.renderMode === "wasm-canvas"
+    ) {
+      mode = "wasm-canvas";
+    } else if (
+      Boolean(streamModeOrSurface.video?.srcObject) ||
+      Boolean(streamModeOrSurface.element?.srcObject)
+    ) {
+      mode = "mediastream";
+    } else if (streamModeOrSurface.mode === "video") {
+      mode = "mse";
+    }
+  }
+  return SURFACE_MODE_LABELS[mode] || SURFACE_MODE_LABELS.unknown;
+}
+
+/**
+ * 规范化 `ctx.player.getMediaSurface()` 返回结果，同时兼容 `streamMode`、`mode: "canvas"` 与 `renderMode: "wasm-canvas"`。
+ */
+export function resolveSurfaceInfo(surface) {
+  if (!surface || typeof surface !== "object" || !surface.element) {
+    return {
+      element: null,
+      video: surface?.video || null,
+      canvas: surface?.canvas || null,
+      mode: "none",
+      renderMode: "none",
+      streamMode: "unknown",
+      surfaceLabel: SURFACE_MODE_LABELS.unknown,
+      isCanvas: false,
+      width: 0,
+      height: 0,
+      ready: false,
+    };
+  }
+
+  const el = surface.element;
+  const tag = typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
+  const isCanvas =
+    surface.mode === "canvas" ||
+    surface.renderMode === "wasm-canvas" ||
+    surface.renderMode === "canvas" ||
+    surface.streamMode === "wasm-canvas" ||
+    tag === "CANVAS";
+
+  const videoEl = surface.video || (!isCanvas ? el : null);
+
+  const width = isCanvas
+    ? Math.max(0, Math.round(Number(el.width) || 0))
+    : Math.max(0, Math.round(Number(el.videoWidth) || 0));
+  const height = isCanvas
+    ? Math.max(0, Math.round(Number(el.height) || 0))
+    : Math.max(0, Math.round(Number(el.videoHeight) || 0));
+
+  let streamMode = "unknown";
+  if (isCanvas) {
+    streamMode = "wasm-canvas";
+  } else if (Boolean(videoEl?.srcObject) || surface.streamMode === "mediastream") {
+    streamMode = "mediastream";
+  } else if (typeof surface.streamMode === "string" && VALID_STREAM_MODES.has(surface.streamMode)) {
+    streamMode = surface.streamMode;
+  } else if (
+    (width > 0 && height > 0) ||
+    Boolean(videoEl?.src) ||
+    Boolean(videoEl?.currentSrc) ||
+    (videoEl?.readyState || 0) > 0 ||
+    (Number(videoEl?.buffered?.length) || 0) > 0
+  ) {
+    streamMode = "mse";
+  }
+
+  return {
+    element: el,
+    video: videoEl,
+    canvas: surface.canvas || (isCanvas ? el : null),
+    mode: isCanvas ? "canvas" : "video",
+    renderMode: isCanvas ? "wasm-canvas" : "video",
+    streamMode,
+    surfaceLabel: formatSurfaceModeLabel(streamMode),
+    isCanvas,
+    width,
+    height,
+    ready: width > 0 && height > 0,
+  };
+}
+
+/**
+ * 判定采样像素缓冲区（RGBA 扁平数组）是否为空白/纯黑未保留的 WebGL 帧。
+ */
+export function isPixelSampleBlank(rgbaData, { treatOpaqueBlackAsBlank = true } = {}) {
+  if (!rgbaData || typeof rgbaData.length !== "number" || rgbaData.length < 4) {
+    return true;
+  }
+  const len = rgbaData.length - (rgbaData.length % 4);
+  for (let i = 0; i < len; i += 4) {
+    const a = rgbaData[i + 3];
+    if (a === 0) continue;
+    if (!treatOpaqueBlackAsBlank) return false;
+    if (rgbaData[i] > 2 || rgbaData[i + 1] > 2 || rgbaData[i + 2] > 2) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * 计算 `getDisplayMedia({ video: { preferCurrentTab: true } })` 捕获帧中，
+ * 目标媒体元素对应的像素裁剪区域，严格钳位在 `[0, frameWidth] × [0, frameHeight]` 内。
+ */
+export function computeDisplayCaptureCropRect(
+  elementRect,
+  viewport,
+  frameSize,
+  { devicePixelRatio = 1 } = {}
+) {
+  const frameW = Math.floor(Number(frameSize?.width) || 0);
+  const frameH = Math.floor(Number(frameSize?.height) || 0);
+  if (frameW <= 0 || frameH <= 0) return null;
+
+  const fullFrameFallback = () => ({
+    x: 0,
+    y: 0,
+    width: frameW,
+    height: frameH,
+    scaleX: 1,
+    scaleY: 1,
+    clamped: true,
+    fallbackFullFrame: true,
+  });
+
+  if (!elementRect || typeof elementRect !== "object") {
+    return fullFrameFallback();
+  }
+
+  const rectLeft = Number(elementRect.left);
+  const rectTop = Number(elementRect.top);
+  const rectW = Number(elementRect.width);
+  const rectH = Number(elementRect.height);
+
+  if (
+    !Number.isFinite(rectLeft) ||
+    !Number.isFinite(rectTop) ||
+    !isFinitePositive(rectW) ||
+    !isFinitePositive(rectH)
+  ) {
+    return fullFrameFallback();
+  }
+
+  const dpr = isFinitePositive(Number(devicePixelRatio)) ? Number(devicePixelRatio) : 1;
+  const vpW = Number(viewport?.width);
+  const vpH = Number(viewport?.height);
+
+  const scaleX = isFinitePositive(vpW) ? frameW / vpW : dpr;
+  const scaleY = isFinitePositive(vpH) ? frameH / vpH : dpr;
+
+  const rawX1 = Math.round(rectLeft * scaleX);
+  const rawY1 = Math.round(rectTop * scaleY);
+  const rawX2 = Math.round((rectLeft + rectW) * scaleX);
+  const rawY2 = Math.round((rectTop + rectH) * scaleY);
+
+  const x1 = Math.max(0, Math.min(frameW, rawX1));
+  const y1 = Math.max(0, Math.min(frameH, rawY1));
+  const x2 = Math.max(0, Math.min(frameW, rawX2));
+  const y2 = Math.max(0, Math.min(frameH, rawY2));
+
+  const width = x2 - x1;
+  const height = y2 - y1;
+
+  if (width < 1 || height < 1) {
+    return fullFrameFallback();
+  }
+
+  const clamped = x1 !== rawX1 || y1 !== rawY1 || x2 !== rawX2 || y2 !== rawY2;
+  return {
+    x: x1,
+    y: y1,
+    width,
+    height,
+    scaleX,
+    scaleY,
+    clamped,
+    fallbackFullFrame: false,
+  };
+}
+
+function isLiveTrack(track) {
+  if (!track || typeof track !== "object") return false;
+  if (typeof track.readyState === "string" && track.readyState === "ended") return false;
+  return true;
+}
+
+function isMediaStreamLike(obj) {
+  if (!obj || typeof obj !== "object") return false;
+  return (
+    typeof obj.getTracks === "function" ||
+    typeof obj.getVideoTracks === "function" ||
+    typeof obj.getAudioTracks === "function"
+  );
+}
+
+function extractStreamTracks(stream) {
+  if (!isMediaStreamLike(stream)) return [];
+  try {
+    if (typeof stream.getTracks === "function") {
+      const tracks = stream.getTracks();
+      return Array.isArray(tracks) ? tracks.filter((t) => t && typeof t === "object") : [];
+    }
+    const out = [];
+    if (typeof stream.getVideoTracks === "function") {
+      const vt = stream.getVideoTracks();
+      if (Array.isArray(vt)) out.push(...vt);
+    }
+    if (typeof stream.getAudioTracks === "function") {
+      const at = stream.getAudioTracks();
+      if (Array.isArray(at)) out.push(...at);
+    }
+    return out.filter((t) => t && typeof t === "object");
+  } catch {
+    return [];
+  }
+}
+
+function addTracksToProtected(source, trackSet, trackIds) {
+  if (!source) return;
+  if (isMediaStreamLike(source)) {
+    for (const t of extractStreamTracks(source)) {
+      trackSet.add(t);
+      if (typeof t.id === "string" && t.id !== "") trackIds.add(t.id);
+    }
+    return;
+  }
+  if (Array.isArray(source) || source instanceof Set) {
+    for (const item of source) {
+      if (typeof item === "string" && item !== "") {
+        trackIds.add(item);
+      } else if (item && typeof item === "object") {
+        trackSet.add(item);
+        if (typeof item.id === "string" && item.id !== "") trackIds.add(item.id);
+      }
+    }
+  }
+}
+
+function normalizeProtectedInfo(protectedTracks) {
+  const trackSet = new Set();
+  const trackIds = new Set();
+  if (!protectedTracks) return { trackSet, trackIds };
+
+  if (
+    typeof protectedTracks === "object" &&
+    !Array.isArray(protectedTracks) &&
+    !(protectedTracks instanceof Set) &&
+    (protectedTracks.trackSet instanceof Set || protectedTracks.trackIds instanceof Set)
+  ) {
+    if (protectedTracks.trackSet instanceof Set) {
+      for (const t of protectedTracks.trackSet) {
+        if (t && typeof t === "object") {
+          trackSet.add(t);
+          if (typeof t.id === "string" && t.id !== "") trackIds.add(t.id);
+        }
+      }
+    }
+    if (protectedTracks.trackIds instanceof Set) {
+      for (const id of protectedTracks.trackIds) {
+        if (typeof id === "string" && id !== "") trackIds.add(id);
+      }
+    }
+    return { trackSet, trackIds };
+  }
+
+  addTracksToProtected(protectedTracks, trackSet, trackIds);
+  return { trackSet, trackIds };
+}
+
+/**
+ * 收集所有受保护的宿主/共享轨道集合与 ID（严禁在录制结束或异常清理时调用 `.stop()`）：
+ * - `element.srcObject`（抖音 WebCodecs `MediaStreamTrackGenerator` 实时流）
+ * - `video.srcObject`（传入的独立视频引用）
+ * - `enhancedAudioTracks`（F031 `AudioBoost` 共享增强音频轨）
+ */
+export function collectProtectedTracks({
+  element = null,
+  video = null,
+  enhancedAudioTracks = [],
+  extraProtectedTracks = [],
+} = {}) {
+  const trackSet = new Set();
+  const trackIds = new Set();
+
+  addTracksToProtected(element?.srcObject, trackSet, trackIds);
+  if (video && video !== element) {
+    addTracksToProtected(video?.srcObject, trackSet, trackIds);
+  }
+  addTracksToProtected(enhancedAudioTracks, trackSet, trackIds);
+  addTracksToProtected(extraProtectedTracks, trackSet, trackIds);
+
+  return { trackSet, trackIds };
+}
+
+/** 快捷返回受保护轨道 ID 集合（便于日志与断言） */
+export function collectProtectedTrackIds(element, enhancedAudioTracks = [], { video = null } = {}) {
+  return collectProtectedTracks({ element, video, enhancedAudioTracks }).trackIds;
+}
+
+/** 判断轨道是否命中受保护集合（按对象引用 OR 非空 track.id 双重比对） */
+export function isProtectedTrack(track, protectedTracks) {
+  if (!track || typeof track !== "object") return false;
+  const info = normalizeProtectedInfo(protectedTracks);
+  if (info.trackSet.has(track)) return true;
+  if (typeof track.id === "string" && track.id !== "" && info.trackIds.has(track.id)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 过滤出可安全 `.stop()` 的自建/克隆轨道（双重守卫：排除一切引用或 ID 命中受保护集合的别名轨道）。
+ */
+export function selectOwnedStoppableTracks(tracks, protectedTracks) {
+  if (!Array.isArray(tracks) || tracks.length === 0) return [];
+  const info = normalizeProtectedInfo(protectedTracks);
+  const seen = new Set();
+  const owned = [];
+  for (const track of tracks) {
+    if (!track || typeof track !== "object") continue;
+    if (seen.has(track)) continue;
+    seen.add(track);
+    if (isProtectedTrack(track, info)) continue;
+    owned.push(track);
+  }
+  return owned;
+}
+
+/**
+ * 安全停止自建/克隆录制轨道：
+ * - 合并静态 `protectedTracks` 与调用瞬间实时读取的 `element.srcObject` / `video.srcObject` / `enhancedAudioTracks`
+ * - 严禁对任何受保护或同 ID 别名轨道调用 `.stop()`
+ */
+export function stopOwnedTracksSafely(
+  tracks,
+  protectedTracks = null,
+  { element = null, video = null, enhancedAudioTracks = [] } = {}
+) {
+  if (!Array.isArray(tracks) || tracks.length === 0) {
+    return { stopped: 0, skipped: 0 };
+  }
+
+  const base = normalizeProtectedInfo(protectedTracks);
+  const live = collectProtectedTracks({ element, video, enhancedAudioTracks });
+  for (const t of live.trackSet) base.trackSet.add(t);
+  for (const id of live.trackIds) base.trackIds.add(id);
+
+  const seen = new Set();
+  let stopped = 0;
+  let skipped = 0;
+
+  for (const track of tracks) {
+    if (!track || typeof track !== "object") continue;
+    if (seen.has(track)) continue;
+    seen.add(track);
+
+    if (isProtectedTrack(track, base)) {
+      skipped += 1;
+      continue;
+    }
+
+    if (typeof track.stop === "function") {
+      try {
+        track.stop();
+        stopped += 1;
+      } catch {}
+    }
+  }
+
+  return { stopped, skipped };
+}
+
+function trySafeCloneTrack(orig, protectedTracks) {
+  if (!orig || typeof orig !== "object" || typeof orig.clone !== "function") return null;
+  let candidate = null;
+  try {
+    candidate = orig.clone();
+  } catch {
+    return null;
+  }
+  if (!candidate || typeof candidate !== "object") return null;
+  if (candidate === orig) return null;
+  if (!isLiveTrack(candidate)) return null;
+  if (orig.kind && candidate.kind && candidate.kind !== orig.kind) return null;
+
+  const origId = typeof orig.id === "string" ? orig.id : "";
+  const candId = typeof candidate.id === "string" ? candidate.id : "";
+  if (origId && (!candId || candId === origId)) {
+    return null;
+  }
+  if (isProtectedTrack(candidate, protectedTracks)) {
+    return null;
+  }
+  return candidate;
+}
+
+/**
+ * 离屏 2D `<canvas>` 逐帧绘制兜底捕获：
+ * 当 `video.srcObject` 的轨道不支持 `.clone()`、抛出异常或返回同 ID 别名时，
+ * 通过 `requestVideoFrameCallback`（或 33ms `setInterval`）将 `<video>` 帧绘制到离屏画布，
+ * 再调用 `offscreenCanvas.captureStream(fps)`，完全不触碰原始 `video.srcObject`。
+ */
+export function createOffscreenVideoCanvasCapture(
+  videoEl,
+  {
+    fps = 30,
+    createCanvas = null,
+    setIntervalFn = setInterval,
+    clearIntervalFn = clearInterval,
+  } = {}
+) {
+  if (!videoEl || typeof videoEl !== "object") return null;
+
+  const width = Math.max(0, Math.round(Number(videoEl.videoWidth) || Number(videoEl.width) || 0));
+  const height = Math.max(0, Math.round(Number(videoEl.videoHeight) || Number(videoEl.height) || 0));
+  if (width <= 0 || height <= 0) return null;
+
+  const factory =
+    typeof createCanvas === "function"
+      ? createCanvas
+      : typeof document !== "undefined" && typeof document.createElement === "function"
+        ? () => document.createElement("canvas")
+        : null;
+  if (!factory) return null;
+
+  let canvas = null;
+  try {
+    canvas = factory();
+  } catch {
+    return null;
+  }
+  if (!canvas || typeof canvas.getContext !== "function") return null;
+
+  const hasCapture =
+    typeof canvas.captureStream === "function" || typeof canvas.mozCaptureStream === "function";
+  if (!hasCapture) return null;
+
+  canvas.width = width;
+  canvas.height = height;
+
+  let ctx2d = null;
+  try {
+    ctx2d = canvas.getContext("2d");
+  } catch {
+    return null;
+  }
+  if (!ctx2d || typeof ctx2d.drawImage !== "function") return null;
+
+  // 先试绘首帧（若跨域污染立即失败退出，避免泄漏流与定时器）
+  try {
+    ctx2d.drawImage(videoEl, 0, 0, width, height);
+  } catch {
+    return null;
+  }
+
+  const safeFps = Number.isFinite(Number(fps)) && Number(fps) > 0 ? Number(fps) : 30;
+  const intervalMs = Math.max(16, Math.round(1000 / safeFps));
+
+  let stream = null;
+  try {
+    stream =
+      typeof canvas.captureStream === "function"
+        ? canvas.captureStream(safeFps)
+        : canvas.mozCaptureStream(safeFps);
+  } catch {
+    return null;
+  }
+
+  const tracks = extractStreamTracks(stream);
+  const videoTracks = tracks.filter((t) => isLiveTrack(t) && t.kind === "video");
+  if (videoTracks.length === 0) {
+    stopOwnedTracksSafely(tracks);
+    return null;
+  }
+
+  let stopped = false;
+  let rvfcId = null;
+  let intervalId = null;
+
+  const drawFrame = () => {
+    if (stopped) return;
+    try {
+      ctx2d.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+    } catch {}
+  };
+
+  const scheduleRvfc = () => {
+    if (stopped) return;
+    try {
+      rvfcId = videoEl.requestVideoFrameCallback(() => {
+        rvfcId = null;
+        if (stopped) return;
+        drawFrame();
+        scheduleRvfc();
+      });
+    } catch {
+      rvfcId = null;
+      if (!stopped && intervalId === null) {
+        intervalId = setIntervalFn(drawFrame, intervalMs);
+      }
+    }
+  };
+
+  if (typeof videoEl.requestVideoFrameCallback === "function") {
+    scheduleRvfc();
+  } else {
+    intervalId = setIntervalFn(drawFrame, intervalMs);
+  }
+
+  const cleanup = () => {
+    if (stopped) return;
+    stopped = true;
+    if (rvfcId !== null && typeof videoEl.cancelVideoFrameCallback === "function") {
+      try {
+        videoEl.cancelVideoFrameCallback(rvfcId);
+      } catch {}
+    }
+    rvfcId = null;
+    if (intervalId !== null) {
+      try {
+        clearIntervalFn(intervalId);
+      } catch {}
+    }
+    intervalId = null;
+  };
+
+  return {
+    canvas,
+    stream,
+    tracks,
+    videoTracks,
+    cleanup,
+  };
+}
+
+/**
+ * 安全获取录制轨道（根治 Chromium WebCodecs `video.srcObject` 停轨击穿直播流 Bug）：
+ * 1. 当 `!isCanvas` 且 `element.srcObject` 为 `MediaStream` 时，严禁调用 `element.captureStream()`
+ *    （Chromium 会原样返回同一 `MediaStreamTrackGenerator` 实例，后续 `.stop()` 会直接击穿直播流），
+ *    改为对活跃轨道逐一 `.clone()` 并严格校验 `cloned !== orig && cloned.id !== orig.id`；
+ * 2. 若视频轨 `.clone()` 不可用/抛错/返回同 ID 别名，自动回退离屏 2D `<canvas>` 逐帧绘制 + `canvas.captureStream(30)`；
+ *    若连离屏画布也不可用，宁可保持 `ownedTracks` 不含原轨，绝不把未克隆的 `srcObject` 轨道标记为可停止；
+ * 3. 当走 `element.captureStream()`（MSE `<video>` 或 WASM `<canvas>`）时，仍用 `selectOwnedStoppableTracks`
+ *    双重守卫剔除所有命中 `protectedTracks`（`srcObject` 与 `AudioBoost`）的轨道。
+ */
+export function acquireSafeRecordingTracks({
+  element = null,
+  video = null,
+  isCanvas = false,
+  enhancedAudioTracks = [],
+  fps = 30,
+  createCanvas = null,
+  setIntervalFn = setInterval,
+  clearIntervalFn = clearInterval,
+} = {}) {
+  const noop = () => {};
+  const protectedTracks = collectProtectedTracks({ element, video, enhancedAudioTracks });
+
+  if (!element || typeof element !== "object") {
+    return {
+      ok: false,
+      reason: "no-element",
+      error: null,
+      strategy: "none",
+      surfaceTracks: [],
+      ownedTracks: [],
+      sourceVideoTrack: null,
+      protectedTracks,
+      cleanup: noop,
+    };
+  }
+
+  // 路径 1：WebCodecs / MediaStream <video srcObject> —— 绝不调用 element.captureStream()
+  if (!isCanvas && isMediaStreamLike(element.srcObject)) {
+    const liveSrcTracks = extractStreamTracks(element.srcObject).filter(isLiveTrack);
+    const liveSrcVideo = liveSrcTracks.filter((t) => t.kind === "video");
+    const liveSrcAudio = liveSrcTracks.filter((t) => t.kind === "audio");
+
+    if (liveSrcVideo.length === 0) {
+      return {
+        ok: false,
+        reason: "no-video-track",
+        error: null,
+        strategy: "none",
+        surfaceTracks: [],
+        ownedTracks: [],
+        sourceVideoTrack: null,
+        protectedTracks,
+        cleanup: noop,
+      };
+    }
+
+    const clonedVideoTracks = [];
+    const clonedAudioTracks = [];
+    const unclonedAudioTracks = [];
+
+    for (const orig of liveSrcVideo) {
+      const cloned = trySafeCloneTrack(orig, protectedTracks);
+      if (cloned) clonedVideoTracks.push(cloned);
+    }
+    for (const orig of liveSrcAudio) {
+      const cloned = trySafeCloneTrack(orig, protectedTracks);
+      if (cloned) clonedAudioTracks.push(cloned);
+      else unclonedAudioTracks.push(orig);
+    }
+
+    // 1a. 成功克隆出独立视频轨
+    if (clonedVideoTracks.length > 0) {
+      const surfaceTracks = [...clonedVideoTracks, ...clonedAudioTracks, ...unclonedAudioTracks];
+      const ownedTracks = selectOwnedStoppableTracks(
+        [...clonedVideoTracks, ...clonedAudioTracks],
+        protectedTracks
+      );
+      return {
+        ok: true,
+        reason: null,
+        error: null,
+        strategy: "srcObject-clone",
+        surfaceTracks,
+        ownedTracks,
+        sourceVideoTrack: liveSrcVideo[0],
+        protectedTracks,
+        cleanup: noop,
+      };
+    }
+
+    // 1b. 视频轨 clone 失败或返回同 ID 别名 -> 离屏 2D 画布兜底
+    const fallback = createOffscreenVideoCanvasCapture(element, {
+      fps,
+      createCanvas,
+      setIntervalFn,
+      clearIntervalFn,
+    });
+    if (fallback && fallback.videoTracks.length > 0) {
+      const surfaceTracks = [...fallback.videoTracks, ...clonedAudioTracks, ...unclonedAudioTracks];
+      const ownedTracks = selectOwnedStoppableTracks(
+        [...fallback.tracks, ...clonedAudioTracks],
+        protectedTracks
+      );
+      return {
+        ok: true,
+        reason: null,
+        error: null,
+        strategy: "canvas-fallback",
+        surfaceTracks,
+        ownedTracks,
+        sourceVideoTrack: liveSrcVideo[0],
+        protectedTracks,
+        cleanup: fallback.cleanup,
+      };
+    }
+
+    // 1c. 极端环境离屏画布也不可用 -> 拒绝将原轨纳入 ownedTracks（只读引用，停录绝不 stop 原轨）
+    return {
+      ok: true,
+      reason: null,
+      error: null,
+      strategy: "srcObject-unowned",
+      surfaceTracks: [...liveSrcVideo, ...clonedAudioTracks, ...unclonedAudioTracks],
+      ownedTracks: selectOwnedStoppableTracks(clonedAudioTracks, protectedTracks),
+      sourceVideoTrack: liveSrcVideo[0],
+      protectedTracks,
+      cleanup: noop,
+    };
+  }
+
+  // 路径 2：MSE <video>（无 MediaStream srcObject）或 H.265 WASM <canvas>
+  let surfaceStream = null;
+  try {
+    if (typeof element.captureStream === "function") {
+      surfaceStream = isCanvas ? element.captureStream(fps) : element.captureStream();
+    } else if (typeof element.mozCaptureStream === "function") {
+      surfaceStream = element.mozCaptureStream();
+    } else {
+      return {
+        ok: false,
+        reason: "unsupported",
+        error: null,
+        strategy: "none",
+        surfaceTracks: [],
+        ownedTracks: [],
+        sourceVideoTrack: null,
+        protectedTracks,
+        cleanup: noop,
+      };
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      reason: "capture-error",
+      error: err,
+      strategy: "none",
+      surfaceTracks: [],
+      ownedTracks: [],
+      sourceVideoTrack: null,
+      protectedTracks,
+      cleanup: noop,
+    };
+  }
+
+  const capturedTracks = extractStreamTracks(surfaceStream);
+  // 双重守卫：即便 captureStream() 意外返回与 srcObject/AudioBoost 同引或同 ID 的轨道，也严禁划入 ownedTracks
+  const ownedTracks = selectOwnedStoppableTracks(capturedTracks, protectedTracks);
+  const hasLiveVideo = capturedTracks.some((t) => isLiveTrack(t) && t.kind === "video");
+
+  if (!hasLiveVideo) {
+    stopOwnedTracksSafely(ownedTracks, protectedTracks, { element, video, enhancedAudioTracks });
+    return {
+      ok: false,
+      reason: "no-video-track",
+      error: null,
+      strategy: "none",
+      surfaceTracks: [],
+      ownedTracks: [],
+      sourceVideoTrack: null,
+      protectedTracks,
+      cleanup: noop,
+    };
+  }
+
+  return {
+    ok: true,
+    reason: null,
+    error: null,
+    strategy: "capture-stream",
+    surfaceTracks: capturedTracks,
+    ownedTracks,
+    sourceVideoTrack: null,
+    protectedTracks,
+    cleanup: noop,
+  };
+}
+
+/**
+ * 规划录制用音视频轨道合并方案（零耦合兼容 F031 `AudioBoost`）：
+ * - 视频轨来自播放表面 `captureStream()`
+ * - 若存在活跃的增强音频流轨道（`ctx.player.getEnhancedAudioStream(video)`），优先采用并取代原生音轨，防止 Web Audio 接管后录出无声或双重回声
+ * - 若表面为 `wasm-canvas` 且无任何可用音轨，标记 `warnNoAudio: true` 供 UI 明确提示
+ */
+export function planRecordingTracks({
+  surfaceMode = "video",
+  surfaceTracks = [],
+  enhancedAudioTracks = [],
+} = {}) {
+  const isCanvas = surfaceMode === "canvas" || surfaceMode === "wasm-canvas";
+  const liveSurface = Array.isArray(surfaceTracks) ? surfaceTracks.filter(isLiveTrack) : [];
+  const videoTracks = liveSurface.filter((t) => t.kind === "video");
+  const surfaceAudioTracks = liveSurface.filter((t) => t.kind === "audio");
+  const liveEnhancedAudio = Array.isArray(enhancedAudioTracks)
+    ? enhancedAudioTracks.filter((t) => isLiveTrack(t) && (t.kind === undefined || t.kind === "audio"))
+    : [];
+
+  if (videoTracks.length === 0) {
+    return {
+      ok: false,
+      reason: "no-video-track",
+      videoTracks: [],
+      audioTracks: [],
+      tracks: [],
+      hasAudio: false,
+      audioSource: "none",
+      warnNoAudio: false,
+      isCanvas,
+    };
+  }
+
+  let audioTracks = [];
+  let audioSource = "none";
+
+  if (liveEnhancedAudio.length > 0) {
+    audioTracks = liveEnhancedAudio;
+    audioSource = "enhanced";
+  } else if (surfaceAudioTracks.length > 0) {
+    audioTracks = surfaceAudioTracks;
+    audioSource = "surface";
+  }
+
+  const hasAudio = audioTracks.length > 0;
+  const warnNoAudio = isCanvas && !hasAudio;
+
+  return {
+    ok: true,
+    reason: null,
+    videoTracks,
+    audioTracks,
+    tracks: [...videoTracks, ...audioTracks],
+    hasAudio,
+    audioSource,
+    warnNoAudio,
+    isCanvas,
+  };
+}

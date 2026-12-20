@@ -148,36 +148,211 @@ export function getLaneCount({ height, channelHeight, maxHeightRate }) {
   return Math.max(1, Math.floor(usable / channelHeight));
 }
 
-/**
- * 轨道分配：弹幕匀速右→左，速度 v = (屏宽 + 弹幕宽) / 时长，
- * 所以长弹幕更快，必须保证后一条既不与前一条重叠，也不会在途中追尾。
- * 位置/时间均为 ms 与 px。
- */
-export function createLaneAllocator({ laneCount, gap = 30 }) {
-  const lanes = Array.from({ length: laneCount }, () => null);
+function clampFinite(val, min, max, fallback) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
 
-  function canFollow(prev, now, screenW, v) {
-    // 条件 1：前一条的尾部已完全进入屏幕，并留出间隙
-    if (now < prev.start + (prev.width + gap) / prev.v) return false;
-    // 条件 2：前一条尾部离开屏幕时，新的这条头部仍落后至少一个间隙
-    const prevExitAt = prev.start + prev.duration;
-    const latest = prevExitAt - Math.max(0, screenW - gap) / v;
-    return now >= latest;
+function buildStrokeShadow(widthPx, color = "rgba(0,0,0,.85)") {
+  const w = Math.max(0.5, Math.min(6, Number(widthPx) || 1));
+  const c = String(color || "rgba(0,0,0,.85)");
+  return `${-w}px ${-w}px 0 ${c}, ${w}px ${-w}px 0 ${c}, ${-w}px ${w}px 0 ${c}, ${w}px ${w}px 0 ${c}, 0 0 ${Math.round(w * 2)}px ${c}`;
+}
+
+/**
+ * 合并基础弹幕外观与 `danmakuBridge.getStyleOverrides()` 返回的样式覆写（纯函数，便于单测）。
+ * 支持：fontSize、opacity、speedMs / speed、area / areaStart / areaEnd、
+ * color / monoColor、stroke / strokeWidth / strokeColor / textShadow、
+ * stripBackground / stripFancyBackground、fontWeight、fontFamily。
+ */
+export function resolveDanmakuStyle(baseStyle = {}, overrides = {}) {
+  const base = baseStyle && typeof baseStyle === "object" ? baseStyle : {};
+  const ov = overrides && typeof overrides === "object" ? overrides : {};
+
+  const fontSize = Math.round(clampFinite(ov.fontSize ?? base.fontSize, 8, 80, 20));
+
+  const rawOpacity = ov.opacity !== undefined ? Number(ov.opacity) : Number(base.opacity);
+  const normalizedOpacity = Number.isFinite(rawOpacity)
+    ? rawOpacity > 1
+      ? rawOpacity / 100
+      : rawOpacity
+    : 0.8;
+  const opacity = clampFinite(normalizedOpacity, 0.05, 1, 0.8);
+
+  let speedMs = base.speedMs ?? null;
+  if (ov.speedMs !== undefined) {
+    speedMs = ov.speedMs === null ? null : clampSpeedMs(ov.speedMs);
+  }
+  const fallbackPps =
+    ov.speed !== undefined
+      ? speedLevelToPps(ov.speed)
+      : Number.isFinite(Number(ov.fallbackPps)) && Number(ov.fallbackPps) > 0
+        ? Number(ov.fallbackPps)
+        : Number.isFinite(Number(base.fallbackPps)) && Number(base.fallbackPps) > 0
+          ? Number(base.fallbackPps)
+          : speedLevelToPps(DM_SPEED_DEFAULT);
+
+  let areaStart = clampFinite(base.areaStart, 0, 0.9, 0);
+  let areaEnd = clampFinite(base.areaEnd, 0.1, 1, 0.5);
+  const explicitBounds =
+    (ov.areaStart !== undefined && ov.areaStart !== base.areaStart) ||
+    (ov.areaEnd !== undefined && ov.areaEnd !== base.areaEnd);
+
+  if (typeof ov.area === "string" && ov.area !== base.area && !explicitBounds) {
+    const resolved = resolveArea(ov.area);
+    areaStart = resolved.start;
+    areaEnd = resolved.end;
+  } else {
+    if (ov.areaStart !== undefined) areaStart = clampFinite(ov.areaStart, 0, 0.9, areaStart);
+    if (ov.areaEnd !== undefined) areaEnd = clampFinite(ov.areaEnd, 0.1, 1, areaEnd);
+  }
+  if (areaEnd <= areaStart + 0.05) {
+    areaEnd = Math.min(1, Math.max(areaStart + 0.1, 0.1));
+  }
+
+  const monoColor =
+    typeof ov.monoColor === "string" && ov.monoColor.trim() ? ov.monoColor.trim() : null;
+  const color = monoColor || (typeof ov.color === "string" && ov.color.trim() ? ov.color.trim() : base.color || "#fff");
+
+  let textShadow = null;
+  if (typeof ov.textShadow === "string") {
+    textShadow = ov.textShadow;
+  } else if (ov.stroke === false || ov.stroke === "none" || ov.strokeWidth === 0) {
+    textShadow = "none";
+  } else if (typeof ov.stroke === "string" && ov.stroke.trim()) {
+    textShadow = ov.stroke.trim();
+  } else if (Number.isFinite(Number(ov.strokeWidth)) && Number(ov.strokeWidth) > 0) {
+    textShadow = buildStrokeShadow(Number(ov.strokeWidth), ov.strokeColor);
+  } else if (typeof ov.strokeColor === "string" && ov.strokeColor.trim()) {
+    textShadow = buildStrokeShadow(1, ov.strokeColor.trim());
+  }
+
+  const stripBackground = !!(ov.stripBackground ?? ov.stripFancyBackground ?? base.stripBackground);
+  const fontWeight =
+    ov.fontWeight !== undefined && ov.fontWeight !== null && String(ov.fontWeight).trim()
+      ? String(ov.fontWeight).trim()
+      : null;
+  const fontFamily =
+    typeof ov.fontFamily === "string" && ov.fontFamily.trim() ? ov.fontFamily.trim() : null;
+
+  return {
+    fontSize,
+    opacity,
+    speedMs,
+    fallbackPps,
+    areaStart,
+    areaEnd,
+    color,
+    monoColor,
+    textShadow,
+    stripBackground,
+    fontWeight,
+    fontFamily,
+  };
+}
+
+/**
+ * 悬浮弹幕悬停状态机（纯 JS，可注入定时器/焦点判定便于单测）：
+ * - 修复 BUG-9：`beforeRemove(el)` 在 MAX_ITEMS 裁切移除当前悬停元素前调用 `cancelLeave()` 并彻底重置悬停状态，
+ *   防止残留宽限定时器在后续误释放新悬停目标；
+ * - Keepalive 安全：`dropStale()` 通过注入的 `isFocused()`（`earlyHooks.isRealDocumentFocused()`）判定真实焦点。
+ */
+export function createDanmakuHoverController({
+  graceMs = 180,
+  isConnected = (el) => !!el?.isConnected,
+  isPointerOver = () => false,
+  isFocused = () => true,
+  onEnter = () => {},
+  onRelease = () => {},
+  onPlaceActions = () => {},
+  setTimer = (fn, ms) => setTimeout(fn, ms),
+  clearTimer = (id) => clearTimeout(id),
+} = {}) {
+  let hoverEl = null;
+  let leaveTimer = null;
+
+  function cancelLeave() {
+    if (leaveTimer === null || leaveTimer === undefined) return;
+    clearTimer(leaveTimer);
+    leaveTimer = null;
+  }
+
+  function release(layer) {
+    cancelLeave();
+    const el = hoverEl;
+    if (!el) return false;
+    hoverEl = null;
+    onRelease(el, layer);
+    return true;
+  }
+
+  function begin(layer, el) {
+    if (hoverEl && !isConnected(hoverEl)) {
+      cancelLeave();
+      hoverEl = null;
+    }
+    if (hoverEl === el) {
+      cancelLeave();
+      return;
+    }
+    if (hoverEl && !isPointerOver(hoverEl)) {
+      release(layer);
+    }
+    if (hoverEl) return;
+    cancelLeave();
+    hoverEl = el;
+    onEnter(el, layer);
+    onPlaceActions(el, layer);
+  }
+
+  function scheduleEnd(layer, el) {
+    if (hoverEl !== el) return;
+    cancelLeave();
+    leaveTimer = setTimer(() => {
+      leaveTimer = null;
+      release(layer);
+    }, graceMs);
+  }
+
+  /** BUG-9 修复：在 MAX_ITEMS 裁切或外部强制移除节点前先清定时器并重置悬停态 */
+  function beforeRemove(layer, el) {
+    if (!el || el !== hoverEl) return false;
+    return release(layer);
+  }
+
+  function dropStale(layer) {
+    if (!hoverEl) return false;
+    if (!layer) {
+      cancelLeave();
+      hoverEl = null;
+      return true;
+    }
+    if (!isConnected(hoverEl) || !isFocused() || !isPointerOver(hoverEl)) {
+      release(layer);
+      return true;
+    }
+    onPlaceActions(hoverEl, layer);
+    return false;
+  }
+
+  function reset(layer = null) {
+    cancelLeave();
+    if (hoverEl && layer) {
+      onRelease(hoverEl, layer);
+    }
+    hoverEl = null;
   }
 
   return {
-    laneCount,
-    /** 尝试放入一条弹幕，返回轨道下标，放不下返回 -1 */
-    place({ now, screenW, width, duration }) {
-      const v = (screenW + width) / duration;
-      for (let i = 0; i < lanes.length; i++) {
-        const prev = lanes[i];
-        if (!prev || canFollow(prev, now, screenW, v)) {
-          lanes[i] = { start: now, v, width, duration };
-          return i;
-        }
-      }
-      return -1;
-    },
+    getHoverEl: () => hoverEl,
+    hasPendingLeave: () => leaveTimer !== null && leaveTimer !== undefined,
+    cancelLeave,
+    begin,
+    scheduleEnd,
+    release,
+    beforeRemove,
+    dropStale,
+    reset,
   };
 }

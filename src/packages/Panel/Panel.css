@@ -1,118 +1,1135 @@
-#dyex-ball {
-  position: fixed; right: 16px; bottom: 200px; width: 40px; height: 40px;
-  border-radius: 50%; background: #fff; box-shadow: 0 2px 10px rgba(0,0,0,.35);
-  cursor: grab; touch-action: none; z-index: 2147483000; display: flex; align-items: center;
-  justify-content: center; user-select: none; transition: transform .15s, opacity .2s;
+/* DouyinEX v0.2.0 — Open Shadow DOM Stylesheet (Panel, 5 Tabs, Floating Ball, Toast, UI Primitives)
+ * Strictly isolated inside #dyex-panel-host ShadowRoot; ZERO Light DOM page rules.
+ */
+
+:host {
+  all: initial !important;
+  position: fixed !important;
+  top: 0 !important;
+  left: 0 !important;
+  width: 0 !important;
+  height: 0 !important;
+  overflow: visible !important;
+  z-index: 2147483000 !important;
+  pointer-events: none !important;
+  color-scheme: dark;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", sans-serif !important;
+  font-size: 13px !important;
+  line-height: 1.5 !important;
 }
-#dyex-ball:hover { transform: scale(1.1); }
-#dyex-ball.is-dragging { cursor: grabbing; transition: none; transform: scale(1.08); }
-#dyex-ball.is-hidden { opacity: 0 !important; pointer-events: none !important; transform: scale(.75); }
-#dyex-ball svg { width: 30px; height: 30px; pointer-events: none; }
+
+.dyex-root {
+  --dyex-accent: #fe2c55;
+  --dyex-accent-hover: #ff4569;
+  --dyex-accent-soft: rgba(254, 44, 85, 0.16);
+  --dyex-accent-border: rgba(254, 44, 85, 0.42);
+  --dyex-bg: rgba(20, 20, 26, 0.94);
+  --dyex-surface: rgba(255, 255, 255, 0.045);
+  --dyex-surface-hover: rgba(255, 255, 255, 0.085);
+  --dyex-input-bg: rgba(12, 12, 16, 0.72);
+  --dyex-border: rgba(255, 255, 255, 0.09);
+  --dyex-border-strong: rgba(255, 255, 255, 0.16);
+  --dyex-text: #f3f4f6;
+  --dyex-text-sub: #a1a1aa;
+  --dyex-text-muted: #71717a;
+  --dyex-success: #22c55e;
+  --dyex-warn: #f59e0b;
+  --dyex-danger: #ef4444;
+  --dyex-radius-sm: 6px;
+  --dyex-radius-md: 10px;
+  --dyex-radius-lg: 14px;
+  color: var(--dyex-text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  font-size: 13px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+.dyex-root *,
+.dyex-root *::before,
+.dyex-root *::after {
+  box-sizing: border-box;
+}
+
+/* ==================== Floating Ball ==================== */
+
+#dyex-ball {
+  position: fixed;
+  right: 18px;
+  bottom: 200px;
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 1.5px solid rgba(255, 255, 255, 0.2);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(0, 0, 0, 0.2);
+  cursor: grab;
+  touch-action: none;
+  pointer-events: auto;
+  z-index: 2147483001;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: transform 0.16s ease, opacity 0.2s ease, box-shadow 0.16s ease;
+}
+
+#dyex-ball:hover {
+  transform: scale(1.08);
+  box-shadow: 0 6px 20px rgba(254, 44, 85, 0.35), 0 0 0 2px rgba(254, 44, 85, 0.5);
+}
+
+#dyex-ball.is-active {
+  box-shadow: 0 6px 22px rgba(254, 44, 85, 0.45), 0 0 0 2px var(--dyex-accent);
+}
+
+#dyex-ball.is-dragging {
+  cursor: grabbing;
+  transition: none;
+  transform: scale(1.06);
+}
+
+#dyex-ball.is-hidden {
+  opacity: 0 !important;
+  pointer-events: none !important;
+  transform: scale(0.75);
+}
+
+#dyex-ball svg {
+  width: 30px;
+  height: 30px;
+  pointer-events: none;
+  display: block;
+}
+
+/* ==================== Settings Panel Shell ==================== */
 
 #dyex-panel {
-  position: fixed; right: 64px; bottom: 80px; width: 340px; max-height: 70vh;
-  overflow-y: auto; background: rgba(22,22,26,.96); color: #eee; font-size: 13px;
-  border-radius: 10px; padding: 12px 14px; z-index: 2147483000;
-  box-shadow: 0 6px 24px rgba(0,0,0,.5); display: none; line-height: 1.6;
+  position: fixed;
+  right: 70px;
+  bottom: 80px;
+  width: 420px;
+  max-width: calc(100vw - 24px);
+  height: min(560px, calc(100vh - 32px));
+  max-height: calc(100vh - 24px);
+  display: flex;
+  flex-direction: column;
+  background: var(--dyex-bg);
+  backdrop-filter: blur(18px) saturate(150%);
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
+  color: var(--dyex-text);
+  border: 1px solid var(--dyex-border-strong);
+  border-radius: var(--dyex-radius-lg);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(0, 0, 0, 0.35);
+  overflow: hidden;
+  z-index: 2147483002;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translateY(6px) scale(0.985);
+  transition: opacity 0.16s ease, transform 0.16s ease, visibility 0.16s ease;
 }
-#dyex-panel.is-open { display: block; }
-#dyex-panel h4 { margin: 10px 0 6px; font-size: 13px; color: #fe2c55; }
-#dyex-panel h4:first-child { margin-top: 0; }
-#dyex-panel h4.dyex-fold { display: flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
-#dyex-panel .dyex-fold-arrow { display: inline-block; transition: transform .15s; }
-#dyex-panel h4.dyex-fold.is-open .dyex-fold-arrow { transform: rotate(90deg); }
-#dyex-panel .dyex-fold-body { display: none; }
-#dyex-panel .dyex-fold-body.is-open { display: block; }
-#dyex-panel label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
-#dyex-panel input[type="text"], #dyex-panel input[type="number"], #dyex-panel textarea {
-  background: #2a2a30; color: #eee; border: 1px solid #444; border-radius: 4px;
-  padding: 3px 6px; font-size: 12px; box-sizing: border-box;
-}
-#dyex-panel textarea { width: 100%; resize: vertical; min-height: 56px; }
-#dyex-panel input[type="number"] { width: 64px; }
-#dyex-panel button {
-  background: #fe2c55; color: #fff; border: 0; border-radius: 4px;
-  padding: 3px 10px; font-size: 12px; cursor: pointer; margin: 2px 4px 2px 0;
-}
-#dyex-panel button.is-secondary { background: #3a3a42; }
-#dyex-panel .dyex-row { display: flex; align-items: center; gap: 6px; margin: 3px 0; flex-wrap: wrap; }
-#dyex-panel .dyex-tip { color: #999; font-size: 12px; }
-#dyex-panel .dyex-grow { flex: 1; min-width: 0; }
-#dyex-panel input[type="range"] { width: 108px; accent-color: #fe2c55; }
-#dyex-panel .dyex-val { color: #fe2c55; min-width: 76px; font-size: 12px; }
-#dyex-panel select {
-  background: #2a2a30; color: #eee; border: 1px solid #444; border-radius: 4px;
-  padding: 3px 6px; font-size: 12px; box-sizing: border-box;
-}
-#dyex-panel .dyex-fav-list { max-height: 168px; overflow-y: auto; margin: 4px 0; }
-#dyex-panel .dyex-fav-item {
-  display: flex; align-items: center; gap: 6px; padding: 2px 0;
-  border-bottom: 1px solid #333;
-}
-#dyex-panel .dyex-fav-text {
-  flex: 1; min-width: 0; cursor: pointer; overflow: hidden;
-  text-overflow: ellipsis; white-space: nowrap;
-}
-#dyex-panel .dyex-fav-text:hover { color: #fe2c55; }
-#dyex-panel .dyex-fav-item button { padding: 1px 6px; font-size: 11px; margin: 0; }
 
-/* 聊天条目的悬停按钮：绝对定位，不参与条目排版。
-   若按行内元素插入，每条消息会被撑高一行（实测单行条目 34px → 56px），
-   脚本逐条注入时列表内容会持续跳动，可视条数也几乎少一半。 */
-.webcast-chatroom___item { position: relative; }
-.dyex-plus1, .dyex-fav {
-  position: absolute; top: 50%; transform: translateY(-50%);
-  margin: 0; padding: 0 6px; border-radius: 8px; font-size: 12px; line-height: 18px;
-  white-space: nowrap; background: #fff;
-  border: 1px solid #fe2c55; color: #fe2c55; cursor: pointer; opacity: 0;
-  transition: opacity .15s; user-select: none;
-}
-.dyex-plus1 { right: 48px; }
-.dyex-fav { right: 4px; border-color: #f5a623; color: #f5a623; }
-.webcast-chatroom___item:hover .dyex-plus1, .webcast-chatroom___item:hover .dyex-fav {
+#dyex-panel.is-open {
   opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translateY(0) scale(1);
 }
 
-/* 接管后的悬浮弹幕层 */
-#dyex-dm-layer {
-  position: absolute; inset: 0; overflow: hidden; pointer-events: none; z-index: 1;
+/* Header */
+.dyex-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 11px 14px 10px;
+  border-bottom: 1px solid var(--dyex-border);
+  background: rgba(255, 255, 255, 0.025);
+  flex-shrink: 0;
+  user-select: none;
 }
-/* 文字在上、操作行在下：内边距恒定，悬停展开操作行时文字不会跳位 */
-.dyex-dm-item {
-  position: absolute; left: 0; top: 0; display: flex; flex-direction: column;
-  align-items: flex-start; padding: 0 6px; pointer-events: auto;
-  user-select: none; line-height: 1.35; cursor: default;
-  text-shadow: -1px -1px 0 rgba(0,0,0,.8), 1px -1px 0 rgba(0,0,0,.8),
-    -1px 1px 0 rgba(0,0,0,.8), 1px 1px 0 rgba(0,0,0,.8), 0 0 2px rgba(0,0,0,.8);
-}
-.dyex-dm-text { white-space: nowrap; }
-.dyex-dm-item img { height: 1.15em; vertical-align: -.2em; }
-.dyex-dm-item.is-self { border: 1px solid rgba(255,255,255,.85); border-radius: 6px; }
-/* 悬停中的弹幕：置顶并加底色，保证 +1 / 收藏 始终点在最初想操作的那一条上。
-   悬停期间其余弹幕不参与命中测试，后飘来的弹幕既盖不住它也抢不走悬停。 */
-.dyex-dm-item.is-hover { z-index: 2; background: rgba(0,0,0,.55); border-radius: 6px; }
-#dyex-dm-layer.is-hovering .dyex-dm-item { pointer-events: none; }
-#dyex-dm-layer.is-hovering .dyex-dm-item.is-hover { pointer-events: auto; }
-/* +1 / 收藏 下置在文字下方一行：默认不占位（宽度测量与轨道间距仍按文字算），悬停才展开。
-   左对齐，弹幕只飘进画面半截时按钮也一定跟在可见的文字下面。 */
-.dyex-dm-actions { display: none; }
-.dyex-dm-item.is-hover .dyex-dm-actions {
-  display: flex; gap: 6px; margin-top: 2px; padding-bottom: 2px;
-}
-.dyex-dm-plus1, .dyex-dm-fav {
-  padding: 0 8px; border-radius: 9px; color: #fff; font-size: 12px; line-height: 18px;
-  white-space: nowrap; text-shadow: none; cursor: pointer;
-}
-.dyex-dm-plus1 { background: #fe2c55; }
-.dyex-dm-fav { background: #f5a623; }
-.dyex-dm-plus1:hover, .dyex-dm-fav:hover { filter: brightness(1.15); }
 
-#dyex-toast {
-  position: fixed; left: 50%; top: 80px; transform: translateX(-50%);
-  padding: 8px 16px; border-radius: 6px; background: rgba(0,0,0,.85); color: #fff;
-  font-size: 13px; z-index: 2147483647; opacity: 0; pointer-events: none;
-  transition: opacity .2s;
+.dyex-panel-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
-#dyex-toast.is-show { opacity: 1; }
-#dyex-toast[data-type="success"] { background: rgba(22,163,74,.92); }
-#dyex-toast[data-type="error"] { background: rgba(220,38,38,.92); }
+
+.dyex-panel-logo {
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.dyex-panel-logo svg {
+  width: 20px;
+  height: 20px;
+  display: block;
+}
+
+.dyex-panel-title {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.2px;
+  color: var(--dyex-text);
+  white-space: nowrap;
+}
+
+.dyex-route-badge {
+  font-size: 11px;
+  line-height: 18px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid var(--dyex-border);
+  color: var(--dyex-text-sub);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 150px;
+}
+
+.dyex-route-badge.is-room {
+  background: var(--dyex-accent-soft);
+  border-color: var(--dyex-accent-border);
+  color: #ff8fa3;
+}
+
+.dyex-close-btn {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: var(--dyex-radius-sm);
+  background: transparent;
+  color: var(--dyex-text-sub);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.dyex-close-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
+}
+
+/* 5-Tab Navigation Bar */
+.dyex-tabs {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 4px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--dyex-border);
+  background: rgba(0, 0, 0, 0.22);
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.dyex-tab {
+  appearance: none;
+  -webkit-appearance: none;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--dyex-text-sub);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  padding: 6px 4px;
+  margin: 0;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: center;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.dyex-tab:hover {
+  background: rgba(255, 255, 255, 0.065);
+  color: var(--dyex-text);
+}
+
+.dyex-tab.is-active {
+  background: var(--dyex-accent-soft);
+  border-color: var(--dyex-accent-border);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+#dyex-ball:focus-visible,
+.dyex-tab:focus-visible,
+.dyex-close-btn:focus-visible,
+.dyex-btn:focus-visible,
+.dyex-btn-primary:focus-visible,
+.dyex-btn-danger:focus-visible,
+.dyex-chip:focus-visible,
+.dyex-input:focus-visible,
+.dyex-textarea:focus-visible,
+.dyex-select:focus-visible {
+  outline: 2px solid var(--dyex-accent);
+  outline-offset: 1px;
+}
+
+/* Scrollable Tab Content Body */
+.dyex-panel-body {
+  flex: 1 1 auto;
+  min-height: 120px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.dyex-panel-body::-webkit-scrollbar,
+.dyex-list::-webkit-scrollbar,
+.dyex-fav-list::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.dyex-panel-body::-webkit-scrollbar-track,
+.dyex-list::-webkit-scrollbar-track,
+.dyex-fav-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.dyex-panel-body::-webkit-scrollbar-thumb,
+.dyex-list::-webkit-scrollbar-thumb,
+.dyex-fav-list::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
+}
+
+.dyex-panel-body::-webkit-scrollbar-thumb:hover,
+.dyex-list::-webkit-scrollbar-thumb:hover,
+.dyex-fav-list::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.28);
+}
+
+/* Footer */
+.dyex-panel-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--dyex-border);
+  background: rgba(0, 0, 0, 0.24);
+  font-size: 11px;
+  color: var(--dyex-text-muted);
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.dyex-footer-version {
+  font-weight: 500;
+  color: var(--dyex-text-sub);
+}
+
+.dyex-footer-link {
+  color: var(--dyex-text-sub);
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  transition: color 0.14s ease;
+}
+
+.dyex-footer-link:hover {
+  color: var(--dyex-accent);
+  text-decoration: underline;
+}
+
+/* ==================== Reusable Dark-Theme UI Primitives ==================== */
+
+.dyex-section {
+  background: var(--dyex-surface);
+  border: 1px solid var(--dyex-border);
+  border-radius: var(--dyex-radius-md);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dyex-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.dyex-section.is-collapsible > .dyex-section-header {
+  cursor: pointer;
+  user-select: none;
+}
+
+.dyex-section-title {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #ff6b86;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  letter-spacing: 0.2px;
+}
+
+.dyex-collapse-arrow {
+  display: inline-block;
+  font-size: 11px;
+  color: var(--dyex-text-sub);
+  transition: transform 0.15s ease;
+}
+
+.dyex-section.is-collapsible:not(.is-collapsed) .dyex-collapse-arrow {
+  transform: rotate(90deg);
+}
+
+.dyex-section-body {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.dyex-section.is-collapsed > .dyex-section-body {
+  display: none;
+}
+
+.dyex-row {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 26px;
+}
+
+label.dyex-row {
+  cursor: pointer;
+}
+
+.dyex-row-inline {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.dyex-row-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.dyex-grow {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.dyex-label-wrap,
+div.dyex-grow {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.dyex-row-stack > .dyex-grow,
+.dyex-row-stack > .dyex-label-wrap {
+  flex: 0 0 auto;
+}
+
+.dyex-row > .dyex-row-inline {
+  min-width: 0;
+}
+
+.dyex-row > .dyex-label-wrap + .dyex-row-inline,
+.dyex-row > .dyex-grow + .dyex-row-inline,
+.dyex-row > .dyex-ctrl {
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+}
+
+.dyex-label {
+  font-size: 13px;
+  color: var(--dyex-text);
+  font-weight: 400;
+  line-height: 1.4;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  word-break: break-word;
+}
+
+label.dyex-label > span {
+  min-width: 0;
+}
+
+/* Legacy modules (Player/Stream/Lottery) nest .dyex-desc inside .dyex-label */
+.dyex-label:has(> .dyex-desc) {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.dyex-row > .dyex-label:has(+ .dyex-switch),
+.dyex-row > .dyex-label:has(+ .dyex-select),
+.dyex-row > .dyex-label:has(+ .dyex-slider-wrap) {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* Fallback for raw .dyex-row with sibling .dyex-label + .dyex-desc + control without wrapper */
+.dyex-row:has(> .dyex-label):has(> .dyex-desc):has(> .dyex-switch, > .dyex-select, > .dyex-btn, > .dyex-slider-wrap, > .dyex-input-num) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 12px;
+  row-gap: 2px;
+  align-items: center;
+}
+
+.dyex-row:has(> .dyex-label):has(> .dyex-desc):has(> .dyex-switch, > .dyex-select, > .dyex-btn, > .dyex-slider-wrap, > .dyex-input-num) > .dyex-label {
+  grid-column: 1;
+  grid-row: 1;
+}
+
+.dyex-row:has(> .dyex-label):has(> .dyex-desc):has(> .dyex-switch, > .dyex-select, > .dyex-btn, > .dyex-slider-wrap, > .dyex-input-num) > .dyex-desc {
+  grid-column: 1;
+  grid-row: 2;
+}
+
+.dyex-row:has(> .dyex-label):has(> .dyex-desc):has(> .dyex-switch, > .dyex-select, > .dyex-btn, > .dyex-slider-wrap, > .dyex-input-num) > :is(.dyex-switch, .dyex-select, .dyex-btn, .dyex-slider-wrap, .dyex-input-num) {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  justify-self: end;
+}
+
+.dyex-desc {
+  font-size: 11.5px;
+  color: var(--dyex-text-sub);
+  line-height: 1.4;
+  margin: 0;
+  word-break: break-word;
+}
+
+.dyex-row > .dyex-desc,
+.dyex-row > .dyex-hint,
+.dyex-row > .dyex-tip {
+  min-width: 0;
+}
+
+.dyex-hint,
+.dyex-tip {
+  font-size: 11.5px;
+  color: var(--dyex-text-muted);
+  line-height: 1.45;
+  margin: 0;
+}
+
+.dyex-divider {
+  height: 1px;
+  width: 100%;
+  background: var(--dyex-border);
+  margin: 2px 0;
+  border: 0;
+}
+
+.dyex-badge {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  white-space: nowrap;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 16px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--dyex-text-sub);
+}
+
+/* Switch: supports BOTH <input type="checkbox" class="dyex-switch"> AND <label class="dyex-switch"><input type="checkbox"><span></span></label> */
+.dyex-switch {
+  flex-shrink: 0;
+}
+input[type="checkbox"].dyex-switch {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  width: 36px;
+  height: 20px;
+  margin: 0;
+  flex-shrink: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+
+input[type="checkbox"].dyex-switch::before {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  transition: transform 0.16s ease;
+}
+
+input[type="checkbox"].dyex-switch:checked {
+  background: var(--dyex-accent);
+  border-color: var(--dyex-accent);
+}
+
+input[type="checkbox"].dyex-switch:checked::before {
+  transform: translateX(16px);
+}
+
+input[type="checkbox"].dyex-switch:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+label.dyex-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 36px;
+  height: 20px;
+  flex-shrink: 0;
+  cursor: pointer;
+  user-select: none;
+}
+
+label.dyex-switch > input[type="checkbox"] {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+  margin: 0;
+  pointer-events: none;
+}
+
+label.dyex-switch > span {
+  position: relative;
+  display: block;
+  width: 36px;
+  height: 20px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+
+label.dyex-switch > span::before {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  transition: transform 0.16s ease;
+}
+
+label.dyex-switch > input[type="checkbox"]:checked + span {
+  background: var(--dyex-accent);
+  border-color: var(--dyex-accent);
+}
+
+label.dyex-switch > input[type="checkbox"]:checked + span::before {
+  transform: translateX(16px);
+}
+
+label.dyex-switch > input[type="checkbox"]:disabled + span {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+label.dyex-switch > input[type="checkbox"]:focus-visible + span {
+  outline: 2px solid var(--dyex-accent);
+  outline-offset: 2px;
+}
+
+/* Fallback accent for bare checkboxes inside panel */
+#dyex-panel input[type="checkbox"]:not(.dyex-switch) {
+  accent-color: var(--dyex-accent);
+  cursor: pointer;
+}
+
+/* Buttons */
+.dyex-btn,
+.dyex-btn-primary,
+.dyex-btn-danger {
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  gap: 5px;
+  padding: 5px 11px;
+  margin: 0;
+  border-radius: var(--dyex-radius-sm);
+  border: 1px solid var(--dyex-border-strong);
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--dyex-text);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.08s ease;
+}
+
+.dyex-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.24);
+}
+
+.dyex-btn:active,
+.dyex-btn-primary:active,
+.dyex-btn-danger:active {
+  transform: scale(0.97);
+}
+
+.dyex-btn.is-active {
+  background: var(--dyex-accent-soft);
+  border-color: var(--dyex-accent-border);
+  color: #ffffff;
+}
+
+.dyex-btn-primary {
+  background: var(--dyex-accent);
+  border-color: var(--dyex-accent);
+  color: #ffffff;
+}
+
+.dyex-btn-primary:hover {
+  background: var(--dyex-accent-hover);
+  border-color: var(--dyex-accent-hover);
+}
+
+.dyex-btn-danger {
+  background: rgba(239, 68, 68, 0.15);
+  border-color: rgba(239, 68, 68, 0.38);
+  color: #fca5a5;
+}
+
+.dyex-btn-danger:hover {
+  background: #dc2626;
+  border-color: #dc2626;
+  color: #ffffff;
+}
+
+.dyex-btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--dyex-text-sub);
+}
+
+.dyex-btn-ghost:hover {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: transparent;
+  color: var(--dyex-text);
+}
+
+.dyex-btn-sm {
+  padding: 3px 8px;
+  font-size: 11.5px;
+}
+
+.dyex-btn:disabled,
+.dyex-btn-primary:disabled,
+.dyex-btn-danger:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  transform: none;
+}
+
+/* Inputs, Textareas, Selects */
+.dyex-input,
+.dyex-textarea,
+.dyex-select {
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--dyex-text);
+  background: var(--dyex-input-bg);
+  border: 1px solid var(--dyex-border-strong);
+  border-radius: var(--dyex-radius-sm);
+  padding: 5px 8px;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.dyex-input::placeholder,
+.dyex-textarea::placeholder {
+  color: var(--dyex-text-muted);
+}
+
+.dyex-input:hover,
+.dyex-textarea:hover,
+.dyex-select:hover {
+  border-color: rgba(255, 255, 255, 0.26);
+}
+
+.dyex-input:focus,
+.dyex-textarea:focus,
+.dyex-select:focus {
+  border-color: var(--dyex-accent);
+  outline: none;
+}
+
+.dyex-input-num {
+  width: 76px;
+  flex-shrink: 0;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.dyex-textarea {
+  width: 100%;
+  min-height: 64px;
+  resize: vertical;
+  display: block;
+}
+
+.dyex-select {
+  cursor: pointer;
+  flex-shrink: 0;
+  min-width: 96px;
+  max-width: 180px;
+}
+
+.dyex-select.dyex-grow {
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: none;
+}
+
+.dyex-select option {
+  background: #1b1b22;
+  color: var(--dyex-text);
+}
+
+/* Slider */
+.dyex-slider-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.dyex-slider {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 120px;
+  height: 5px;
+  border-radius: 999px;
+  background: linear-gradient(
+    to right,
+    var(--dyex-accent) 0%,
+    var(--dyex-accent) var(--dyex-slider-pct, 0%),
+    rgba(255, 255, 255, 0.16) var(--dyex-slider-pct, 0%),
+    rgba(255, 255, 255, 0.16) 100%
+  );
+  accent-color: var(--dyex-accent);
+  cursor: pointer;
+  margin: 0;
+}
+
+.dyex-slider::-moz-range-track {
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.dyex-slider::-moz-range-progress {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--dyex-accent);
+}
+
+.dyex-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--dyex-accent);
+  border: 2px solid #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+  cursor: pointer;
+  transition: transform 0.12s ease;
+}
+
+.dyex-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.15);
+}
+
+.dyex-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--dyex-accent);
+  border: 2px solid #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+  cursor: pointer;
+}
+
+.dyex-val {
+  min-width: 44px;
+  text-align: right;
+  font-size: 12px;
+  font-weight: 500;
+  color: #ff6b86;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Chips */
+.dyex-chip {
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--dyex-border-strong);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--dyex-text-sub);
+  font-family: inherit;
+  font-size: 11.5px;
+  line-height: 1.4;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.dyex-chip:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: var(--dyex-text);
+}
+
+.dyex-chip.is-active {
+  background: var(--dyex-accent-soft);
+  border-color: var(--dyex-accent-border);
+  color: #ffffff;
+}
+
+/* Grid */
+.dyex-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+  gap: 6px;
+}
+
+.dyex-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.dyex-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+/* Lists (Favorites / Presets / Blacklist) */
+.dyex-list,
+.dyex-fav-list {
+  max-height: 180px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dyex-list-item,
+.dyex-fav-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: var(--dyex-radius-sm);
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.dyex-list-item:hover,
+.dyex-fav-item:hover {
+  background: rgba(255, 255, 255, 0.065);
+}
+
+.dyex-list-text,
+.dyex-fav-text {
+  flex: 1 1 0;
+  min-width: 0;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+}
+
+.dyex-list-text:hover,
+.dyex-fav-text:hover {
+  color: #ff6b86;
+}
+
+/* Collapsible Legacy Helpers */
+.dyex-fold {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.dyex-fold-arrow {
+  display: inline-block;
+  transition: transform 0.15s ease;
+}
+
+.dyex-fold.is-open .dyex-fold-arrow {
+  transform: rotate(90deg);
+}
+
+.dyex-fold-body {
+  display: none;
+}
+
+.dyex-fold-body.is-open {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* Empty & Error States */
+.dyex-empty {
+  padding: 28px 16px;
+  text-align: center;
+  color: var(--dyex-text-muted);
+  font-size: 12.5px;
+  border: 1px dashed var(--dyex-border);
+  border-radius: var(--dyex-radius-md);
+}
+
+.dyex-error-box {
+  padding: 8px 10px;
+  border-radius: var(--dyex-radius-sm);
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  color: #fca5a5;
+  font-size: 12px;
+}
+
+/* ==================== Shadow DOM Toast Stack ==================== */
+
+#dyex-toast-stack {
+  position: fixed;
+  top: 72px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  z-index: 2147483647;
+  pointer-events: none;
+  max-width: min(420px, calc(100vw - 32px));
+}
+
+.dyex-toast {
+  padding: 8px 16px;
+  border-radius: 8px;
+  background: rgba(18, 18, 24, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: #ffffff;
+  font-size: 13px;
+  line-height: 1.4;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  opacity: 0;
+  transform: translateY(-6px) scale(0.96);
+  transition: opacity 0.18s ease, transform 0.18s ease;
+  word-break: break-word;
+  text-align: center;
+}
+
+.dyex-toast.is-show {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+
+.dyex-toast[data-type="success"] {
+  background: rgba(21, 128, 61, 0.94);
+  border-color: rgba(74, 222, 128, 0.35);
+}
+
+.dyex-toast[data-type="error"] {
+  background: rgba(185, 28, 28, 0.94);
+  border-color: rgba(248, 113, 113, 0.4);
+}
+
+.dyex-toast[data-type="warn"],
+.dyex-toast[data-type="warning"] {
+  background: rgba(180, 83, 9, 0.94);
+  border-color: rgba(251, 191, 36, 0.4);
+}
+
+/* ==================== Responsive Adjustments ==================== */
+
+@media (max-width: 460px) {
+  #dyex-panel {
+    width: calc(100vw - 16px);
+    max-width: calc(100vw - 16px);
+    max-height: calc(100vh - 24px);
+    border-radius: 12px;
+  }
+
+  .dyex-tabs {
+    gap: 2px;
+    padding: 6px 6px;
+  }
+
+  .dyex-tab {
+    font-size: 11px;
+    padding: 6px 2px;
+  }
+}

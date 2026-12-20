@@ -8,6 +8,7 @@ import {
   setSetting,
   onSettingChange,
 } from "../src/common/settings.js";
+import { createStorage, createMemoryBackend, STORAGE_KEYS } from "../src/core/storage.js";
 
 test("DEFAULTS 包含 autoFull 与 hideGiftBar 且默认关闭", () => {
   assert.equal(DEFAULTS.autoWebFull, false);
@@ -89,4 +90,87 @@ test("setSetting 保证 autoFull 与 autoWebFull 双向互斥并触发变更通�
   } finally {
     off();
   }
+});
+
+test("BUG-5 修复：setSetting 对循环发送间隔与限时强制走单键归一化夹取", () => {
+  resetSettingsCacheForTest();
+  const events = [];
+  const off = onSettingChange((k, v) => events.push([k, v]));
+
+  try {
+    setSetting("loopMin", 0);
+    assert.equal(getSettings().loopMin, 1000);
+
+    setSetting("loopMin", -500);
+    assert.equal(getSettings().loopMin, 1000);
+
+    // loopMin 超过当前 loopMax 时自动同步拉高 loopMax，确保 loopMax >= loopMin
+    events.length = 0;
+    setSetting("loopMin", 8000);
+    assert.equal(getSettings().loopMin, 8000);
+    assert.equal(getSettings().loopMax, 8000);
+    assert.deepEqual(events, [
+      ["loopMin", 8000],
+      ["loopMax", 8000],
+    ]);
+
+    // loopMax 低于当前 loopMin 时强制钳制至 loopMin
+    setSetting("loopMax", 2000);
+    assert.equal(getSettings().loopMax, 8000);
+
+    setSetting("loopLimitMin", 0);
+    assert.equal(getSettings().loopLimitMin, 1);
+
+    setSetting("dmFontSize", 999);
+    assert.equal(getSettings().dmFontSize, 40);
+
+    setSetting("dmArea", "invalid-area");
+    assert.equal(getSettings().dmArea, "half");
+  } finally {
+    off();
+  }
+});
+
+test("v1 -> v2 存储迁移幂等、保留全部存量字段与只读旧键备份", () => {
+  const legacySnapshot = {
+    autoQuality: false,
+    simpleMode: true,
+    simpleRestore: { gift: true, lucky: true, effect: false },
+    ballPos: { left: 120, top: 240 },
+    dmFavorites: ["  666  ", "666", "打卡"],
+    chatHistory: ["你好", "再见"],
+    shieldKeywords: "广告\n/^刷屏$/",
+    loopLines: ["第一句", "第二句"],
+    loopMin: 0,
+    loopLimitMin: 0,
+  };
+
+  const backend = createMemoryBackend({ [STORAGE_KEYS.LEGACY_GM]: legacySnapshot }, { mode: "gm" });
+  const s1 = createStorage({ backend });
+  const loaded = s1.getSettings();
+
+  assert.equal(loaded.autoQuality, false);
+  assert.equal(loaded.simpleMode, true);
+  assert.deepEqual(loaded.simpleRestore, { gift: true, lucky: true, effect: false });
+  assert.deepEqual(loaded.ballPos, { left: 120, top: 240 });
+  assert.deepEqual(loaded.dmFavorites, ["666", "打卡"]);
+  assert.deepEqual(loaded.chatHistory, ["你好", "再见"]);
+  assert.equal(loaded.shieldKeywords, "广告\n/^刷屏$/");
+  assert.equal(loaded.loopTexts, "第一句\n第二句");
+  assert.equal(loaded.loopMin, 1000);
+  assert.equal(loaded.loopLimitMin, 1);
+
+  // 分片键与 schemaVersion 均已落盘，且旧键完好无损
+  const dump = backend._dump();
+  assert.equal(dump[STORAGE_KEYS.SETTINGS].schemaVersion, 2);
+  assert.equal("dmFavorites" in dump[STORAGE_KEYS.SETTINGS], false);
+  assert.deepEqual(dump[STORAGE_KEYS.FAVORITES], ["666", "打卡"]);
+  assert.deepEqual(dump[STORAGE_KEYS.HISTORY], ["你好", "再见"]);
+  assert.deepEqual(dump[STORAGE_KEYS.LEGACY_GM], legacySnapshot);
+
+  // 修改 v2 数据后再次实例化存储，不得被旧键覆盖（幂等）
+  s1.setSetting("simpleMode", false);
+  const s2 = createStorage({ backend });
+  assert.equal(s2.getSettings().simpleMode, false);
+  assert.deepEqual(backend._dump()[STORAGE_KEYS.LEGACY_GM], legacySnapshot);
 });

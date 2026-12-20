@@ -1,0 +1,202 @@
+/* DouyinEX v0.2.0 — F044 Zero-Intrusion Single-Instance Open Shadow DOM Chat Overlay Bar
+ * Strictly isolated inside #dyex-chat-bar-host ShadowRoot; ZERO Light DOM mutation.
+ */
+
+:host {
+  all: initial !important;
+  position: fixed !important;
+  top: 0 !important;
+  left: 0 !important;
+  width: 0 !important;
+  height: 0 !important;
+  overflow: visible !important;
+  z-index: 2147482900 !important;
+  pointer-events: none !important;
+  color-scheme: dark;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", sans-serif !important;
+  font-size: 12px !important;
+  line-height: 1 !important;
+}
+
+.dyex-bar-root,
+.dyex-bar-root *,
+.dyex-bar-root *::before,
+.dyex-bar-root *::after {
+  box-sizing: border-box;
+}
+
+.dyex-chat-bar {
+  position: fixed;
+  left: 0;
+  top: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 3px;
+  border-radius: 999px;
+  background: rgba(18, 18, 24, 0.84);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4), 0 0 0 1px rgba(0, 0, 0, 0.2);
+  backdrop-filter: blur(10px) saturate(130%);
+  -webkit-backdrop-filter: blur(10px) saturate(130%);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translateY(2px) scale(0.97);
+  transition: opacity 0.12s ease, transform 0.12s ease, visibility 0.12s ease, background 0.12s ease;
+  white-space: nowrap;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.dyex-chat-bar:hover {
+  background: rgba(18, 18, 24, 0.96);
+}
+
+.dyex-chat-bar.is-visible {
+  opacity: 0.92;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translateY(0) scale(1);
+}
+
+.dyex-chat-bar.is-visible:hover {
+  opacity: 1;
+}
+
+.dyex-bar-btn {
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 20px;
+  min-width: 20px;
+  padding: 0 4px;
+  margin: 0;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  color: #f3f4f6;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease, opacity 0.12s ease,
+    transform 0.08s ease;
+}
+
+.dyex-bar-btn svg {
+  width: 12px;
+  height: 12px;
+  display: block;
+  pointer-events: none;
+}
+
+.dyex-bar-btn-icon {
+  width: 20px;
+  padding: 0;
+}
+
+.dyex-bar-btn-plus {
+  padding: 0 6px;
+}
+
+.dyex-bar-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+}
+
+.dyex-bar-btn:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+.dyex-bar-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.dyex-bar-btn.is-hidden {
+  display: none;
+}
+
+.dyex-bar-btn-plus {
+  background: rgba(254, 44, 85, 0.9);
+  border-color: rgba(254, 44, 85, 0.95);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.dyex-bar-btn-plus:hover:not(:disabled) {
+  background: #ff4569;
+  border-color: #ff4569;
+}
+
+.dyex-bar-btn-plus.is-cooldown {
+  opacity: 0.55;
+  background: rgba(254, 44, 85, 0.45);
+  border-color: rgba(254, 44, 85, 0.5);
+  cursor: wait;
+}
+
+.dyex-bar-btn-fav {
+  background: rgba(245, 166, 35, 0.18);
+  border-color: rgba(245, 166, 35, 0.44);
+  color: #fcd34d;
+}
+
+.dyex-bar-btn-fav:hover:not(:disabled) {
+  background: rgba(245, 166, 35, 0.3);
+  border-color: rgba(245, 166, 35, 0.65);
+  color: #fef3c7;
+}
+
+.dyex-bar-btn-fav.is-fav {
+  background: rgba(245, 166, 35, 0.88);
+  border-color: rgba(245, 166, 35, 0.95);
+  color: #18181b;
+  font-weight: 600;
+}
+
+.dyex-bar-btn-block {
+  background: rgba(239, 68, 68, 0.16);
+  border-color: rgba(239, 68, 68, 0.4);
+  color: #fca5a5;
+}
+
+.dyex-bar-btn-block:hover:not(:disabled) {
+  background: rgba(220, 38, 38, 0.92);
+  border-color: rgba(220, 38, 38, 0.95);
+  color: #ffffff;
+}
+
+.dyex-scroll-lock-badge {
+  position: fixed;
+  left: 0;
+  top: 0;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(18, 18, 24, 0.88);
+  border: 1px solid rgba(254, 44, 85, 0.45);
+  color: #fda4af;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.2;
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.14s ease, visibility 0.14s ease;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.38);
+  white-space: nowrap;
+}
+
+.dyex-scroll-lock-badge.is-visible {
+  opacity: 1;
+  visibility: visible;
+}

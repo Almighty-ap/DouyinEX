@@ -1,0 +1,478 @@
+/**
+ * F031 Web Audio 增益引擎（零第三方依赖）：
+ * AudioContext → MediaElementAudioSourceNode → GainNode (1.0–4.0)
+ *   → [DynamicsCompressorNode] → [BiquadFilterNode EQ 链] → outputNode
+ *     ├── audioCtx.destination
+ *     └── [MediaStreamAudioDestinationNode]（供 CameraCapture 零耦合录屏取音轨）
+ *
+ * 关键不变量：
+ * 1. 模块级 WeakMap 注册表确保每个 <video> 全生命周期最多调用一次 createMediaElementSource；
+ * 2. 默认态零 AudioContext 初始化；仅在增益 > 100% 或压限/EQ 启用且满足用户手势时懒激活；
+ * 3. H.265 WASM <canvas> 软解、SecurityError 或跨域无 CORS 源自动降级旁路。
+ */
+
+import { win } from "../../common/env.js";
+import {
+  COMPRESSOR_DEFAULTS,
+  GAIN_PCT_DEFAULT,
+  clampGainPercent,
+  percentToGain,
+  gainToDb,
+  normalizeEqPreset,
+  getEqPreset,
+  isAudioBoostActive,
+  shouldDegradeMediaSurface,
+  detectPotentialCorsRestriction,
+  createVideoAudioBindRegistry,
+} from "../../lib/audioGain.js";
+
+// 模块级 WeakMap：跨 SPA 切房 / 模块重载永久记住已绑定的 <video> 元素，彻底杜绝 InvalidStateError
+const videoBindRegistry = createVideoAudioBindRegistry();
+
+let hasSeenUserGesture = false;
+
+function getAudioContextCtor() {
+  const host = win || globalThis;
+  return (
+    host?.AudioContext ||
+    host?.webkitAudioContext ||
+    (typeof AudioContext !== "undefined" ? AudioContext : null) ||
+    (typeof webkitAudioContext !== "undefined" ? webkitAudioContext : null)
+  );
+}
+
+function isUserGestureAvailable(fromGesture) {
+  if (fromGesture || hasSeenUserGesture) return true;
+  if (typeof navigator !== "undefined" && navigator.userActivation) {
+    return !!navigator.userActivation.hasBeenActive;
+  }
+  return false;
+}
+
+function createAudioGraphForVideo(video) {
+  const AudioCtxCtor = getAudioContextCtor();
+  if (typeof AudioCtxCtor !== "function") {
+    const err = new Error("当前浏览器不支持 Web Audio API");
+    err.dyexReason = "unsupported";
+    throw err;
+  }
+
+  const audioCtx = new AudioCtxCtor();
+  let sourceNode;
+  try {
+    sourceNode = audioCtx.createMediaElementSource(video);
+  } catch (err) {
+    try {
+      audioCtx.close?.().catch?.(() => {});
+    } catch {}
+    throw err;
+  }
+
+  const gainNode = audioCtx.createGain();
+  gainNode.gain.value = 1.0;
+
+  const compressorNode = audioCtx.createDynamicsCompressor();
+  compressorNode.threshold.value = COMPRESSOR_DEFAULTS.threshold;
+  compressorNode.knee.value = COMPRESSOR_DEFAULTS.knee;
+  compressorNode.ratio.value = COMPRESSOR_DEFAULTS.ratio;
+  compressorNode.attack.value = COMPRESSOR_DEFAULTS.attack;
+  compressorNode.release.value = COMPRESSOR_DEFAULTS.release;
+
+  // 独立输出汇聚节点：向 destination 与可选 streamDest 分发，切换压限/EQ 时永不中断录屏音轨
+  const outputNode = audioCtx.createGain();
+  outputNode.gain.value = 1.0;
+
+  sourceNode.connect(gainNode);
+  gainNode.connect(outputNode);
+  outputNode.connect(audioCtx.destination);
+
+  return {
+    video,
+    audioCtx,
+    sourceNode,
+    gainNode,
+    compressorNode,
+    eqNodes: [],
+    outputNode,
+    streamDest: null,
+    compressorConnected: false,
+    activeEqPreset: "default",
+    currentGain: 1.0,
+  };
+}
+
+function safeDisconnect(node) {
+  if (!node || typeof node.disconnect !== "function") return;
+  try {
+    node.disconnect();
+  } catch {}
+}
+
+function applyGraphParams(graph, { gainPct = GAIN_PCT_DEFAULT, compressor = false, eqPreset = "default" }) {
+  if (!graph || !graph.audioCtx || graph.audioCtx.state === "closed") return;
+
+  const linearGain = percentToGain(gainPct);
+  const now = Number.isFinite(graph.audioCtx.currentTime) ? graph.audioCtx.currentTime : 0;
+  try {
+    if (typeof graph.gainNode.gain.setTargetAtTime === "function") {
+      graph.gainNode.gain.setTargetAtTime(linearGain, now, 0.015);
+    } else {
+      graph.gainNode.gain.value = linearGain;
+    }
+  } catch {
+    graph.gainNode.gain.value = linearGain;
+  }
+  graph.currentGain = linearGain;
+
+  const nextComp = !!compressor;
+  const nextEq = normalizeEqPreset(eqPreset, "default");
+
+  if (nextComp === graph.compressorConnected && nextEq === graph.activeEqPreset) {
+    return;
+  }
+
+  // 仅重连 gainNode -> [compressor] -> [eqNodes] -> outputNode，不动 sourceNode 与 outputNode 下游
+  safeDisconnect(graph.gainNode);
+  safeDisconnect(graph.compressorNode);
+  for (const node of graph.eqNodes) {
+    safeDisconnect(node);
+  }
+
+  const presetSpec = getEqPreset(nextEq);
+  const eqNodes = [];
+  for (const f of presetSpec.filters) {
+    try {
+      const biquad = graph.audioCtx.createBiquadFilter();
+      biquad.type = f.type;
+      biquad.frequency.value = f.frequency;
+      if (biquad.gain && f.gain !== undefined) biquad.gain.value = f.gain;
+      if (biquad.Q && f.Q !== undefined) biquad.Q.value = f.Q;
+      eqNodes.push(biquad);
+    } catch {}
+  }
+
+  let tail = graph.gainNode;
+  if (nextComp) {
+    tail.connect(graph.compressorNode);
+    tail = graph.compressorNode;
+  }
+  for (const node of eqNodes) {
+    tail.connect(node);
+    tail = node;
+  }
+  tail.connect(graph.outputNode);
+
+  graph.eqNodes = eqNodes;
+  graph.compressorConnected = nextComp;
+  graph.activeEqPreset = nextEq;
+}
+
+function bypassVideoGraph(video) {
+  const graph = videoBindRegistry.get(video);
+  if (!graph) return;
+  applyGraphParams(graph, {
+    gainPct: GAIN_PCT_DEFAULT,
+    compressor: false,
+    eqPreset: "default",
+  });
+}
+
+function classifyBindError(err) {
+  if (err?.dyexReason === "unsupported") {
+    return {
+      reason: "unsupported",
+      message: "当前浏览器不支持 Web Audio API，已自动停用音量增强",
+    };
+  }
+  if (err?.name === "SecurityError") {
+    return {
+      reason: "cors",
+      message: "视频流受跨域 (CORS) 安全限制，Web Audio 增益已自动停用并直通原声",
+    };
+  }
+  if (err?.name === "InvalidStateError") {
+    return {
+      reason: "already_bound",
+      message: "该播放器音频节点已被页面其他模块占用，已自动旁路",
+    };
+  }
+  return {
+    reason: "audio_error",
+    message: `Web Audio 初始化失败，已自动直通原声 (${err?.message || "未知错误"})`,
+  };
+}
+
+/**
+ * 为 `ctx.player.registerAudioStreamProvider` 提供增强音频流：
+ * 仅当该 `<video>` 已绑定 Web Audio 图时懒创建 `MediaStreamAudioDestinationNode` 并返回其 stream，
+ * 未绑定时返回 `null` 让 `CameraCapture` 直接走 `<video>.captureStream()`。
+ */
+export function getEnhancedAudioStreamForVideo(video) {
+  const graph = videoBindRegistry.get(video);
+  if (!graph || !graph.audioCtx || graph.audioCtx.state === "closed") {
+    return null;
+  }
+  if (!graph.streamDest) {
+    if (typeof graph.audioCtx.createMediaStreamDestination !== "function") {
+      return null;
+    }
+    try {
+      graph.streamDest = graph.audioCtx.createMediaStreamDestination();
+      graph.outputNode.connect(graph.streamDest);
+    } catch {
+      graph.streamDest = null;
+      return null;
+    }
+  }
+  if (graph.audioCtx.state === "suspended") {
+    try {
+      graph.audioCtx.resume?.().catch?.(() => {});
+    } catch {}
+  }
+  return graph.streamDest?.stream || null;
+}
+
+/**
+ * 创建与房间生命周期绑定的 AudioBoost 运行时控制器。
+ */
+export function createAudioBoostController(ctx, { onStateChange, notifyToast } = {}) {
+  const { signal } = ctx;
+  let gestureListenerArmed = false;
+  let lastNotifiedFailureKey = "";
+  let state = {
+    status: "idle",
+    reason: null,
+    message: "未启用（直通原声，零 AudioContext 开销）",
+    gainPct: GAIN_PCT_DEFAULT,
+    db: 0,
+    compressor: false,
+    eqPreset: "default",
+  };
+
+  function setState(next) {
+    state = { ...state, ...next };
+    if (state.status !== "degraded") {
+      lastNotifiedFailureKey = "";
+    }
+    onStateChange?.(state);
+    return state;
+  }
+
+  function readCurrentSettings() {
+    const s = ctx.getSettings?.() || {};
+    return {
+      audioGainPct: clampGainPercent(s.audioGainPct, GAIN_PCT_DEFAULT),
+      audioCompressor: !!s.audioCompressor,
+      audioEqPreset: normalizeEqPreset(s.audioEqPreset, "default"),
+    };
+  }
+
+  function armGestureWakeup() {
+    if (gestureListenerArmed || signal.aborted || typeof document === "undefined") return;
+    gestureListenerArmed = true;
+
+    const onGesture = () => {
+      hasSeenUserGesture = true;
+      gestureListenerArmed = false;
+      removeListeners();
+      if (!signal.aborted) {
+        sync({ fromGesture: true, notifyOnError: false });
+      }
+    };
+
+    const removeListeners = () => {
+      document.removeEventListener("pointerdown", onGesture, true);
+      document.removeEventListener("keydown", onGesture, true);
+      document.removeEventListener("touchstart", onGesture, true);
+    };
+
+    document.addEventListener("pointerdown", onGesture, true);
+    document.addEventListener("keydown", onGesture, true);
+    document.addEventListener("touchstart", onGesture, true);
+    signal.addEventListener("abort", removeListeners, { once: true });
+  }
+
+  function resumeIfSuspended(graph) {
+    if (!graph?.audioCtx || graph.audioCtx.state !== "suspended") return;
+    try {
+      const p = graph.audioCtx.resume?.();
+      if (p && typeof p.then === "function") {
+        p.then(() => {
+          if (!signal.aborted && state.status === "active") {
+            setState({ audioState: graph.audioCtx.state });
+          }
+        }).catch(() => {
+          armGestureWakeup();
+        });
+      }
+    } catch {
+      armGestureWakeup();
+    }
+  }
+
+  function maybeToastFailure(reason, message, notifyOnError) {
+    if (!notifyOnError || !message) return;
+    const key = `${reason}:${message}`;
+    if (key === lastNotifiedFailureKey) return;
+    lastNotifiedFailureKey = key;
+    notifyToast?.(message, "warn", 3200);
+  }
+
+  function sync({ fromGesture = false, notifyOnError = false } = {}) {
+    if (signal.aborted) return state;
+    if (fromGesture) hasSeenUserGesture = true;
+
+    const cfg = readCurrentSettings();
+    const active = isAudioBoostActive(cfg);
+    const db = gainToDb(percentToGain(cfg.audioGainPct));
+    const surface = ctx.player?.getMediaSurface?.();
+    const surfaceCheck = shouldDegradeMediaSurface(surface);
+
+    if (surfaceCheck.degrade) {
+      if (surfaceCheck.reason === "wasm-canvas") {
+        maybeToastFailure(surfaceCheck.reason, surfaceCheck.message, notifyOnError && active);
+        return setState({
+          status: "degraded",
+          reason: surfaceCheck.reason,
+          message: surfaceCheck.message,
+          gainPct: cfg.audioGainPct,
+          db,
+          compressor: cfg.audioCompressor,
+          eqPreset: cfg.audioEqPreset,
+        });
+      }
+      return setState({
+        status: active ? "waiting-video" : "idle",
+        reason: surfaceCheck.reason,
+        message: active ? "等待播放器就绪后自动启用音频增强…" : "未启用（直通原声，零 AudioContext 开销）",
+        gainPct: cfg.audioGainPct,
+        db,
+        compressor: cfg.audioCompressor,
+        eqPreset: cfg.audioEqPreset,
+      });
+    }
+
+    const video = surface.video;
+
+    if (!active) {
+      if (videoBindRegistry.has(video)) {
+        bypassVideoGraph(video);
+      }
+      return setState({
+        status: "idle",
+        reason: null,
+        message: "未启用（直通原声）",
+        gainPct: cfg.audioGainPct,
+        db: 0,
+        compressor: false,
+        eqPreset: "default",
+      });
+    }
+
+    const prevFailure = videoBindRegistry.getFailure(video);
+    if (prevFailure) {
+      maybeToastFailure(prevFailure.reason, prevFailure.message, notifyOnError);
+      return setState({
+        status: "degraded",
+        reason: prevFailure.reason,
+        message: prevFailure.message,
+        gainPct: cfg.audioGainPct,
+        db,
+        compressor: cfg.audioCompressor,
+        eqPreset: cfg.audioEqPreset,
+      });
+    }
+
+    if (!videoBindRegistry.has(video)) {
+      const corsCheck = detectPotentialCorsRestriction({
+        currentSrc: video.currentSrc,
+        src: video.src,
+        hasSrcObject: !!video.srcObject,
+        crossOrigin: video.crossOrigin,
+        pageOrigin: typeof location !== "undefined" ? location.origin : "",
+      });
+      if (corsCheck.blocked) {
+        videoBindRegistry.markFailed(video, corsCheck);
+        maybeToastFailure(corsCheck.reason, corsCheck.message, notifyOnError);
+        return setState({
+          status: "degraded",
+          reason: corsCheck.reason,
+          message: corsCheck.message,
+          gainPct: cfg.audioGainPct,
+          db,
+          compressor: cfg.audioCompressor,
+          eqPreset: cfg.audioEqPreset,
+        });
+      }
+
+      if (!isUserGestureAvailable(fromGesture)) {
+        armGestureWakeup();
+        return setState({
+          status: "waiting-gesture",
+          reason: "autoplay_guard",
+          message: "等待页面任意点击或按键后启用音频增强（避免影响直播自动播放）",
+          gainPct: cfg.audioGainPct,
+          db,
+          compressor: cfg.audioCompressor,
+          eqPreset: cfg.audioEqPreset,
+        });
+      }
+    }
+
+    let graph;
+    try {
+      const bound = videoBindRegistry.getOrCreate(video, createAudioGraphForVideo);
+      graph = bound.record;
+    } catch (err) {
+      const info = classifyBindError(err);
+      videoBindRegistry.markFailed(video, info);
+      maybeToastFailure(info.reason, info.message, notifyOnError);
+      return setState({
+        status: "degraded",
+        reason: info.reason,
+        message: info.message,
+        gainPct: cfg.audioGainPct,
+        db,
+        compressor: cfg.audioCompressor,
+        eqPreset: cfg.audioEqPreset,
+      });
+    }
+
+    applyGraphParams(graph, {
+      gainPct: cfg.audioGainPct,
+      compressor: cfg.audioCompressor,
+      eqPreset: cfg.audioEqPreset,
+    });
+    resumeIfSuspended(graph);
+
+    const preset = getEqPreset(cfg.audioEqPreset);
+    const parts = [`增益 ${cfg.audioGainPct}% (+${db.toFixed(1)} dB)`];
+    if (cfg.audioCompressor) parts.push("防破音压限");
+    if (cfg.audioEqPreset !== "default") parts.push(`EQ: ${preset.label}`);
+
+    return setState({
+      status: "active",
+      reason: null,
+      message: `已启用：${parts.join(" · ")}`,
+      gainPct: cfg.audioGainPct,
+      db,
+      compressor: cfg.audioCompressor,
+      eqPreset: cfg.audioEqPreset,
+      audioState: graph.audioCtx.state,
+    });
+  }
+
+  function dispose() {
+    // 切房卸载时切回 100% 透明直通，绝不关闭已绑定 <video> 的 AudioContext（防复用元素失声）
+    const video = ctx.player?.getVideo?.();
+    if (video && videoBindRegistry.has(video)) {
+      bypassVideoGraph(video);
+    }
+  }
+
+  return {
+    sync,
+    getState: () => state,
+    dispose,
+  };
+}

@@ -1,0 +1,42 @@
+/* 聊天条目的悬停按钮（Light DOM，仅在 legacy-chat-hover-btns 激活时注入 document.head）：
+   绝对定位，不参与条目排版。
+   若按行内元素插入，每条消息会被撑高一行（实测单行条目 34px → 56px），
+   脚本逐条注入时列表内容会持续跳动，可视条数也几乎少一半。 */
+.webcast-chatroom___item {
+  position: relative;
+}
+
+.dyex-plus1,
+.dyex-fav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  margin: 0;
+  padding: 0 6px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 18px;
+  white-space: nowrap;
+  background: #fff;
+  border: 1px solid #fe2c55;
+  color: #fe2c55;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity .15s;
+  user-select: none;
+}
+
+.dyex-plus1 {
+  right: 48px;
+}
+
+.dyex-fav {
+  right: 4px;
+  border-color: #f5a623;
+  color: #f5a623;
+}
+
+.webcast-chatroom___item:hover .dyex-plus1,
+.webcast-chatroom___item:hover .dyex-fav {
+  opacity: 1;
+}

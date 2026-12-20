@@ -1,0 +1,843 @@
+/**
+ * 公屏增强与深度净化纯函数库（零 DOM / GM / CSS 依赖，纯 Node 可单测）：
+ * - 用户名与消息正文解析（兼容中英文冒号、零宽字符与进场/点赞/分享/关注系统行）
+ * - 点赞 / 分享 / 关注系统流水识别（F051）
+ * - 单房 + 全局双作用域用户黑名单 CRUD 与匹配（`dyex:blacklist`）
+ * - 800ms `+1` 冷却门控
+ * - 零侵入公屏悬浮操作条容器/视口双重钳位几何计算（F044）
+ * - F046 精简徽章（严格豁免正文表情 img）/ F047 拉高公屏 / F051 底部进场条与安全占位隐藏 CSS 生成器
+ */
+
+export const PLUS1_COOLDOWN_MS = 800;
+export const BLACKLIST_GLOBAL_MAX = 500;
+export const BLACKLIST_ROOM_MAX = 200;
+export const BLACKLIST_MAX_ROOMS = 100;
+export const SAFE_HIDE_MODES = Object.freeze(["collapse", "visibility"]);
+
+const INVISIBLE_CHARS_RE = /[\u200b-\u200f\u202a-\u202e\ufeff]/g;
+const COLON_SPLIT_RE = /^([^：:]{1,48})[：:]\s*(.*)$/;
+
+const ENTER_SUFFIX_RE = /(?:来了|进入了?直播间|加入了?直播间)$/;
+const GIFT_PHRASE_RE = /^(?:送出了|赠送了|送给|打赏了)\b|^(?:送出了|赠送了|送给|打赏了)/;
+const GIFT_INLINE_RE = /\s+(?:送出了|赠送了|送给|打赏了)\s*/;
+
+const LIKE_EXACT_RE = /^(?:为主播|给主播)?(?:点赞了(?:直播间)?|点了赞)$/;
+const SHARE_EXACT_RE = /^分享了(?:直播间|本场直播|这场直播)$/;
+const FOLLOW_EXACT_RE = /^关注了(?:主播|直播间|TA|ta)$/;
+
+const LIKE_SUFFIX_RE = /(?:为主播点赞了|给主播点赞了|给主播点了赞|点赞了直播间|点赞了)$/;
+const SHARE_SUFFIX_RE = /(?:分享了直播间|分享了本场直播|分享了这场直播)$/;
+const FOLLOW_SUFFIX_RE = /(?:关注了主播|关注了直播间|关注了TA|关注了ta)$/;
+
+function cleanInvisible(str) {
+  return String(str == null ? "" : str).replace(INVISIBLE_CHARS_RE, "");
+}
+
+/** 规范化聊天文本：清理不可见方向/零宽字符并折叠连续空白 */
+export function normalizeChatText(raw) {
+  return cleanInvisible(raw).replace(/\s+/g, " ").trim();
+}
+
+/** 规范化用户名文本 */
+export function normalizeUsername(raw) {
+  return normalizeChatText(raw).replace(/^[＠@]+/, "").trim();
+}
+
+function canonicalUserKey(name) {
+  return normalizeUsername(name).toLowerCase();
+}
+
+function normalizeUserId(raw) {
+  if (raw === undefined || raw === null) return "";
+  return cleanInvisible(String(raw)).trim();
+}
+
+function normalizeRoomId(webRid) {
+  if (webRid === undefined || webRid === null) return "";
+  return String(webRid).trim();
+}
+
+/**
+ * 解析一条公屏消息文本：
+ * - 优先按首个「：」或「:」拆分「用户名」与「正文」（避免把正文里 `12:30` 误拆成用户名）；
+ * - 若无冒号分隔符，则识别进场/点赞/分享/关注/送礼等系统行中的前置用户名。
+ */
+export function parseChatRowText(rawText) {
+  const raw = normalizeChatText(rawText);
+  if (!raw) {
+    return { raw: "", username: "", content: "", hasSeparator: false };
+  }
+
+  const colonMatch = raw.match(COLON_SPLIT_RE);
+  if (colonMatch) {
+    const username = normalizeUsername(colonMatch[1]);
+    const content = normalizeChatText(colonMatch[2]);
+    if (username) {
+      return { raw, username, content, hasSeparator: true };
+    }
+  }
+
+  // 无冒号时，仅对明确的系统行为后缀提取前缀用户名
+  const suffixMatchers = [
+    LIKE_SUFFIX_RE,
+    SHARE_SUFFIX_RE,
+    FOLLOW_SUFFIX_RE,
+    ENTER_SUFFIX_RE,
+  ];
+  for (const re of suffixMatchers) {
+    const m = raw.match(re);
+    if (m && m.index > 0) {
+      const prefix = normalizeUsername(raw.slice(0, m.index));
+      if (prefix && prefix.length <= 48) {
+        return { raw, username: prefix, content: raw.slice(m.index).trim(), hasSeparator: false };
+      }
+    }
+  }
+
+  const giftIdx = raw.search(GIFT_INLINE_RE);
+  if (giftIdx > 0) {
+    const prefix = normalizeUsername(raw.slice(0, giftIdx));
+    if (prefix && prefix.length <= 48) {
+      return { raw, username: prefix, content: raw.slice(giftIdx).trim(), hasSeparator: false };
+    }
+  }
+
+  return { raw, username: "", content: raw, hasSeparator: false };
+}
+
+/** 从公屏文本中提取用户名，无法可靠识别时返回空字符串 */
+export function extractUsername(rawText) {
+  return parseChatRowText(rawText).username;
+}
+
+/** 从公屏文本中提取消息正文（去除「用户名：」前缀） */
+export function extractMessageContent(rawText) {
+  const parsed = parseChatRowText(rawText);
+  if (parsed.hasSeparator) return parsed.content;
+  return parsed.raw;
+}
+
+/** 格式化 `@用户名 ` 回复前缀 */
+export function formatMention(username) {
+  const clean = normalizeUsername(username);
+  return clean ? `@${clean} ` : "";
+}
+
+/**
+ * 识别「点赞 / 分享 / 关注」系统提示行（F051）：
+ * - 当 DOM 已确认含普通正文表情容器（`hasChatContentNode: true`）时返回 `null`，避免误伤观众正常发言；
+ * - 有冒号时仅匹配整段正文为系统短语的情况；无冒号时匹配结尾系统短语。
+ */
+export function detectSystemSpamKind(rawText, { hasChatContentNode = false } = {}) {
+  if (hasChatContentNode) return null;
+  const raw = normalizeChatText(rawText);
+  if (!raw) return null;
+
+  const colonMatch = raw.match(COLON_SPLIT_RE);
+  if (colonMatch) {
+    const body = normalizeChatText(colonMatch[2]);
+    if (!body) return null;
+    if (LIKE_EXACT_RE.test(body)) return "like";
+    if (SHARE_EXACT_RE.test(body)) return "share";
+    if (FOLLOW_EXACT_RE.test(body)) return "follow";
+    return null;
+  }
+
+  if (LIKE_SUFFIX_RE.test(raw)) return "like";
+  if (SHARE_SUFFIX_RE.test(raw)) return "share";
+  if (FOLLOW_SUFFIX_RE.test(raw)) return "follow";
+  return null;
+}
+
+/** 是否为点赞 / 分享 / 关注系统流水 */
+export function isLikeShareFollowSpam(rawText, opts = {}) {
+  return detectSystemSpamKind(rawText, opts) !== null;
+}
+
+/** 是否为进场提示行（如「张三 来了」「张三 进入了直播间」） */
+export function isEnterRowText(rawText) {
+  const raw = normalizeChatText(rawText);
+  if (!raw) return false;
+  if (COLON_SPLIT_RE.test(raw)) return false;
+  return ENTER_SUFFIX_RE.test(raw);
+}
+
+/** 是否为送礼流水行 */
+export function isGiftRowText(rawText, { hasChatContentNode = false } = {}) {
+  if (hasChatContentNode) return false;
+  const raw = normalizeChatText(rawText);
+  if (!raw) return false;
+  const colonMatch = raw.match(COLON_SPLIT_RE);
+  if (colonMatch) {
+    return GIFT_PHRASE_RE.test(normalizeChatText(colonMatch[2]));
+  }
+  return GIFT_INLINE_RE.test(raw);
+}
+
+/**
+ * 判断一条公屏条目是否应弹出悬停快捷操作条：
+ * 排除系统公告、空行、进场行、点赞/分享/关注流水与送礼行。
+ */
+export function isOverlayActionableRow(
+  rawText,
+  { hasChatContentNode = false, isSystemNode = false } = {}
+) {
+  if (isSystemNode) return false;
+  const raw = normalizeChatText(rawText);
+  if (!raw) return false;
+  if (isEnterRowText(raw)) return false;
+  if (isLikeShareFollowSpam(raw, { hasChatContentNode })) return false;
+  if (isGiftRowText(raw, { hasChatContentNode })) return false;
+  const content = extractMessageContent(raw);
+  return content.length > 0;
+}
+
+/* ==================== 黑名单 CRUD 与双作用域匹配 (`dyex:blacklist`) ==================== */
+
+function normalizeEntry(item) {
+  if (typeof item === "string") {
+    const nickname = normalizeUsername(item);
+    if (!nickname) return null;
+    return { nickname, userId: "", addedAt: 0 };
+  }
+  if (!item || typeof item !== "object") return null;
+  const nickname = normalizeUsername(item.nickname ?? item.name ?? item.username ?? "");
+  const userId = normalizeUserId(item.userId ?? item.id ?? item.uid ?? "");
+  if (!nickname && !userId) return null;
+  const addedAt = Number.isFinite(Number(item.addedAt)) ? Number(item.addedAt) : 0;
+  return { nickname, userId, addedAt };
+}
+
+function sameUserEntry(a, b) {
+  if (!a || !b) return false;
+  if (a.userId && b.userId && a.userId === b.userId) return true;
+  const ka = canonicalUserKey(a.nickname);
+  const kb = canonicalUserKey(b.nickname);
+  return !!ka && !!kb && ka === kb;
+}
+
+function normalizeEntryList(rawList, max) {
+  const out = [];
+  for (const raw of Array.isArray(rawList) ? rawList : []) {
+    const entry = normalizeEntry(raw);
+    if (!entry) continue;
+    const idx = out.findIndex((existing) => sameUserEntry(existing, entry));
+    if (idx !== -1) {
+      // 合并补全缺失的 userId 或 nickname，保留原顺序
+      if (!out[idx].userId && entry.userId) out[idx].userId = entry.userId;
+      if (!out[idx].nickname && entry.nickname) out[idx].nickname = entry.nickname;
+      continue;
+    }
+    out.push(entry);
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+/**
+ * 归一化 `dyex:blacklist` 分片结构：`{ users: Entry[], rooms: Record<string, Entry[]> }`。
+ */
+export function normalizeBlacklist(raw) {
+  const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const users = normalizeEntryList(src.users, BLACKLIST_GLOBAL_MAX);
+  const rooms = {};
+
+  if (src.rooms && typeof src.rooms === "object" && !Array.isArray(src.rooms)) {
+    let roomCount = 0;
+    for (const [rawRid, list] of Object.entries(src.rooms)) {
+      const rid = normalizeRoomId(rawRid);
+      if (!rid) continue;
+      const cleaned = normalizeEntryList(list, BLACKLIST_ROOM_MAX);
+      if (!cleaned.length) continue;
+      rooms[rid] = cleaned;
+      roomCount += 1;
+      if (roomCount >= BLACKLIST_MAX_ROOMS) break;
+    }
+  }
+
+  return { users, rooms };
+}
+
+function upsertIntoList(list, entry, max) {
+  const next = list.map((it) => ({ ...it }));
+  const idx = next.findIndex((existing) => sameUserEntry(existing, entry));
+  if (idx !== -1) {
+    const existing = next[idx];
+    const merged = {
+      nickname: existing.nickname || entry.nickname,
+      userId: existing.userId || entry.userId,
+      addedAt: existing.addedAt || entry.addedAt,
+    };
+    next[idx] = merged;
+    return next;
+  }
+  return [entry, ...next].slice(0, max);
+}
+
+/**
+ * 添加拉黑用户（不修改入参，返回新的归一化黑名单对象）：
+ * - `scope: "global"` 写入 `users`；
+ * - `scope: "room"` 写入 `rooms[webRid]`（若未提供有效 `webRid` 则安全不写入，避免误污染全局）。
+ */
+export function addBlockedUser(
+  blacklist,
+  user,
+  { scope = "room", webRid = null, now = Date.now() } = {}
+) {
+  const cur = normalizeBlacklist(blacklist);
+  const base = normalizeEntry(user);
+  if (!base) return cur;
+
+  const entry = {
+    nickname: base.nickname,
+    userId: base.userId,
+    addedAt: Number.isFinite(Number(now)) ? Number(now) : Date.now(),
+  };
+
+  if (scope === "global") {
+    return {
+      users: upsertIntoList(cur.users, entry, BLACKLIST_GLOBAL_MAX),
+      rooms: { ...cur.rooms },
+    };
+  }
+
+  const rid = normalizeRoomId(webRid);
+  if (!rid) return cur;
+
+  const nextRooms = { ...cur.rooms };
+  nextRooms[rid] = upsertIntoList(cur.rooms[rid] || [], entry, BLACKLIST_ROOM_MAX);
+
+  // 超出最大房间数时淘汰最早的非当前房间键
+  const roomKeys = Object.keys(nextRooms);
+  if (roomKeys.length > BLACKLIST_MAX_ROOMS) {
+    for (const k of roomKeys) {
+      if (k === rid) continue;
+      delete nextRooms[k];
+      if (Object.keys(nextRooms).length <= BLACKLIST_MAX_ROOMS) break;
+    }
+  }
+
+  return {
+    users: cur.users.map((it) => ({ ...it })),
+    rooms: nextRooms,
+  };
+}
+
+/**
+ * 移除拉黑用户（支持 `scope: "global" | "room" | "all"`，不修改入参）。
+ */
+export function removeBlockedUser(
+  blacklist,
+  target,
+  { scope = "all", webRid = null } = {}
+) {
+  const cur = normalizeBlacklist(blacklist);
+  const needle = normalizeEntry(target);
+  if (!needle) return cur;
+
+  const filterOut = (list) => list.filter((entry) => !sameUserEntry(entry, needle));
+  const nextUsers =
+    scope === "global" || scope === "all"
+      ? filterOut(cur.users)
+      : cur.users.map((it) => ({ ...it }));
+
+  const nextRooms = {};
+  const targetRid = normalizeRoomId(webRid);
+
+  for (const [rid, list] of Object.entries(cur.rooms)) {
+    const shouldFilterRoom =
+      (scope === "room" && targetRid && rid === targetRid) ||
+      (scope === "all" && (!targetRid || rid === targetRid));
+    const updated = shouldFilterRoom ? filterOut(list) : list.map((it) => ({ ...it }));
+    if (updated.length) nextRooms[rid] = updated;
+  }
+
+  return { users: nextUsers, rooms: nextRooms };
+}
+
+/**
+ * 查询候选用户是否命中黑名单，返回命中作用域（`"global"` / `"room"` / `null`）与条目。
+ */
+export function getBlockMatch(blacklist, candidate, { webRid = null } = {}) {
+  const cur = normalizeBlacklist(blacklist);
+  const probe = normalizeEntry(candidate);
+  if (!probe) return { blocked: false, scope: null, entry: null };
+
+  const globalHit = cur.users.find((entry) => sameUserEntry(entry, probe));
+  if (globalHit) {
+    return { blocked: true, scope: "global", entry: { ...globalHit } };
+  }
+
+  const rid = normalizeRoomId(webRid);
+  if (rid && Array.isArray(cur.rooms[rid])) {
+    const roomHit = cur.rooms[rid].find((entry) => sameUserEntry(entry, probe));
+    if (roomHit) {
+      return { blocked: true, scope: "room", entry: { ...roomHit } };
+    }
+  }
+
+  return { blocked: false, scope: null, entry: null };
+}
+
+/** 快速判断候选用户（字符串或 `{ nickname, userId }`）是否被拉黑 */
+export function isUserBlocked(blacklist, candidate, opts = {}) {
+  return getBlockMatch(blacklist, candidate, opts).blocked;
+}
+
+/** 列出黑名单条目（支持按作用域与关键词过滤，供面板管理列表使用） */
+export function listBlockedUsers(
+  blacklist,
+  { scope = "all", webRid = null, query = "" } = {}
+) {
+  const cur = normalizeBlacklist(blacklist);
+  const rid = normalizeRoomId(webRid);
+  const q = normalizeChatText(query).toLowerCase();
+  const rows = [];
+
+  if (scope === "all" || scope === "global") {
+    for (const entry of cur.users) {
+      rows.push({ ...entry, scope: "global", webRid: null });
+    }
+  }
+
+  if (scope === "room") {
+    if (rid && Array.isArray(cur.rooms[rid])) {
+      for (const entry of cur.rooms[rid]) {
+        rows.push({ ...entry, scope: "room", webRid: rid });
+      }
+    }
+  } else if (scope === "all") {
+    if (rid && Array.isArray(cur.rooms[rid])) {
+      for (const entry of cur.rooms[rid]) {
+        rows.push({ ...entry, scope: "room", webRid: rid });
+      }
+    } else if (!rid) {
+      for (const [roomKey, list] of Object.entries(cur.rooms)) {
+        for (const entry of list) {
+          rows.push({ ...entry, scope: "room", webRid: roomKey });
+        }
+      }
+    }
+  } else if (scope === "allRooms") {
+    for (const [roomKey, list] of Object.entries(cur.rooms)) {
+      for (const entry of list) {
+        rows.push({ ...entry, scope: "room", webRid: roomKey });
+      }
+    }
+  }
+
+  if (!q) return rows;
+  return rows.filter((item) => {
+    return (
+      item.nickname.toLowerCase().includes(q) ||
+      item.userId.toLowerCase().includes(q) ||
+      (item.webRid && item.webRid.toLowerCase().includes(q))
+    );
+  });
+}
+
+/** 清空指定作用域黑名单 */
+export function clearBlacklist(blacklist, { scope = "all", webRid = null } = {}) {
+  const cur = normalizeBlacklist(blacklist);
+  const rid = normalizeRoomId(webRid);
+
+  if (scope === "global") {
+    return { users: [], rooms: { ...cur.rooms } };
+  }
+  if (scope === "room") {
+    const nextRooms = { ...cur.rooms };
+    if (rid) delete nextRooms[rid];
+    return { users: cur.users.map((it) => ({ ...it })), rooms: nextRooms };
+  }
+  return { users: [], rooms: {} };
+}
+
+/** 统计全局与当前房间黑名单数量 */
+export function countBlacklist(blacklist, webRid = null) {
+  const cur = normalizeBlacklist(blacklist);
+  const rid = normalizeRoomId(webRid);
+  const globalCount = cur.users.length;
+  const roomCount = rid && Array.isArray(cur.rooms[rid]) ? cur.rooms[rid].length : 0;
+  let allRooms = 0;
+  for (const list of Object.values(cur.rooms)) allRooms += list.length;
+  return {
+    global: globalCount,
+    room: roomCount,
+    allRooms,
+    total: globalCount + allRooms,
+  };
+}
+
+/** 将关键词安全追加至 `shieldKeywords` 多行字符串（自动去重） */
+export function appendShieldKeyword(rawKeywords, keyword) {
+  const kw = normalizeChatText(keyword);
+  const lines = String(rawKeywords == null ? "" : rawKeywords)
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!kw) return lines.join("\n");
+  if (lines.includes(kw)) return lines.join("\n");
+  return [...lines, kw].join("\n");
+}
+
+/* ==================== 800ms `+1` 冷却门控 ==================== */
+
+/**
+ * 创建确定性时间门控（默认 800ms，用于 `+1` 防连点刷屏）。
+ */
+export function createCooldownGate(
+  cooldownMs = PLUS1_COOLDOWN_MS,
+  { now = () => Date.now() } = {}
+) {
+  const windowMs = Math.max(0, Number.isFinite(Number(cooldownMs)) ? Number(cooldownMs) : PLUS1_COOLDOWN_MS);
+  let lastAt = -Infinity;
+
+  function remainingMs(ts = now()) {
+    if (lastAt === -Infinity || windowMs === 0) return 0;
+    const elapsed = ts - lastAt;
+    if (elapsed < 0) return windowMs;
+    return elapsed >= windowMs ? 0 : Math.ceil(windowMs - elapsed);
+  }
+
+  function canTrigger(ts = now()) {
+    return remainingMs(ts) === 0;
+  }
+
+  function tryTrigger(ts = now()) {
+    const rem = remainingMs(ts);
+    if (rem > 0) {
+      return { allowed: false, remainingMs: rem };
+    }
+    lastAt = ts;
+    return { allowed: true, remainingMs: 0 };
+  }
+
+  function reset() {
+    lastAt = -Infinity;
+  }
+
+  return {
+    cooldownMs: windowMs,
+    remainingMs,
+    canTrigger,
+    tryTrigger,
+    reset,
+  };
+}
+
+/* ==================== 悬浮操作条容器/视口双重钳位几何计算（F044） ==================== */
+
+function toNum(v, fallback = 0) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function normalizeRect(r) {
+  if (!r || typeof r !== "object") {
+    return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+  }
+  const left = toNum(r.left, 0);
+  const top = toNum(r.top, 0);
+  const width = r.width !== undefined ? toNum(r.width, 0) : Math.max(0, toNum(r.right, left) - left);
+  const height = r.height !== undefined ? toNum(r.height, 0) : Math.max(0, toNum(r.bottom, top) - top);
+  const right = r.right !== undefined ? toNum(r.right, left + width) : left + width;
+  const bottom = r.bottom !== undefined ? toNum(r.bottom, top + height) : top + height;
+  return { left, top, right, bottom, width, height };
+}
+
+function clamp(val, min, max) {
+  if (max < min) return min;
+  return Math.min(Math.max(val, min), max);
+}
+
+/**
+ * 计算单实例固定定位公屏悬浮操作条的坐标，严格钳位在「聊天容器 ∩ 浏览器视口」可视矩形内。
+ */
+export function computeOverlayBarPosition({
+  itemRect,
+  containerRect,
+  barSize = { width: 240, height: 28 },
+  viewport = { width: 1280, height: 720 },
+  margin = 4,
+  preferSide = "right",
+  verticalAlign = "center",
+} = {}) {
+  const item = normalizeRect(itemRect);
+  const container = normalizeRect(containerRect);
+  const vw = Math.max(0, toNum(viewport?.width, 0));
+  const vh = Math.max(0, toNum(viewport?.height, 0));
+  const bw = Math.max(1, toNum(barSize?.width, 240));
+  const bh = Math.max(1, toNum(barSize?.height, 28));
+  const pad = Math.max(0, toNum(margin, 4));
+
+  if (
+    vw <= 0 ||
+    vh <= 0 ||
+    container.width <= 0 ||
+    container.height <= 0 ||
+    item.width <= 0 ||
+    item.height <= 0
+  ) {
+    return {
+      visible: false,
+      left: 0,
+      top: 0,
+      maxWidth: 0,
+      clampedX: false,
+      clampedY: false,
+    };
+  }
+
+  // 聊天容器与浏览器视口的交集作为严格可视边界
+  const visLeft = Math.max(0, container.left);
+  const visTop = Math.max(0, container.top);
+  const visRight = Math.min(vw, container.right);
+  const visBottom = Math.min(vh, container.bottom);
+
+  if (visRight <= visLeft || visBottom <= visTop) {
+    return {
+      visible: false,
+      left: 0,
+      top: 0,
+      maxWidth: 0,
+      clampedX: false,
+      clampedY: false,
+    };
+  }
+
+  // 条目本身完全滚出可视边界时隐藏操作条
+  if (
+    item.bottom <= visTop ||
+    item.top >= visBottom ||
+    item.right <= visLeft ||
+    item.left >= visRight
+  ) {
+    return {
+      visible: false,
+      left: 0,
+      top: 0,
+      maxWidth: Math.max(0, Math.floor(visRight - visLeft - pad * 2)),
+      clampedX: false,
+      clampedY: false,
+    };
+  }
+
+  const availW = visRight - visLeft;
+  const availH = visBottom - visTop;
+  const padX = availW > pad * 2 ? pad : 0;
+  const padY = availH > pad * 2 ? pad : 0;
+
+  const minLeft = visLeft + padX;
+  const maxLeft = Math.max(minLeft, visRight - padX - bw);
+  const minTop = visTop + padY;
+  const maxTop = Math.max(minTop, visBottom - padY - bh);
+
+  const rawLeft =
+    preferSide === "left" ? item.left + padX : item.right - bw - padX;
+  const clampedLeft = clamp(rawLeft, minLeft, maxLeft);
+
+  const visibleItemTop = Math.max(item.top, visTop);
+  const visibleItemBottom = Math.min(item.bottom, visBottom);
+  const idealTop =
+    verticalAlign === "top"
+      ? item.top + padY
+      : (item.top + item.bottom - bh) / 2;
+  const rawTop =
+    verticalAlign === "top"
+      ? visibleItemTop + padY
+      : (visibleItemTop + visibleItemBottom - bh) / 2;
+  const clampedTop = clamp(rawTop, minTop, maxTop);
+
+  return {
+    visible: true,
+    left: Math.round(clampedLeft),
+    top: Math.round(clampedTop),
+    maxWidth: Math.max(0, Math.floor(visRight - visLeft - padX * 2)),
+    clampedX: Math.abs(clampedLeft - rawLeft) > 0.5,
+    clampedY: Math.abs(clampedTop - idealTop) > 0.5,
+  };
+}
+
+/* ==================== F046 / F047 / F051 Light DOM CSS 纯函数生成器 ==================== */
+
+/**
+ * F046：精简用户名前缀徽章 CSS。
+ * - 使用 `:where()` 保持前缀徽章隐藏规则低优先级；
+ * - 使用高优先级白名单规则严格保护正文 `.webcast-chatroom___content-with-emoji-text img` 表情 100% 可见；
+ * - 不对表情设置 `visibility: visible`，防止破坏 `chatSafeHideMode === "visibility"` 隐藏行语义。
+ */
+export function buildStripBadgesCss() {
+  return `/* F046: 精简公屏用户名前缀徽章（严格豁免消息正文表情 img） */
+:where(.webcast-chatroom___item) :where(
+  img[src*="user_grade_level"],
+  img[src*="grade_icon"],
+  img[src*="pay_grade"],
+  img[src*="fansclub"],
+  img[src*="fans_club"],
+  img[src*="badge"],
+  img[src*="medal"],
+  img[src*="honor"],
+  img[src*="honour"],
+  img[src*="admin"],
+  img[src*="noble"],
+  img[src*="privilege"],
+  img[src*="mystery"],
+  img[src*="level_v"],
+  img[src*="club_level"],
+  img[src*="active_level"],
+  img[src*="ecom_"],
+  [data-e2e*="badge" i],
+  [class*="badge" i],
+  [class*="fansclub" i],
+  [class*="fans-club" i],
+  [class*="medal" i],
+  [class*="grade-icon" i],
+  [class*="level-icon" i],
+  [class*="user-tag" i],
+  [style*="fansclub" i],
+  [style*="user_grade_level" i]
+),
+:where(.webcast-chatroom___item) :where(:not(.webcast-chatroom___content-with-emoji-text)) > img:where(
+  :not(.webcast-chatroom___content-with-emoji-emoji):not([class*="emoji" i]):not([class*="gift" i]):not([src*="emoji" i]):not([src*="emoticon" i]):not([src*="gift" i]):not([alt^="["])
+) {
+  display: none !important;
+}
+
+.webcast-chatroom___item .webcast-chatroom___content-with-emoji-text img,
+.webcast-chatroom___item [class*="content-with-emoji"] img,
+.webcast-chatroom___item img.webcast-chatroom___content-with-emoji-emoji,
+.webcast-chatroom___item img[alt^="["][alt$="]"] {
+  display: inline-block !important;
+}`;
+}
+
+/**
+ * F047：隐藏右侧顶部观众榜与房间活动条，让公屏聊天列表纵向拉满。
+ *
+ * 根因修复（2026 抖音右栏 DOM）：
+ * `[data-e2e="live-room-audience"]` 位于 `#chatroom` 内部一个使用 Webpack 随机哈希类名的 236px 顶部兄弟容器中
+ * （例如 `#chatroom > div.<hash> > [236px 榜单容器, .webcast-chatroom]`），仅隐藏 `[data-e2e="live-room-audience"]`
+ * 无法让外层 236px 榜单容器塌缩。此处使用纯结构 `:has()` 选择器（零硬编码哈希类名）精准折叠顶部观众/榜单兄弟容器，
+ * 并通过多重 `:not(...)` / `:not(:has(...))` 守卫严格保护 `.webcast-chatroom`、`.webcast-chatroom___list`、
+ * `.webcast-chatroom___input-container` 与 `[contenteditable="true"]` 绝不被误隐藏。
+ */
+export function buildExpandChatHeightCss() {
+  const safeGuard =
+    ":not(.webcast-chatroom)" +
+    ":not(.webcast-chatroom___list)" +
+    ":not(.webcast-chatroom___input-container)" +
+    ':not([contenteditable="true"])' +
+    ":not(:has(.webcast-chatroom))" +
+    ":not(:has(.webcast-chatroom___list))" +
+    ":not(:has(.webcast-chatroom___input-container))" +
+    ':not(:has([contenteditable="true"]))';
+
+  return `/* F047: 隐藏右侧观众榜 / 活动横幅并纵向拉高公屏列表（结构 :has() 零哈希类名） */
+#chatroom > :has([data-e2e="live-room-audience"])${safeGuard},
+#chatroom > * > :has([data-e2e="live-room-audience"])${safeGuard},
+#chatroom > * > * > :has([data-e2e="live-room-audience"])${safeGuard},
+#RightBackgroundLayout > :has([data-e2e="live-room-audience"])${safeGuard},
+#RightBackgroundLayout > * > :has([data-e2e="live-room-audience"])${safeGuard},
+#RightBackgroundLayout > * > * > :has([data-e2e="live-room-audience"])${safeGuard},
+#chatroom > :has([data-e2e="live-room-rank"])${safeGuard},
+#chatroom > * > :has([data-e2e="live-room-rank"])${safeGuard},
+#RightBackgroundLayout > :has([data-e2e="live-room-rank"])${safeGuard},
+#RightBackgroundLayout > * > :has([data-e2e="live-room-rank"])${safeGuard},
+#RightBackgroundLayout [data-e2e="live-room-audience"],
+#chatroom [data-e2e="live-room-audience"],
+#RightBackgroundLayout [data-e2e="live-room-rank"],
+#chatroom [data-e2e="live-room-rank"],
+#RightBackgroundLayout [data-e2e*="rank" i],
+#chatroom [data-e2e*="rank" i],
+#RightBackgroundLayout [data-e2e*="activity-banner" i],
+#chatroom [data-e2e*="activity-banner" i],
+#RightBackgroundLayout [class*="ranklist" i],
+#chatroom [class*="ranklist" i],
+#RightBackgroundLayout [class*="rank-list" i],
+#chatroom [class*="rank-list" i],
+#RightBackgroundLayout [class*="AudienceRank"],
+#chatroom [class*="AudienceRank"],
+#RightBackgroundLayout [class*="ChatRoomRank"],
+#chatroom [class*="ChatRoomRank"],
+#RightBackgroundLayout [class*="room-banner" i],
+#chatroom [class*="room-banner" i],
+#RightBackgroundLayout [class*="activity-banner" i],
+#chatroom [class*="activity-banner" i],
+.webcast-chatroom___rank,
+.webcast-chatroom___top-banner,
+#RankListLayout,
+#AudienceRankLayout {
+  display: none !important;
+}
+
+#RightBackgroundLayout .webcast-chatroom,
+#chatroom .webcast-chatroom,
+#RightBackgroundLayout .webcast-chatroom > :has(.webcast-chatroom___list):not(.webcast-chatroom___input-container),
+#chatroom .webcast-chatroom > :has(.webcast-chatroom___list):not(.webcast-chatroom___input-container) {
+  flex: 1 1 auto !important;
+  height: auto !important;
+  min-height: 0 !important;
+  max-height: none !important;
+}
+
+#RightBackgroundLayout .webcast-chatroom___list:first-of-type,
+#chatroom .webcast-chatroom___list:first-of-type {
+  flex: 1 1 0 !important;
+  min-height: 120px !important;
+  max-height: none !important;
+}`;
+}
+
+/**
+ * F051：隐藏底部独立进场条（`.webcast-chatroom___bottom-message` / 第二列表 `chatLists[1]`）。
+ */
+export function buildHideBottomEntryBarCss() {
+  return `/* F051: 隐藏公屏底部独立进场飘条区 */
+.webcast-chatroom___bottom-message,
+.webcast-chatroom___enter-done,
+.webcast-chatroom___list ~ .webcast-chatroom___list,
+.webcast-chatroom___list[data-dyex-bottom-entry="1"] {
+  display: none !important;
+}`;
+}
+
+/**
+ * F051：安全隐藏模式 CSS（`"collapse"` 折叠隐藏 vs `"visibility"` 保留行高防虚拟列表滚动抖动）。
+ */
+export function buildSafeHideModeCss(mode = "collapse", { includeSpamRule = false } = {}) {
+  if (mode === "visibility") {
+    return `/* F051: 虚拟列表安全占位隐藏（保留行高防滚动抖动，绝不调用 .remove()） */
+.webcast-chatroom___item[data-dyex-purify-spam="1"],
+.webcast-chatroom___item[data-dyex-blocked="1"],
+.webcast-chatroom___item[data-dyex-hidden="1"] {
+  display: block !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+  user-select: none !important;
+}`;
+  }
+  if (!includeSpamRule) return "";
+  return `/* F051: 点赞/分享/关注流水折叠隐藏（绝不调用 .remove()） */
+.webcast-chatroom___item[data-dyex-purify-spam="1"] {
+  display: none !important;
+}`;
+}
+
+/**
+ * 按当前配置合成 `ChatPurify` 全部 Light DOM CSS。
+ */
+export function buildChatPurifyCss({
+  chatStripBadges = false,
+  chatExpandHeight = false,
+  chatHideBottomEntryBar = false,
+  chatHideLikeShare = false,
+  chatSafeHideMode = "collapse",
+} = {}) {
+  const parts = [];
+  if (chatStripBadges) parts.push(buildStripBadgesCss());
+  if (chatExpandHeight) parts.push(buildExpandChatHeightCss());
+  if (chatHideBottomEntryBar) parts.push(buildHideBottomEntryBarCss());
+  const hideCss = buildSafeHideModeCss(chatSafeHideMode, { includeSpamRule: !!chatHideLikeShare });
+  if (hideCss) parts.push(hideCss);
+  return parts.join("\n\n");
+}

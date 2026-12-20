@@ -8,6 +8,163 @@ import {
   evaluateLotteryEligibility,
   parseLotteryResultText,
 } from "../src/lib/lottery.js";
+import {
+  buildSimpleModeCss,
+  isLotteryShortTouchNode,
+  syncShortTouchVisibility,
+} from "../src/packages/Player/cleanMode.js";
+import {
+  SELECTORS,
+  findLotteryEntry,
+  findParticipationDialog,
+  findResultDialog,
+  isAlreadyJoinedModal,
+  extractModalConditions,
+  findModalActionButton,
+  findDialogCloseButton,
+  findResultDismissButton,
+} from "../src/packages/Lottery/Lottery.js";
+
+// ==================== 轻量纯 Node Mock DOM（仅用于单元测试，零外部依赖） ====================
+
+function matchesSimple(el, simple) {
+  if (!el || !simple) return false;
+  if (simple === "*") return true;
+
+  let rest = simple.trim();
+  const tagMatch = rest.match(/^[a-zA-Z][a-zA-Z0-9-]*/);
+  if (tagMatch) {
+    if (el.tagName.toLowerCase() !== tagMatch[0].toLowerCase()) return false;
+    rest = rest.slice(tagMatch[0].length);
+  }
+
+  while (rest.length > 0) {
+    if (rest[0] === "#") {
+      const m = rest.match(/^#([a-zA-Z0-9_-]+)/);
+      if (!m || el.id !== m[1]) return false;
+      rest = rest.slice(m[0].length);
+    } else if (rest[0] === ".") {
+      const m = rest.match(/^\.([a-zA-Z0-9_-]+)/);
+      if (!m) return false;
+      const classes = String(el.className || "").split(/\s+/).filter(Boolean);
+      if (!classes.includes(m[1])) return false;
+      rest = rest.slice(m[0].length);
+    } else if (rest[0] === "[") {
+      const m = rest.match(/^\[([a-zA-Z0-9_-]+)(?:(\*?=)"([^"]*)"(?:\s+(i))?)?\]/);
+      if (!m) return false;
+      const [, attr, op, expected, ci] = m;
+      const actual = el.getAttribute(attr);
+      if (actual === null) return false;
+      if (op === "=") {
+        const a = ci ? actual.toLowerCase() : actual;
+        const b = ci ? expected.toLowerCase() : expected;
+        if (a !== b) return false;
+      } else if (op === "*=") {
+        const a = ci ? actual.toLowerCase() : actual;
+        const b = ci ? expected.toLowerCase() : expected;
+        if (!a.includes(b)) return false;
+      }
+      rest = rest.slice(m[0].length);
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+function matchesSingleChain(el, selector) {
+  const parts = selector.trim().split(/\s+/).filter(Boolean);
+  if (!parts.length) return false;
+  if (!matchesSimple(el, parts[parts.length - 1])) return false;
+  let cur = el.parentElement;
+  for (let i = parts.length - 2; i >= 0; i--) {
+    while (cur && !matchesSimple(cur, parts[i])) {
+      cur = cur.parentElement;
+    }
+    if (!cur) return false;
+    cur = cur.parentElement;
+  }
+  return true;
+}
+
+function createEl(tag, attrs = {}, children = []) {
+  const attrMap = { ...attrs };
+  const el = {
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    id: attrMap.id || "",
+    className: attrMap.class || attrMap.className || "",
+    style: { ...(attrMap.style || {}) },
+    attributes: attrMap,
+    children: [],
+    parentElement: null,
+    isConnected: true,
+    _text: typeof attrMap.text === "string" ? attrMap.text : "",
+    get textContent() {
+      if (this.children.length === 0) return this._text;
+      return (this._text ? [this._text] : [])
+        .concat(this.children.map((c) => c.textContent))
+        .join(" ");
+    },
+    get innerText() {
+      return this.textContent;
+    },
+    getAttribute(name) {
+      if (name === "id") return this.id || null;
+      if (name === "class") return this.className || null;
+      return name in this.attributes ? String(this.attributes[name]) : null;
+    },
+    getBoundingClientRect() {
+      return { left: 0, top: 0, width: 48, height: 48 };
+    },
+    matches(sel) {
+      return String(sel)
+        .split(",")
+        .some((part) => matchesSingleChain(this, part));
+    },
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (cur.matches(sel)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (node) => {
+        for (const c of node.children) {
+          if (c.matches(sel)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    },
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] || null;
+    },
+  };
+
+  for (const child of children) {
+    if (!child) continue;
+    child.parentElement = el;
+    el.children.push(child);
+  }
+  return el;
+}
+
+function createDoc(children = []) {
+  const root = createEl("body", {}, children);
+  return {
+    body: root,
+    querySelectorAll: (sel) => root.querySelectorAll(sel),
+    querySelector: (sel) => root.querySelector(sel),
+    getElementById: (id) => root.querySelector(`#${id}`),
+  };
+}
+
+// ==================== 存量纯函数核心测试（完整保留） ====================
 
 test("parseCountdownSeconds 解析 MM:SS 与 HH:MM:SS 并过滤非法值", () => {
   assert.equal(parseCountdownSeconds("02:35"), 155);
@@ -130,4 +287,178 @@ test("parseLotteryResultText 识别中奖与未中奖文案", () => {
   assert.equal(parseLotteryResultText("很遗憾，本次未抽中福袋").status, "lost");
   assert.equal(parseLotteryResultText("恭喜你获得福袋奖品").status, "won");
   assert.equal(parseLotteryResultText(""), null);
+});
+
+// ==================== BUG-1 简洁模式 × 自动抢福袋联动测试 ====================
+
+test("BUG-1: buildSimpleModeCss 仅在 autoLottery 关闭时整块隐藏 #ShortTouchLayout", () => {
+  const onlySimple = buildSimpleModeCss({ simpleMode: true, autoLottery: false });
+  assert.ok(onlySimple.includes("#ShortTouchLayout"));
+
+  const withLottery = buildSimpleModeCss({ simpleMode: true, autoLottery: true });
+  assert.ok(withLottery.includes("#GiftTrayLayout"));
+  assert.equal(withLottery.includes("#ShortTouchLayout"), false);
+
+  assert.equal(buildSimpleModeCss({ simpleMode: false, autoLottery: true }), "");
+});
+
+test("BUG-1: simpleMode + autoLottery 同开时仅隐藏非福袋短触卡片，福袋保持可见并可被扫描", () => {
+  const gameCard = createEl("div", { class: "promo-game" }, [
+    createEl("img", { alt: "小游戏" }),
+    createEl("span", { text: "玩小游戏" }),
+  ]);
+  const shopCard = createEl("div", { class: "promo-shop" }, [
+    createEl("img", { alt: "优惠券" }),
+    createEl("span", { text: "限时商品 04:30" }),
+  ]);
+  const luckyCard = createEl("div", { role: "button", class: "lucky-entry" }, [
+    createEl("img", { alt: "福袋" }),
+    createEl("span", { text: "02:15" }),
+  ]);
+  const wrapper = createEl("div", { class: "ShortTouchContainer" }, [gameCard, luckyCard, shopCard]);
+  const layout = createEl("div", { id: "ShortTouchLayout" }, [wrapper]);
+  const doc = createDoc([layout]);
+
+  assert.equal(isLotteryShortTouchNode(gameCard), false);
+  assert.equal(isLotteryShortTouchNode(shopCard), false);
+  assert.equal(isLotteryShortTouchNode(luckyCard), true);
+
+  const hiddenSet = new Set();
+  syncShortTouchVisibility(layout, { simpleMode: true, autoLottery: true, hiddenSet });
+
+  assert.equal(layout.style.display, undefined);
+  assert.equal(gameCard.style.display, "none");
+  assert.equal(shopCard.style.display, "none");
+  assert.notEqual(luckyCard.style.display, "none");
+
+  // Lottery 能在简洁模式下正常扫描到福袋入口和倒计时
+  const entry = findLotteryEntry({ doc });
+  assert.ok(entry);
+  assert.equal(entry.el, luckyCard);
+  assert.equal(entry.remainingSeconds, 135);
+  assert.equal(entry.strategy, "semantic-attr");
+
+  // 关闭简洁模式后所有被隐藏的推广卡片自动还原
+  syncShortTouchVisibility(layout, { simpleMode: false, autoLottery: true, hiddenSet });
+  assert.equal(gameCard.style.display, "");
+  assert.equal(shopCard.style.display, "");
+  assert.equal(hiddenSet.size, 0);
+});
+
+// ==================== 决策 4A：去脆弱化语义选择器测试（零随机哈希类名） ====================
+
+test("SELECTORS.primary 不含任何随机 Webpack 哈希类名，历史兜底全部隔离在 legacyFallback", () => {
+  const hashedClasses = [
+    "dVxrjT_h",
+    "LMUtLyr9",
+    "ycjwPFJI",
+    "VWPnhGkt",
+    "qR53KhLu",
+    "hJ3SHYaQ",
+    "UU67CvI1",
+    "QOARtY3v",
+    "aMOCkQGL",
+    "oojA302O",
+    "q6Dj7eFU",
+    "HHKLyVbA",
+    "HHkLyvba",
+    "EJpzW6yC",
+    "VA93rNkB",
+    "U8EWGi24",
+  ];
+  const primaryText = Object.values(SELECTORS.primary).join(" ");
+  const fallbackText = Object.values(SELECTORS.legacyFallback).join(" ");
+  for (const cls of hashedClasses) {
+    assert.equal(primaryText.includes(cls), false, `primary 不应包含哈希类名 ${cls}`);
+    assert.equal(fallbackText.includes(cls), true, `legacyFallback 应记录兼容类名 ${cls}`);
+  }
+});
+
+test("语义选择器在零哈希类名 DOM 中精准匹配结构化福袋入口（图标 + 倒计时），排除商品倒计时卡片", () => {
+  const shopCountdown = createEl("div", { role: "button" }, [
+    createEl("svg"),
+    createEl("span", { text: "商品限时秒杀 05:00" }),
+  ]);
+  const bagWithoutLabel = createEl("div", { role: "button" }, [
+    createEl("svg"),
+    createEl("span", { text: "01:45" }),
+  ]);
+  const layout = createEl("div", { id: "ShortTouchLayout" }, [shopCountdown, bagWithoutLabel]);
+  const doc = createDoc([layout]);
+
+  const entry = findLotteryEntry({ doc });
+  assert.ok(entry);
+  assert.equal(entry.el, bagWithoutLabel);
+  assert.equal(entry.remainingSeconds, 105);
+  assert.equal(entry.strategy, "semantic-structure");
+});
+
+test("语义选择器在零哈希类名 DOM 中匹配参与弹窗、条件行、主按钮、关闭按钮与付费闸门", () => {
+  const closeBtn = createEl("button", { "aria-label": "关闭弹窗", text: "×" });
+  const condRow1 = createEl("div", {}, [
+    createEl("span", { text: "加入粉丝团" }),
+    createEl("span", { text: "已达成" }),
+  ]);
+  const condRow2 = createEl("div", {}, [
+    createEl("span", { text: "发送评论：好运来" }),
+    createEl("span", { text: "未达成" }),
+  ]);
+  const joinBtn = createEl("button", { text: "一键发评论参与福袋" });
+  const modal = createEl("div", { role: "dialog", "aria-modal": "true" }, [
+    closeBtn,
+    createEl("div", { text: "直播间福袋 倒计时 03:10" }),
+    createEl("div", { text: "参与条件" }),
+    condRow1,
+    condRow2,
+    joinBtn,
+  ]);
+  const doc = createDoc([modal]);
+
+  assert.equal(findParticipationDialog({ doc }), modal);
+  assert.equal(isAlreadyJoinedModal(modal), false);
+  assert.equal(findDialogCloseButton(modal, { doc }), closeBtn);
+
+  const conditions = extractModalConditions(modal);
+  assert.deepEqual(conditions, [
+    { requirement: "加入粉丝团", status: "已达成" },
+    { requirement: "发送评论：好运来", status: "未达成" },
+  ]);
+
+  const btn = findModalActionButton(modal);
+  assert.equal(btn, joinBtn);
+
+  const decision = evaluateLotteryEligibility({
+    conditions,
+    buttonText: btn.textContent,
+    remainingSeconds: 190,
+  });
+  assert.equal(decision.action, "join_comment");
+  assert.equal(decision.command, "好运来");
+
+  // 付费按钮同样会被语义识别并被付费安全闸门严格拦截
+  const paidBtn = createEl("button", { text: "加入粉丝团(1钻石)" });
+  const paidModal = createEl("div", { role: "dialog" }, [
+    createEl("div", { text: "参与条件" }),
+    paidBtn,
+  ]);
+  const foundPaid = findModalActionButton(paidModal);
+  assert.equal(foundPaid, paidBtn);
+  assert.equal(
+    evaluateLotteryEligibility({ conditions: [], buttonText: foundPaid.textContent }).action,
+    "skip"
+  );
+});
+
+test("语义选择器在零哈希类名 DOM 中区分开奖结果弹窗与参与弹窗，并识别「知道了」按钮", () => {
+  const knowBtn = createEl("button", { text: "知道了" });
+  const lostDialog = createEl("div", { role: "dialog", "aria-modal": "true" }, [
+    createEl("div", { text: "很遗憾，本次未抽中福袋" }),
+    knowBtn,
+  ]);
+  const doc = createDoc([lostDialog]);
+
+  // 结果弹窗不应被误判为参与弹窗
+  assert.equal(findParticipationDialog({ doc }), null);
+  assert.equal(findResultDialog({ doc }), lostDialog);
+  assert.equal(findResultDismissButton(lostDialog), knowBtn);
 });

@@ -1,5 +1,11 @@
-import { win } from "../../common/env.js";
-import { getSettings, onSettingChange } from "../../common/settings.js";
+import layerCss from "./Layer.css";
+import { storage } from "../../core/storage.js";
+import { earlyHooks } from "../../core/earlyHooks.js";
+import { eventBus, EVENTS } from "../../core/eventBus.js";
+import * as coreStyles from "../../core/styles.js";
+import { isElement } from "../../core/player.js";
+import { chatSender } from "../../core/chatSender.js";
+import { danmakuBridge } from "../../core/danmakuBridge.js";
 import { parseKeywords, matchKeywords, createRepeatFilter } from "../../lib/filter.js";
 import {
   extractBarrage,
@@ -9,76 +15,65 @@ import {
   speedLevelToPps,
   clampSpeedMs,
   clampActionsOffset,
+  resolveDanmakuStyle,
+  createDanmakuHoverController,
 } from "../../lib/barrage.js";
-import { sendChat } from "../Chat/send.js";
 import { makeFavoriteButton } from "../Chat/collect.js";
-import { toast, injectStyle } from "../../common/dom.js";
+import { toast } from "../../common/dom.js";
 
 /**
- * 悬浮弹幕层接管。
- *
- * 抖音的悬浮弹幕是 canvas + Worker 绘制的，没有 DOM 节点，也就没有命中测试，
- * 无法直接在弹幕上挂 +1 按钮，也无法按条隐藏。这里改成：
- *   1. 包装弹幕插件的 send(payload)，在入绘制队列前截下每条弹幕；
- *   2. 过滤命中屏蔽规则的直接丢弃；
- *   3. 其余的用 DOM 自己渲染成悬浮弹幕，悬停时在**文字下方**浮出 +1 / 收藏按钮。
- * 接管成功后隐藏原生 canvas，纯图片 / 礼物流水也由 DOM 层复刻，避免双重渲染且不丢礼物信息；
- * 关闭接管或尚未成功包装插件时，恢复原生 canvas 渲染。
- *
- * 字号 / 不透明度 / 速度 / 显示区域取自 DouyinEX 设置面板（见 settings.dm*），
- * 因为接管后画面由本层渲染，抖音自带弹幕设置面板的这几项已不再决定画面表现。
+ * 悬浮弹幕层接管（v0.2.0 模块化版本）：
+ * 1. Light DOM 样式从 Panel.css 抽离为 Layer.css，通过 `ctx.styles.applyStyle(document.head, "dyex-dm-layer", layerCss)` 注入；
+ * 2. Keepalive 安全：`dropStaleHover()` 统一调用 `ctx.earlyHooks.isRealDocumentFocused()` 而非裸 `document.hasFocus()`；
+ * 3. BUG-9 修复：满屏裁切（`MAX_ITEMS`）当前悬停条目时先调用 `cancelLeave()` 并完整复位悬停状态；
+ * 4. 接入 `ctx.danmakuBridge`（`runPreprocessors`、`getStyleOverrides`、`runPostRender`、`getHoverActions`），
+ *    为 Wave 2 `DanmakuCombo` / `DanmakuStyle` 提供零耦合扩展槽；
+ * 5. 订阅 `ctx.eventBus` (`"chat"`)，绑定全部定时器/监听至 `ctx.signal` / `ctx.setInterval`，SPA 切房零泄漏。
  */
 
+const LAYER_STYLE_ID = "dyex-dm-layer";
 const LAYER_ID = "dyex-dm-layer";
 const ITEM_CLS = "dyex-dm-item";
 const TEXT_CLS = "dyex-dm-text";
 const ACTIONS_CLS = "dyex-dm-actions";
+const POP_CLS = "dyex-dm-pop";
 const PLUS_CLS = "dyex-dm-plus1";
 const FAV_CLS = "dyex-dm-fav";
+const ACTION_CLS = "dyex-dm-action";
 const PLUGIN = ".CanvasDanmakuPlugin";
-// 同时存在的弹幕上限（不再因为拥挤丢弹幕，且慢速档一条要飘十几秒，放宽上限避免误删画面上的弹幕）
 const MAX_ITEMS = 300;
-// 同轨道相邻两条之间的额外间隙（毫秒），避免宽度测量误差导致贴到一起
 const LANE_GAP_MS = 300;
-// 鼠标滑出某条弹幕时的宽限期：行高只有 1.35 行，往旁边的按钮挪的时候很容易中途滑出去，
-// 立刻解除悬停会让这条重新飘走、焦点跳到相邻弹幕上；先宽限这么久，滑回来就撤销。
 const HOVER_GRACE_MS = 180;
 const NATIVE_STYLE_ID = "dyex-dm-native-off";
-// 只隐藏 canvas，不隐藏 .CanvasDanmakuPlugin 容器本身：
-// 容器可能同时承载我们的 #dyex-dm-layer，整层隐藏会把 DOM 复刻层一起藏掉。
 const NATIVE_HIDDEN_CSS =
   ".CanvasDanmakuPlugin canvas, canvas.CanvasDanmakuPlugin, #DanmakuLayout canvas { visibility: hidden !important; pointer-events: none !important; }";
 
-let hookedInst = null;
-let hookedBus = null;
-// 抖音原生弹幕设置（「弹幕设置」面板的取值对象），每个 tick 重读，接管层外观以它为准
-let nativeCfg = null;
-const users = new Map(); // msg_id -> { level, nickname }
-const isRepeat = createRepeatFilter(10000);
-let rules = [];
-let rulesRaw = null;
-let lanes = [];
-let laneKey = "";
-// 当前被悬停（已暂停）的弹幕元素：悬停期间其余弹幕不参与命中测试，
-// 否则后飘来的弹幕会盖在它上面，把悬停目标抢走并让这一条继续飘走。
-let hoverEl = null;
-// 待执行的「解除悬停」定时器（鼠标滑出后的宽限期，见 HOVER_GRACE_MS）
-let leaveTimer = null;
-// 弹幕元素 -> 它的动画：悬停被撤销时要把它 play() 回来，这里统一取用
-const anims = new WeakMap();
+function notify(ctx, message, type = "info") {
+  const bus = ctx?.eventBus || eventBus;
+  if (bus?.listenerCount?.("ui:toast") > 0) {
+    bus.emit("ui:toast", { message, msg: message, text: message, type });
+    return;
+  }
+  toast(message, type);
+}
 
-function refreshRules() {
-  const raw = getSettings().shieldKeywords;
-  if (raw !== rulesRaw) {
-    rulesRaw = raw;
-    rules = parseKeywords(raw);
+function clampNum(v, min, max) {
+  return Math.min(max, Math.max(min, v));
+}
+
+function pointerOver(el) {
+  if (!isElement(el)) return false;
+  try {
+    return el.matches(":hover");
+  } catch {
+    return false;
   }
 }
 
 /** 弹幕插件是 React 组件，从 DOM 反查 fiber 拿到插件实例与绘制配置 */
 function findComponent() {
   const el = document.querySelector(PLUGIN);
-  if (!el) return null;
+  if (!isElement(el)) return null;
   const key = Object.keys(el).find(
     (k) => k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$")
   );
@@ -98,458 +93,627 @@ function readPluginState(fiber) {
   let hook = fiber.memoizedState;
   while (hook) {
     const st = hook.memoizedState;
-    if (st && st.current && typeof st.current.send === "function" && st.current.danmakuManagerInMainThread) {
+    if (
+      st &&
+      st.current &&
+      typeof st.current.send === "function" &&
+      st.current.danmakuManagerInMainThread
+    ) {
       inst = st.current;
     }
-    // 抖音原生「弹幕设置」面板写的那个配置对象：{ area, opacity, fontSize, speed, maxHeightRate, ... }
-    if (st && typeof st === "object" && "fontSize" in st && "speed" in st) config = st;
+    if (st && typeof st === "object" && "fontSize" in st && "speed" in st) {
+      config = st;
+    }
     hook = hook.next;
   }
   return { inst, config };
 }
 
-/** 订阅 IM 消息，用 msg_id 反查发送者等级（悬浮弹幕 payload 本身不含用户信息） */
-function hookBus() {
-  const mi = win.__MESSAGE_INSTANCE__;
-  if (!mi || typeof mi.on !== "function" || mi === hookedBus) return;
-  hookedBus = mi;
-  mi.on("ChatMessage", (msgs) => {
-    for (const m of Array.isArray(msgs) ? msgs : [msgs]) {
-      const u = m && m.payload && m.payload.user;
-      if (u && m.msg_id) users.set(m.msg_id, { level: u.level, nickname: u.nickname });
+/** 挂载悬浮弹幕层实例，返回清理函数（绑定至 ctx.signal 与 SPA 房间生命周期） */
+export function mountDanmakuLayer(ctx = {}) {
+  const store = ctx.storage || storage;
+  const hooks = ctx.earlyHooks || earlyHooks;
+  const bus = ctx.eventBus || eventBus;
+  const styleSvc = ctx.styles || coreStyles;
+  const sender = ctx.chatSender || chatSender;
+  const bridge = ctx.danmakuBridge || danmakuBridge;
+  const signal = ctx.signal || null;
+
+  const getS = () => (typeof ctx.getSettings === "function" ? ctx.getSettings() : store.getSettings());
+  const isAborted = () => !!signal?.aborted;
+
+  let hookedInst = null;
+  let hookedOrigSend = null;
+  let hookedWrappedSend = null;
+  let nativeCfg = null;
+  let nativeHiddenApplied = false;
+
+  const users = new Map(); // msg_id -> { level, nickname, id }
+  const isRepeat = createRepeatFilter(10000);
+  let rules = [];
+  let rulesRaw = null;
+  let lanes = [];
+  let laneKey = "";
+  const anims = new WeakMap();
+
+  function refreshRules() {
+    const raw = getS().shieldKeywords;
+    if (raw !== rulesRaw) {
+      rulesRaw = raw;
+      rules = parseKeywords(raw);
     }
-    while (users.size > 600) users.delete(users.keys().next().value);
-  });
-}
+  }
 
-function hookSend(inst) {
-  const orig = inst.send;
-  inst.send = function (payload) {
-    if (!getSettings().danmakuTakeover) return orig.call(this, payload);
-    // 延迟到微任务：IM 的 ChatMessage 回调在本插件回调之后才轮到我们登记用户信息
-    queueMicrotask(() => {
-      let handled = false;
-      try {
-        handled = accept(payload);
-      } catch (e) {
-        handled = false;
-      }
-      if (!handled) {
-        try {
-          orig.call(inst, payload);
-        } catch (e) {
-          /* 插件已销毁 */
-        }
-      }
+  function placeActions(el, layer) {
+    if (!isElement(el) || !isElement(layer)) return;
+    const row = el.querySelector(`.${ACTIONS_CLS}`);
+    if (!row) return;
+    const prevDx = Number(row.dataset.dyexDx) || 0;
+    const prevDy = Number(row.dataset.dyexDy) || 0;
+    const rr = row.getBoundingClientRect();
+    const ir = el.getBoundingClientRect();
+    const lr = layer.getBoundingClientRect();
+    const { dx, dy } = clampActionsOffset({
+      rowLeft: rr.left - prevDx,
+      rowTop: rr.top - prevDy,
+      rowWidth: rr.width,
+      rowHeight: rr.height,
+      rowBottom: rr.top - prevDy + rr.height,
+      layerLeft: lr.left,
+      layerRight: lr.right,
+      layerTop: lr.top,
+      layerBottom: lr.bottom,
+      itemTop: ir.top,
     });
-  };
-}
-
-function shouldHide(text, level) {
-  const s = getSettings();
-  if (s.shieldLevelBelow > 0 && level !== null && Number.isFinite(level) && level < s.shieldLevelBelow) {
-    return true;
-  }
-  if (rules.length && matchKeywords(text, rules)) return true;
-  if (s.shieldRepeat && isRepeat(text)) return true;
-  return false;
-}
-
-/**
- * 处理一条弹幕；返回 true 表示由我们接管（原生不再绘制）。
- * 接管时原生 canvas 已隐藏，文字 / 图片 / 礼物弹幕都由 DOM 层复刻。
- */
-function accept(payload) {
-  if (!getSettings().danmakuTakeover) return false;
-  const b = extractBarrage(payload);
-  if (!b.text && !b.hasImage) return false;
-
-  // 原生 canvas 已被隐藏，礼物/纯图片弹幕也必须由 DOM 层接住，否则会直接丢失
-  if (b.isGift) {
-    if (getSettings().simpleMode) return true;
-    return renderItem(payload, b.content, b.text, b.isSelf, false);
-  }
-  if (!b.text) {
-    return renderItem(payload, b.content, "", b.isSelf, false);
+    if (dx === prevDx && dy === prevDy) return;
+    row.dataset.dyexDx = String(dx);
+    row.dataset.dyexDy = String(dy);
+    row.style.transform = dx || dy ? `translate(${dx}px, ${dy}px)` : "";
   }
 
-  refreshRules();
-  const u = users.get(b.id);
-  const level = u ? Number(u.level) : null;
-  if (!b.isSelf && shouldHide(b.text, level)) return true;
-  return renderItem(payload, b.content, b.text, b.isSelf, true);
-}
-
-function ensureLayer() {
-  const existing = document.getElementById(LAYER_ID);
-  if (existing && existing.isConnected) return existing;
-  const host = document.getElementById("DanmakuLayout") || document.querySelector(".douyin-player");
-  if (!host) return null;
-  const layer = document.createElement("div");
-  layer.id = LAYER_ID;
-  host.append(layer);
-  laneKey = "";
-  return layer;
-}
-
-function makePlusBtn(text) {
-  const btn = document.createElement("span");
-  btn.className = PLUS_CLS;
-  btn.textContent = "+1";
-  btn.title = "跟发这条弹幕";
-  btn.addEventListener("click", async (e) => {
-    e.stopPropagation();
-    const ok = await sendChat(text);
-    if (!ok) toast("发送失败：请确认已登录抖音，且聊天输入框可用", "error");
+  const hoverCtrl = createDanmakuHoverController({
+    graceMs: HOVER_GRACE_MS,
+    isConnected: (el) => isElement(el) && el.isConnected,
+    isPointerOver: (el) => pointerOver(el),
+    // Keepalive 安全：永远通过缓存的原生 hasFocus 判定真实文档焦点，绝不调裸 document.hasFocus()
+    isFocused: () =>
+      typeof hooks.isRealDocumentFocused === "function" ? hooks.isRealDocumentFocused() : true,
+    onEnter(el, layer) {
+      el.classList.add("is-hover");
+      layer?.classList?.add("is-hovering");
+      const anim = anims.get(el);
+      if (anim) {
+        try {
+          anim.pause();
+        } catch {}
+      }
+    },
+    onRelease(el, layer) {
+      el.classList.remove("is-hover");
+      layer?.classList?.remove("is-hovering");
+      const row = el.querySelector?.(`.${ACTIONS_CLS}`);
+      if (row) {
+        row.style.transform = "";
+        delete row.dataset.dyexDx;
+        delete row.dataset.dyexDy;
+      }
+      const anim = anims.get(el);
+      if (anim && anim.playState === "paused") {
+        try {
+          anim.play();
+        } catch {}
+      }
+    },
+    onPlaceActions: placeActions,
   });
-  return btn;
-}
 
-function clampNum(v, min, max) {
-  return Math.min(max, Math.max(min, v));
-}
+  function dropStaleHover() {
+    if (isAborted() || !hoverCtrl.getHoverEl()) return;
+    const layer = document.getElementById(LAYER_ID);
+    hoverCtrl.dropStale(layer);
+  }
 
-/**
- * 当前生效的弹幕外观：**以抖音原生「弹幕设置」面板为准**（字号 / 不透明度 / 显示区域 / 移动速度），
- * 原生对象读不到时（插件未挂载、结构改版）退回 DouyinEX 存的上一次取值，保证不会失控。
- */
-function currentStyle() {
-  const s = getSettings();
-  const area = resolveArea(s.dmArea);
-  const n = nativeCfg;
+  function currentBaseStyle(s, itemColor) {
+    const area = resolveArea(s.dmArea);
+    const n = nativeCfg;
 
-  const nativeFont = n && Number(n.fontSize);
-  const fontSize = Number.isFinite(nativeFont) && nativeFont > 0
-    ? Math.round(clampNum(nativeFont, 8, 80))
-    : Math.round(clampNum(Number(s.dmFontSize) || 20, 8, 80));
+    const nativeFont = n && Number(n.fontSize);
+    const fontSize =
+      Number.isFinite(nativeFont) && nativeFont > 0
+        ? Math.round(clampNum(nativeFont, 8, 80))
+        : Math.round(clampNum(Number(s.dmFontSize) || 20, 8, 80));
 
-  // 原生不透明度是 0~1；DouyinEX 存的旧值是 0~100 的百分比
-  const nativeOpacity = n && Number(n.opacity);
-  const opacity = Number.isFinite(nativeOpacity)
-    ? clampNum(nativeOpacity, 0.05, 1)
-    : clampNum((Number(s.dmOpacity) || 80) / 100, 0.05, 1);
+    const nativeOpacity = n && Number(n.opacity);
+    const opacity = Number.isFinite(nativeOpacity)
+      ? clampNum(nativeOpacity, 0.05, 1)
+      : clampNum((Number(s.dmOpacity) || 80) / 100, 0.05, 1);
 
-  // 移动速度：直接用原生 speed，单位是「穿过整屏所需的毫秒数」
-  // （原生「移动速度」三档：较慢 18000 / 适中 14400 / 较快 10800），数值越小越快
-  const nativeMs = n && Number(n.speed);
-  const speedMs = Number.isFinite(nativeMs) && nativeMs > 0 ? clampSpeedMs(nativeMs) : null;
+    const nativeMs = n && Number(n.speed);
+    const speedMs = Number.isFinite(nativeMs) && nativeMs > 0 ? clampSpeedMs(nativeMs) : null;
 
-  // 显示区域：原生用 maxHeightRate（占播放器高度的比例，面板上显示为百分比），起点固定贴顶
-  const nativeStart = n && n.area && Number.isFinite(Number(n.area.start))
-    ? clampNum(Number(n.area.start), 0, 0.9)
-    : area.start;
-  const nativeRate = n && Number(n.maxHeightRate);
-  const hasNativeArea = (Number.isFinite(nativeRate) && nativeRate > 0) ||
-    (n && n.area && Number.isFinite(Number(n.area.end)));
-  const areaEnd = hasNativeArea
-    ? clampNum(nativeStart + (Number.isFinite(nativeRate) && nativeRate > 0 ? nativeRate : Number(n.area.end)), 0.1, 1)
-    : area.end;
+    const nativeStart =
+      n && n.area && Number.isFinite(Number(n.area.start))
+        ? clampNum(Number(n.area.start), 0, 0.9)
+        : area.start;
+    const nativeRate = n && Number(n.maxHeightRate);
+    const hasNativeArea =
+      (Number.isFinite(nativeRate) && nativeRate > 0) ||
+      (n && n.area && Number.isFinite(Number(n.area.end)));
+    const areaEnd = hasNativeArea
+      ? clampNum(
+          nativeStart +
+            (Number.isFinite(nativeRate) && nativeRate > 0 ? nativeRate : Number(n.area.end)),
+          0.1,
+          1
+        )
+      : area.end;
 
-  return { fontSize, opacity, speedMs, fallbackPps: speedLevelToPps(s.dmSpeed), areaStart: nativeStart, areaEnd };
-}
+    return {
+      fontSize,
+      opacity,
+      speedMs,
+      fallbackPps: speedLevelToPps(s.dmSpeed),
+      area: null,
+      areaStart: nativeStart,
+      areaEnd,
+      color: itemColor || "#fff",
+      stripBackground: false,
+    };
+  }
 
-function cancelLeave() {
-  if (!leaveTimer) return;
-  clearTimeout(leaveTimer);
-  leaveTimer = null;
-}
-
-/** 指针此刻是否真的还停在这条弹幕上（`:hover` 由浏览器维护，鼠标滑走后即为 false） */
-function pointerOver(el) {
-  try {
-    return el.matches(":hover");
-  } catch (_) {
+  function shouldHide(text, level) {
+    const s = getS();
+    if (
+      s.shieldLevelBelow > 0 &&
+      level !== null &&
+      Number.isFinite(level) &&
+      level < s.shieldLevelBelow
+    ) {
+      return true;
+    }
+    if (rules.length && matchKeywords(text, rules)) return true;
+    if (s.shieldRepeat && isRepeat(text)) return true;
     return false;
   }
-}
 
-/**
- * 把悬停条目的操作行夹回画面可见区（左右两端贴边、下方放不下就翻到文字上方）。
- * 悬停期间这条动画是暂停的，所以只在悬停时与定时核对里算，不需要每帧跑。
- */
-function placeActions(layer, el) {
-  const row = el.querySelector(`.${ACTIONS_CLS}`);
-  if (!row) return;
-  // 取「自然位置」：先减掉上一次加上的偏移，避免把旧偏移量进这一轮（省一次强制重排）
-  const prevDx = Number(row.dataset.dyexDx) || 0;
-  const prevDy = Number(row.dataset.dyexDy) || 0;
-  const rr = row.getBoundingClientRect();
-  const ir = el.getBoundingClientRect();
-  const lr = layer.getBoundingClientRect();
-  const { dx, dy } = clampActionsOffset({
-    rowLeft: rr.left - prevDx,
-    rowTop: rr.top - prevDy,
-    rowWidth: rr.width,
-    rowHeight: rr.height,
-    rowBottom: rr.top - prevDy + rr.height,
-    layerLeft: lr.left,
-    layerRight: lr.right,
-    layerTop: lr.top,
-    layerBottom: lr.bottom,
-    itemTop: ir.top,
-  });
-  if (dx === prevDx && dy === prevDy) return;
-  row.dataset.dyexDx = String(dx);
-  row.dataset.dyexDy = String(dy);
-  row.style.transform = dx || dy ? `translate(${dx}px, ${dy}px)` : "";
-}
-
-/** 解除当前悬停：恢复动画、去掉高亮类与操作行偏移，并取消待执行的宽限定时 */
-function releaseHover(layer) {
-  cancelLeave();
-  const el = hoverEl;
-  if (!el) return;
-  hoverEl = null;
-  el.classList.remove("is-hover");
-  layer.classList.remove("is-hovering");
-  const row = el.querySelector(`.${ACTIONS_CLS}`);
-  if (row) {
-    row.style.transform = "";
-    delete row.dataset.dyexDx;
-    delete row.dataset.dyexDy;
+  function ensureLayer() {
+    const existing = document.getElementById(LAYER_ID);
+    if (existing && existing.isConnected) return existing;
+    const host = document.getElementById("DanmakuLayout") || document.querySelector(".douyin-player");
+    if (!host) return null;
+    const layer = document.createElement("div");
+    layer.id = LAYER_ID;
+    host.append(layer);
+    laneKey = "";
+    return layer;
   }
-  const anim = anims.get(el);
-  if (anim && anim.playState === "paused") {
-    try {
-      anim.play();
-    } catch (_) {
-      /* 元素可能刚被移除 */
+
+  function makePlusBtn(text) {
+    const btn = document.createElement("span");
+    btn.className = PLUS_CLS;
+    btn.textContent = "+1";
+    btn.title = "跟发这条弹幕";
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      // BUG-7 修复：+1 跟发属于快捷动作，默认 record: false 不污染手动发送历史
+      const ok = await sender.sendChat(text, {
+        record: false,
+        source: "plus1",
+        allowExpand: true,
+      });
+      if (!ok) notify(ctx, "发送失败：请确认已登录抖音，且聊天输入框可用", "error");
+    });
+    return btn;
+  }
+
+  function makeBridgeActionBtn(spec, item, el, layer) {
+    const btn = document.createElement("span");
+    btn.className = spec.className ? `${ACTION_CLS} ${spec.className}` : ACTION_CLS;
+    btn.textContent = spec.label || spec.text || spec.id || "";
+    if (spec.title) btn.title = spec.title;
+    if (spec.bg || spec.background) btn.style.background = spec.bg || spec.background;
+    if (spec.color) btn.style.color = spec.color;
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const handler = spec.onClick || spec.action || spec.handler;
+      if (typeof handler === "function") {
+        try {
+          handler(item, { el, layer, ctx, event: e });
+        } catch {}
+      }
+    });
+    return btn;
+  }
+
+  function renderItem(rawItem) {
+    const layer = ensureLayer();
+    if (!layer) return false;
+
+    const s = getS();
+
+    // 1. 接入 danmakuBridge 预处理器（支持 Wave 2 DanmakuCombo 返回 { suppress: true } / { action: "consume"|"drop" } / false）
+    const pre = bridge.runPreprocessors(rawItem, {
+      layer,
+      roomEpoch: ctx.roomEpoch,
+      webRid: ctx.webRid,
+      settings: s,
+    });
+    if (
+      pre.drop ||
+      pre.item?.suppress === true ||
+      pre.item?.drop === true ||
+      pre.item?.action === "drop" ||
+      pre.item?.action === "consume"
+    ) {
+      return true;
     }
-  }
-}
+    const item = pre.item && typeof pre.item === "object" ? pre.item : rawItem;
 
-/**
- * 悬停期间把这一条标记为唯一命中目标：
- * 其余弹幕 `pointer-events: none`，后飘来的弹幕既不能盖住它也不能抢走悬停。
- */
-function beginHover(layer, el) {
-  // hoverEl 已脱离文档（层被清空 / 被裁掉）时不再挡住新的悬停
-  if (hoverEl && !hoverEl.isConnected) hoverEl = null;
-  if (hoverEl === el) {
-    // 宽限期内又滑回这一条：撤销将要执行的解除，弹幕始终没重新飘走
-    cancelLeave();
-    return;
-  }
-  // 指针已经不在原来那条上了（先滑走、宽限期还没走完就落到这条）：把旧的放掉，
-  // 焦点交给现在这条。否则旧的一条会一直占着锁，鼠标停在新的弹幕上也出不来 +1 / 收藏。
-  if (hoverEl && !pointerOver(hoverEl)) releaseHover(layer);
-  if (hoverEl) return;
-  cancelLeave();
-  hoverEl = el;
-  el.classList.add("is-hover");
-  layer.classList.add("is-hovering");
-  const anim = anims.get(el);
-  if (anim) {
-    try {
-      anim.pause();
-    } catch (_) {
-      /* 元素可能刚被移除 */
+    // 2. BUG-9 修复：满屏裁切最早元素时，若该元素正处于悬停态，先取消 leaveTimer 并完整复位悬停状态
+    if (layer.childElementCount >= MAX_ITEMS) {
+      const oldest = layer.firstElementChild;
+      if (oldest) {
+        hoverCtrl.beforeRemove(layer, oldest);
+        const oldAnim = anims.get(oldest);
+        if (oldAnim) {
+          try {
+            oldAnim.cancel();
+          } catch {}
+        }
+        oldest.remove();
+      }
     }
-  }
-  // 操作行此刻才 display: flex，量得到尺寸：把 +1 / 收藏 夹回画面里
-  placeActions(layer, el);
-}
 
-/** 鼠标滑出这一条：宽限一拍再解除，滑回来即撤销（见 HOVER_GRACE_MS） */
-function scheduleEndHover(layer, el) {
-  if (hoverEl !== el) return;
-  cancelLeave();
-  leaveTimer = setTimeout(() => {
-    leaveTimer = null;
-    releaseHover(layer);
-  }, HOVER_GRACE_MS);
-}
+    // 3. 接入 danmakuBridge 样式覆写（字号 / 描边 / 单色 / 区域 / 去炫彩底框）
+    const baseStyle = currentBaseStyle(s, item.color);
+    const mergedOverrides = bridge.getStyleOverrides(baseStyle, {
+      item,
+      settings: s,
+      nativeCfg,
+    });
+    const st = resolveDanmakuStyle(baseStyle, {
+      ...mergedOverrides,
+      ...(Number.isFinite(Number(item.fontSize)) ? { fontSize: Number(item.fontSize) } : {}),
+    });
 
-/**
- * 看门狗：mouseleave 并不总会送达——完全全屏下鼠标移到别的显示器、切走窗口/标签、
- * 指针被窗口外的地方接管时，浏览器不会再补发 mouseleave，于是这条弹幕永远停在原地
- * （动画 paused），而 `is-hovering` 让其余弹幕都不参与命中，鼠标落在新弹幕上也出不来按钮。
- * 定期核对「这条是否真的还在指针下」，不是就放掉。
- */
-function dropStaleHover() {
-  if (!hoverEl) return;
-  const layer = document.getElementById(LAYER_ID);
-  if (!layer) return;
-  if (!hoverEl.isConnected || !document.hasFocus() || !pointerOver(hoverEl)) {
-    releaseHover(layer);
-    return;
-  }
-  // 画面尺寸/布局变化时把操作行重新夹回可见区（值与上次相同则内部直接返回）
-  placeActions(layer, hoverEl);
-}
-
-function renderItem(payload, parts, text, isSelf = false, allowPlus1 = true) {
-  const layer = ensureLayer();
-  if (!layer) return false;
-  if (layer.childElementCount >= MAX_ITEMS) {
-    const oldest = layer.firstElementChild;
-    if (oldest === hoverEl) {
-      hoverEl = null;
-      layer.classList.remove("is-hovering");
+    const fontSize = st.fontSize;
+    const el = document.createElement("span");
+    const cls = [ITEM_CLS];
+    if (item.isSelf) cls.push("is-self");
+    if (st.stripBackground) cls.push("is-strip-bg");
+    el.className = cls.join(" ");
+    el.dataset.dyexDmText = item.text || "";
+    if (item.id) el.dataset.dyexDmId = item.id;
+    el.style.fontSize = `${fontSize}px`;
+    el.style.opacity = String(st.opacity);
+    el.style.color = st.color;
+    if (st.textShadow !== null) el.style.textShadow = st.textShadow;
+    if (st.fontWeight) el.style.fontWeight = st.fontWeight;
+    if (st.fontFamily) el.style.fontFamily = st.fontFamily;
+    if (st.stripBackground) {
+      el.dataset.dyexStripBg = "1";
     }
-    oldest?.remove();
-  }
 
-  const st = currentStyle();
-  const fontSize = st.fontSize;
-  const el = document.createElement("span");
-  el.className = isSelf ? `${ITEM_CLS} is-self` : ITEM_CLS;
-  el.style.fontSize = `${fontSize}px`;
-  el.style.opacity = String(st.opacity);
-  el.style.color = payload.color || "#fff";
-
-  // 文字单独一层：宽度测量与轨道占用都以它为准（下面的操作行悬停才展开，不参与测量）
-  const body = document.createElement("span");
-  body.className = TEXT_CLS;
-  for (const p of parts) {
-    if (p.type === "text" && p.text) body.append(document.createTextNode(p.text));
-    else if (p.type === "image" && p.src) {
-      const img = document.createElement("img");
-      img.src = p.src;
-      img.alt = "";
-      body.append(img);
+    // 文字单独一层：宽度测量与轨道占用都以它为准（下面的操作行悬停才展开，不参与测量）
+    const body = document.createElement("span");
+    body.className = TEXT_CLS;
+    const parts = Array.isArray(item.parts) ? item.parts : [];
+    for (const p of parts) {
+      if (!p) continue;
+      if (p.type === "text" && p.text) {
+        body.append(document.createTextNode(p.text));
+      } else if (p.type === "image" && p.src) {
+        const img = document.createElement("img");
+        img.src = p.src;
+        img.alt = "";
+        body.append(img);
+      }
     }
-  }
-  el.append(body);
+    if (!body.childNodes.length && item.text) {
+      body.append(document.createTextNode(item.text));
+    }
+    el.append(body);
 
-  // 只有真正的观众弹幕挂交互按钮：礼物流水（allowPlus1 为 false）既不 +1 也不收藏。
-  // 按钮**下置**在文字下方一行、与文字左对齐：以前跟在文字右边，要贴着 1.35 行高的细条
-  // 往右挪十几到几十像素才够得到，半路往上下偏一点就滑出这一条（悬停解除、弹幕继续飘走），
-  // 焦点也就落到相邻弹幕上；弹幕刚进画面时右半截还会被播放器右边缘裁掉（悬停后它停住不动，
-  // 裁掉的那截永远看不到）；下置后只需往下挪几像素，且始终在同一条弹幕的盒子里。
-  if (allowPlus1 && text) {
-    const actions = document.createElement("span");
-    actions.className = ACTIONS_CLS;
-    if (getSettings().plus1) actions.append(makePlusBtn(text));
-    actions.append(makeFavoriteButton(FAV_CLS, text));
-    el.append(actions);
-  }
-  layer.append(el);
+    let actions = null;
+    if (item.allowPlus1 && item.text) {
+      actions = document.createElement("span");
+      actions.className = `${ACTIONS_CLS} ${POP_CLS}`;
+      if (s.plus1) actions.append(makePlusBtn(item.text));
+      actions.append(makeFavoriteButton(FAV_CLS, item.text, ctx));
+      // 4. 接入 danmakuBridge 悬停扩展动作（如 Phase 2 复制 / 拉黑快捷按钮）
+      const extraActions = bridge.getHoverActions(item);
+      for (const spec of extraActions) {
+        actions.append(makeBridgeActionBtn(spec, item, el, layer));
+      }
+      el.append(actions);
+    }
+    layer.append(el);
 
-  const cw = layer.clientWidth || 1;
-  const ch = layer.clientHeight || 1;
-  // 图片弹幕（表情）在 img 加载完成前 offsetWidth 偏小甚至为 0，
-  // 按图片数量补一个估算宽度，否则轨道会被过早判定为空闲、后一条提前出发造成重叠
-  const width = el.offsetWidth || 40;
-  const imgCount = el.querySelectorAll("img").length;
-  const reserveWidth = width + imgCount * Math.ceil(fontSize * 1.2);
-  const laneH = Math.round(fontSize * 1.5);
-  const start = Math.max(0, st.areaStart * ch);
-  const spanRate = Math.max(0.05, Math.min(1, st.areaEnd) - Math.max(0, st.areaStart));
-  const laneCount = getLaneCount({ height: ch, channelHeight: laneH, maxHeightRate: spanRate });
+    const cw = layer.clientWidth || 1;
+    const ch = layer.clientHeight || 1;
+    const width = el.offsetWidth || 40;
+    const imgCount = el.querySelectorAll("img").length;
+    const reserveWidth = width + imgCount * Math.ceil(fontSize * 1.2);
+    const laneH = Math.round(fontSize * 1.5);
+    const start = Math.max(0, st.areaStart * ch);
+    const spanRate = Math.max(0.05, Math.min(1, st.areaEnd) - Math.max(0, st.areaStart));
+    const laneCount = getLaneCount({ height: ch, channelHeight: laneH, maxHeightRate: spanRate });
 
-  const key = `${cw}x${ch}x${fontSize}x${start}x${laneCount}`;
-  if (key !== laneKey) {
-    laneKey = key;
-    lanes = new Array(laneCount).fill(0);
-  }
+    const key = `${cw}x${ch}x${fontSize}x${start}x${laneCount}`;
+    if (key !== laneKey) {
+      laneKey = key;
+      lanes = new Array(laneCount).fill(0);
+    }
 
-  // 轨道分配（纯函数见 lib/barrage.js 的 pickLane）：优先用已空出的轨道，
-  // 全都被占用时按最早空出的那条**延后出发**（不重叠）。挤不下时怎么取舍由面板
-  // 「密集时优先减少重叠」开关决定：关闭 = 立刻出发（允许同轨道适度重叠、一条都不丢），
-  // 开启 = 丢弃这条（画面更干净，密集时弹幕会变少）。
-  const now = Date.now();
-  const { lane, startAt, drop } = pickLane({
-    lanes,
-    now,
-    avoidOverlap: !!getSettings().dmAvoidOverlap,
-  });
-  if (drop) {
-    // 丢弃：原生 canvas 已被隐藏，这条就是不上屏（按用户选择的取舍策略）
-    el.remove();
+    const now = Date.now();
+    const { lane, startAt, drop } = pickLane({
+      lanes,
+      now,
+      avoidOverlap: !!s.dmAvoidOverlap,
+    });
+    if (drop) {
+      el.remove();
+      return true;
+    }
+    el.style.top = `${Math.round(start + lane * laneH)}px`;
+
+    const duration = st.speedMs
+      ? Math.max(1000, st.speedMs)
+      : Math.max(1500, ((cw + width) / st.fallbackPps) * 1000);
+    const pps = (cw + width) / (duration / 1000);
+    lanes[lane] = Math.max(lanes[lane] || 0, startAt + (reserveWidth / pps) * 1000 + LANE_GAP_MS);
+
+    const anim = el.animate(
+      [{ transform: `translateX(${cw}px)` }, { transform: `translateX(${-width}px)` }],
+      { duration, delay: startAt - now, easing: "linear", fill: "both" }
+    );
+    anims.set(el, anim);
+    anim.onfinish = () => {
+      hoverCtrl.beforeRemove(layer, el);
+      el.remove();
+    };
+    el.addEventListener("mouseenter", () => hoverCtrl.begin(layer, el));
+    el.addEventListener("mouseleave", () => hoverCtrl.scheduleEnd(layer, el));
+
+    // 5. 接入 danmakuBridge 后置渲染钩子（标准签名 runPostRender(el, item, api)）
+    bridge.runPostRender(el, item, {
+      anim,
+      layer,
+      bodyEl: body,
+      actionsEl: actions,
+      style: st,
+      remove: () => {
+        hoverCtrl.beforeRemove(layer, el);
+        try {
+          anim.cancel();
+        } catch {}
+        el.remove();
+      },
+    });
+
     return true;
   }
-  el.style.top = `${Math.round(start + lane * laneH)}px`;
 
-  // speedMs 是「从右侧屏外到左侧屏外」的总时长，正好等于这条弹幕的动画时长；
-  // 拿它反推像素速度只用于轨道占用计算
-  const duration = st.speedMs ? Math.max(1000, st.speedMs) : Math.max(1500, ((cw + width) / st.fallbackPps) * 1000);
-  const pps = (cw + width) / (duration / 1000);
-  // 轨道占用 = 估算宽度横穿一个自身长度的时间 + 固定间隙：
-  // 留出真实间隙后，即使宽度测量略有误差，同轨道两条也不会贴到一起
-  // （立刻出发的重叠场景下，时间戳只前进不回拨）
-  lanes[lane] = Math.max(lanes[lane] || 0, startAt + (reserveWidth / pps) * 1000 + LANE_GAP_MS);
+  function accept(payload) {
+    if (isAborted() || !getS().danmakuTakeover) return false;
+    const b = extractBarrage(payload);
+    if (!b.text && !b.hasImage) return false;
 
-  const anim = el.animate(
-    [{ transform: `translateX(${cw}px)` }, { transform: `translateX(${-width}px)` }],
-    // delay + fill: both：排队期间停在屏幕右侧外（layer 已 overflow: hidden），到点才出发
-    { duration, delay: startAt - now, easing: "linear", fill: "both" }
+    const u = users.get(b.id) || null;
+    const level = u && u.level !== undefined && u.level !== null ? Number(u.level) : null;
+
+    if (b.isGift) {
+      if (getS().simpleMode) return true;
+      return renderItem({
+        id: b.id,
+        text: b.text,
+        parts: b.content,
+        color: payload?.color || "#fff",
+        isSelf: b.isSelf,
+        isGift: true,
+        hasImage: b.hasImage,
+        allowPlus1: false,
+        level,
+        nickname: u?.nickname || "",
+        userId: u?.id || "",
+        payload,
+        createdAt: Date.now(),
+      });
+    }
+
+    if (!b.text) {
+      return renderItem({
+        id: b.id,
+        text: "",
+        parts: b.content,
+        color: payload?.color || "#fff",
+        isSelf: b.isSelf,
+        isGift: false,
+        hasImage: b.hasImage,
+        allowPlus1: false,
+        level,
+        nickname: u?.nickname || "",
+        userId: u?.id || "",
+        payload,
+        createdAt: Date.now(),
+      });
+    }
+
+    refreshRules();
+    if (!b.isSelf && shouldHide(b.text, level)) return true;
+
+    return renderItem({
+      id: b.id,
+      text: b.text,
+      parts: b.content,
+      color: payload?.color || "#fff",
+      isSelf: b.isSelf,
+      isGift: false,
+      hasImage: b.hasImage,
+      allowPlus1: true,
+      level,
+      nickname: u?.nickname || "",
+      userId: u?.id || "",
+      payload,
+      createdAt: Date.now(),
+    });
+  }
+
+  function restoreHookedInst() {
+    if (hookedInst && hookedOrigSend && hookedInst.send === hookedWrappedSend) {
+      try {
+        hookedInst.send = hookedOrigSend;
+      } catch {}
+    }
+    hookedInst = null;
+    hookedOrigSend = null;
+    hookedWrappedSend = null;
+  }
+
+  function hookSend(inst) {
+    restoreHookedInst();
+    const orig = inst.send;
+    const wrapped = function (payload) {
+      if (isAborted() || !getS().danmakuTakeover) return orig.call(this, payload);
+      queueMicrotask(() => {
+        if (isAborted()) return;
+        let handled = false;
+        try {
+          handled = accept(payload);
+        } catch {
+          handled = false;
+        }
+        if (!handled) {
+          try {
+            orig.call(inst, payload);
+          } catch {
+            /* 插件已销毁 */
+          }
+        }
+      });
+    };
+    inst.send = wrapped;
+    hookedInst = inst;
+    hookedOrigSend = orig;
+    hookedWrappedSend = wrapped;
+  }
+
+  function clearLayer(removeNode = false) {
+    const layer = document.getElementById(LAYER_ID);
+    hoverCtrl.reset(layer);
+    if (layer) {
+      layer.replaceChildren();
+      layer.classList.remove("is-hovering");
+      if (removeNode) layer.remove();
+    }
+    lanes = [];
+    laneKey = "";
+  }
+
+  function setNativeHidden(hidden) {
+    if (typeof document === "undefined" || !document.head) return;
+    if (hidden) {
+      if (!nativeHiddenApplied) {
+        styleSvc.applyStyle(document.head, NATIVE_STYLE_ID, NATIVE_HIDDEN_CSS);
+        nativeHiddenApplied = true;
+      }
+    } else if (nativeHiddenApplied) {
+      styleSvc.removeStyle(document.head, NATIVE_STYLE_ID);
+      nativeHiddenApplied = false;
+    }
+  }
+
+  function tick() {
+    if (isAborted()) return;
+    try {
+      dropStaleHover();
+      const fiber = findComponent();
+      if (!fiber) return;
+      const { inst, config } = readPluginState(fiber);
+      if (config) nativeCfg = config;
+      if (inst && inst !== hookedInst) {
+        hookSend(inst);
+      }
+      if (getS().danmakuTakeover && inst) {
+        ensureLayer();
+        setNativeHidden(true);
+      } else {
+        setNativeHidden(false);
+      }
+    } catch {
+      /* 页面结构变化时忽略，下次 tick 重试 */
+    }
+  }
+
+  // 注入 Light DOM 弹幕样式至 document.head
+  if (typeof document !== "undefined" && document.head) {
+    styleSvc.applyStyle(document.head, LAYER_STYLE_ID, layerCss);
+  }
+
+  // 订阅统一事件总线 "chat" 事件（兼容 __MESSAGE_INSTANCE__ 与 Wave 3 WsBridge 结构）
+  const unsubChat = bus.on(
+    EVENTS.CHAT,
+    (m) => {
+      if (isAborted() || !m) return;
+      const u = m.payload?.user || m.user;
+      const msgId = m.msg_id ?? m.msgId ?? m.common?.msg_id ?? m.common?.msgId;
+      if (u && msgId !== undefined && msgId !== null && msgId !== "") {
+        const level = u.level ?? u.payGrade?.level ?? u.pay_grade?.level ?? null;
+        users.set(String(msgId), {
+          level,
+          nickname: u.nickname || u.nickName || "",
+          id: String(u.id_str || u.idStr || u.id || ""),
+        });
+        while (users.size > 600) users.delete(users.keys().next().value);
+      }
+    },
+    { signal }
   );
-  anims.set(el, anim);
-  anim.onfinish = () => {
-    if (hoverEl === el) releaseHover(layer);
-    el.remove();
-  };
-  // 悬停暂停：否则弹幕飞得太快，+1 / 收藏 按钮根本点不到
-  el.addEventListener("mouseenter", () => beginHover(layer, el));
-  el.addEventListener("mouseleave", () => scheduleEndHover(layer, el));
-  return true;
-}
 
-function clearLayer() {
-  const layer = document.getElementById(LAYER_ID);
-  if (layer) {
-    layer.replaceChildren();
-    layer.classList.remove("is-hovering");
-  }
-  cancelLeave();
-  hoverEl = null;
-  lanes = [];
-  laneKey = "";
-}
+  const registerInterval =
+    typeof ctx.setInterval === "function" ? ctx.setInterval : (fn, ms) => setInterval(fn, ms);
+  const tickId = registerInterval(tick, 1000);
+  const hoverId = registerInterval(dropStaleHover, 250);
 
-function setNativeHidden(hidden) {
-  const el = document.getElementById(NATIVE_STYLE_ID);
-  if (hidden) {
-    if (!el || el.textContent !== NATIVE_HIDDEN_CSS) {
-      injectStyle(NATIVE_STYLE_ID, NATIVE_HIDDEN_CSS);
-    }
-  } else if (el && el.textContent !== "") {
-    // 关闭接管或无法包装插件时恢复原生 canvas
-    el.textContent = "";
-  }
-}
-
-function tick() {
-  try {
-    // 先把「指针已经不在上面」的悬停放掉，再处理插件（插件没挂上时也要能自愈）
-    dropStaleHover();
-    const fiber = findComponent();
-    if (!fiber) return;
-    const { inst, config } = readPluginState(fiber);
-    if (config) {
-      nativeCfg = config;
-    }
-    if (inst && inst !== hookedInst) {
-      hookSend(inst);
-      hookedInst = inst;
-    }
-    hookBus();
-    // 只有真正拿到插件实例并完成 send 包装后，才隐藏原生 canvas；
-    // 否则保留原生渲染，避免插件改版时画面一条弹幕都没有。
-    if (getSettings().danmakuTakeover && inst) {
-      ensureLayer();
-      setNativeHidden(true);
-    } else {
-      setNativeHidden(false);
-    }
-  } catch (e) {
-    /* 页面结构变化时忽略，下次 tick 重试 */
-  }
-}
-
-export function initDanmakuLayer() {
-  tick();
-  setInterval(tick, 1000);
-  // 悬停自愈单独跑得快一点：mouseleave 丢失时最多 250ms 就放掉，用户几乎无感
-  setInterval(dropStaleHover, 250);
-  onSettingChange((key, value) => {
-    if (key !== "danmakuTakeover") return;
+  const unsubSetting = (ctx.onSettingChange || store.onSettingChange)((key, value) => {
+    if (isAborted() || key !== "danmakuTakeover") return;
     if (!value) {
-      clearLayer();
+      clearLayer(false);
       setNativeHidden(false);
     } else {
       tick();
     }
   });
+
+  tick();
+
+  let cleaned = false;
+  const dispose = () => {
+    if (cleaned) return;
+    cleaned = true;
+    if (typeof ctx.setInterval !== "function") {
+      clearInterval(tickId);
+      clearInterval(hoverId);
+    }
+    unsubChat?.();
+    if (typeof ctx.onSettingChange !== "function") {
+      unsubSetting?.();
+    }
+    restoreHookedInst();
+    clearLayer(true);
+    setNativeHidden(false);
+    if (typeof document !== "undefined" && document.head) {
+      styleSvc.removeStyle(document.head, LAYER_STYLE_ID);
+    }
+    users.clear();
+    nativeCfg = null;
+  };
+
+  ctx.onCleanup?.(dispose);
+  return dispose;
+}
+
+/** 向后兼容入口 */
+export function initDanmakuLayer(ctx) {
+  return mountDanmakuLayer(ctx);
 }

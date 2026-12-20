@@ -1,0 +1,69 @@
+import { defineModule } from "../../core/registry.js";
+import { SAFE_HIDE_MODES } from "../../lib/chatFilterPro.js";
+import { mountChatPurify } from "./Purify.js";
+
+function renderChatPurifyPanel(container, ctx = {}) {
+  const ui = ctx.ui;
+  if (!ui) return;
+
+  container.append(
+    ui.createSwitchRow({
+      label: "精简用户名前缀徽章",
+      desc: "隐藏财富等级 / 粉丝团 / 房管等前缀图标，严格保留消息正文表情",
+      key: "chatStripBadges",
+    }),
+    ui.createSwitchRow({
+      label: "隐藏右侧榜单并拉高公屏",
+      desc: "隐藏右侧顶部观众榜与活动横幅，让公屏聊天列表纵向拉满",
+      key: "chatExpandHeight",
+    }),
+    ui.createSwitchRow({
+      label: "隐藏底部独立进场条",
+      desc: "直接隐藏公屏底部独立「xxx 来了」进场飘条区",
+      key: "chatHideBottomEntryBar",
+    }),
+    ui.createSwitchRow({
+      label: "屏蔽点赞 / 分享 / 关注流水",
+      desc: "隐藏「点赞了直播间」「分享了直播间」「关注了主播」等系统提示行",
+      key: "chatHideLikeShare",
+    }),
+    ui.createSelectRow({
+      label: "隐藏行占位模式",
+      desc: "高流速直播间切换为占位隐藏可保持行高，减少虚拟列表滚动抖动",
+      key: "chatSafeHideMode",
+      options: [
+        { value: "collapse", label: "折叠隐藏（不占行高）" },
+        { value: "visibility", label: "占位隐藏（防滚动抖动）" },
+      ],
+    })
+  );
+}
+
+export default defineModule({
+  id: "chat-purify",
+  name: "公屏深度净化",
+  tab: "danmaku",
+  order: 28,
+  routes: ["room"],
+  settings: {
+    chatStripBadges: { type: "boolean", default: false },
+    chatExpandHeight: { type: "boolean", default: false },
+    chatHideBottomEntryBar: { type: "boolean", default: false },
+    chatHideLikeShare: { type: "boolean", default: false },
+    chatSafeHideMode: {
+      type: "enum",
+      enum: [...SAFE_HIDE_MODES],
+      default: "collapse",
+    },
+  },
+  panel: {
+    id: "chat-purify:panel",
+    title: "公屏深度净化",
+    tab: "danmaku",
+    order: 28,
+    render: renderChatPurifyPanel,
+  },
+  mount(ctx) {
+    return mountChatPurify(ctx);
+  },
+});

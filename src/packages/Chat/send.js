@@ -1,22 +1,110 @@
 import { sleep } from "../../common/dom.js";
-import { ensureChatPanelOpen } from "../Player/Player.js";
-import { markSelfSend, recordSent } from "./historyStore.js";
+import { chatSender } from "../../core/chatSender.js";
+import { markSelfSend } from "./historyStore.js";
 
 export const CHAT_EDITOR = ".webcast-chatroom___input-container .editor-kit-container";
+const CHAT_EDITOR_SELECTORS = Object.freeze([
+  '.webcast-chatroom___input-container .editor-kit-container[contenteditable="true"]',
+  '.webcast-chatroom___input-container [contenteditable="true"]',
+  CHAT_EDITOR,
+  '.webcast-chatroom .editor-kit-container[contenteditable="true"]',
+  '.webcast-chatroom [contenteditable="true"]',
+]);
 const SEND_BTN = ".webcast-chatroom___send-btn";
-// Slate 空行里塞的零宽空格，判断「输入框是否为空」时必须剔除
 const ZERO_WIDTH = String.fromCharCode(0x200b);
-// 发送后等页面清空输入框，据此判断这条真的发出去了才记进历史
+const ZERO_WIDTH_RE = /[\u200b\ufeff]/g;
+const EMOJI_SHORTCODE_RE = /\[[^\[\]]{1,16}\]/;
 const CLEAR_POLL_MS = 250;
 const CLEAR_POLL_TIMES = 10;
 
-/** 聊天输入框是 Slate 富文本编辑器（contenteditable），登录后才有 */
-export function findChatInput() {
-  return document.querySelector(CHAT_EDITOR);
+function getDoc(overrideDoc) {
+  if (overrideDoc) return overrideDoc;
+  return typeof document !== "undefined" ? document : null;
+}
+
+/** 聊天输入框是 Slate / EditorKit 富文本编辑器（contenteditable），登录后才有 */
+export function findChatInput(doc = getDoc()) {
+  if (!doc || typeof doc.querySelector !== "function") return null;
+  for (const sel of CHAT_EDITOR_SELECTORS) {
+    const el = doc.querySelector(sel);
+    if (el) return el;
+  }
+  return null;
+}
+
+function normalizeEditorValue(raw) {
+  return String(raw == null ? "" : raw).replace(ZERO_WIDTH_RE, "").trim();
 }
 
 function getEditorText(el) {
-  return el.innerText.split(ZERO_WIDTH).join("").trim();
+  if (!el) return "";
+  const raw = typeof el.innerText === "string" ? el.innerText : el.textContent || "";
+  return normalizeEditorValue(raw);
+}
+
+function getEditorRichText(el) {
+  if (!el) return "";
+  if (!el.childNodes || !el.childNodes.length) return getEditorText(el);
+  const parts = [];
+  const walk = (node) => {
+    if (!node) return;
+    if (node.nodeType === 3) {
+      parts.push(String(node.nodeValue || ""));
+      return;
+    }
+    if (node.nodeType === 1) {
+      const tag = String(node.tagName || "").toUpperCase();
+      if (tag === "IMG") {
+        const alt =
+          (typeof node.getAttribute === "function" &&
+            (node.getAttribute("alt") ||
+              node.getAttribute("data-emoji") ||
+              node.getAttribute("data-text"))) ||
+          node.alt ||
+          "";
+        if (alt) parts.push(String(alt));
+        return;
+      }
+      if (node.childNodes && node.childNodes.length) {
+        for (const child of Array.from(node.childNodes)) walk(child);
+      }
+    }
+  };
+  walk(el);
+  const combined = normalizeEditorValue(parts.join(""));
+  return combined || getEditorText(el);
+}
+
+function matchesEditorText(el, value) {
+  const expected = normalizeEditorValue(value);
+  const plain = getEditorText(el);
+  if (expected === "") {
+    const hasImg = typeof el?.querySelector === "function" && !!el.querySelector("img");
+    return plain === "" && !hasImg;
+  }
+  if (plain === expected) return true;
+  if (EMOJI_SHORTCODE_RE.test(expected)) {
+    const rich = getEditorRichText(el);
+    if (rich === expected) return true;
+  }
+  return false;
+}
+
+function resolveEditableTarget(el) {
+  if (!el) return null;
+  if (typeof el.getAttribute === "function" && el.getAttribute("contenteditable") === "true") {
+    return el;
+  }
+  if (typeof el.matches === "function") {
+    try {
+      if (el.matches('[contenteditable="true"]')) return el;
+    } catch {}
+  }
+  if (typeof el.querySelector === "function") {
+    const inner = el.querySelector('[contenteditable="true"]');
+    if (inner) return inner;
+  }
+  return el;
 }
 
 /**
@@ -26,89 +114,335 @@ function getEditorText(el) {
  */
 export function isChatInputReady(el = findChatInput()) {
   if (!el || !el.isConnected) return false;
-  return el.getClientRects().length > 0;
+  return typeof el.getClientRects === "function" ? el.getClientRects().length > 0 : true;
 }
 
 /** 输入框是否真的拿到了焦点（focus() 对未渲染的元素是静默失败的） */
-function editorFocused(el) {
-  const active = document.activeElement;
-  return active === el || (!!active && el.contains(active));
+function editorFocused(el, doc = getDoc()) {
+  const active = doc?.activeElement;
+  return active === el || (!!active && typeof el.contains === "function" && el.contains(active));
+}
+
+/** 输入框没吃到这次输入时，清掉可能落在整个文档上的选区（否则整页蓝色高亮会一直挂着） */
+function clearPageSelection(el, fallbackDoc = null) {
+  try {
+    const d = el?.ownerDocument || fallbackDoc || getDoc();
+    const sel = d?.getSelection?.();
+    if (!sel || !sel.rangeCount) return;
+    if (
+      sel.anchorNode &&
+      (sel.anchorNode === el || (typeof el.contains === "function" && el.contains(sel.anchorNode)))
+    ) {
+      return;
+    }
+    sel.removeAllRanges();
+  } catch {}
+}
+
+/** 将选区精确锁定在编辑器内容上（优先 Range/Selection，单行 EditorKit 保留 .ace-line 边界，回退 execCommand("selectAll")） */
+function selectEditorContents(el, doc, { collapseToEnd = false } = {}) {
+  const sel = doc?.getSelection?.();
+  if (sel && typeof doc.createRange === "function") {
+    try {
+      const aceLines =
+        typeof el?.querySelectorAll === "function" ? el.querySelectorAll(".ace-line") : null;
+      const selectRoot = aceLines && aceLines.length === 1 ? aceLines[0] : el;
+      const range = doc.createRange();
+      range.selectNodeContents(selectRoot);
+      if (collapseToEnd) range.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      if (typeof sel.rangeCount !== "number" || sel.rangeCount > 0) return true;
+    } catch {}
+  }
+  if (!collapseToEnd && typeof doc?.execCommand === "function") {
+    try {
+      return !!doc.execCommand("selectAll", false);
+    } catch {}
+  }
+  return false;
+}
+
+function placeCaretAtEnd(el, doc) {
+  selectEditorContents(el, doc, { collapseToEnd: true });
+}
+
+/**
+ * 将焦点可靠迁移到 Light DOM `[contenteditable="true"]` 编辑器：
+ * 当由 Open Shadow DOM（如 `#dyex-panel-host`）按钮触发时，`document.activeElement` 为 Shadow 宿主，
+ * 需先显式 blur Shadow DOM 内部聚焦节点与宿主，再聚焦 Light DOM 编辑器，并在必要时以 Range 辅助拉回焦点。
+ */
+function focusEditor(el, doc) {
+  if (!el || !doc) return false;
+  const active = doc.activeElement;
+  if (active && active !== el && !(typeof el.contains === "function" && el.contains(active))) {
+    try {
+      const shadowActive = active.shadowRoot?.activeElement;
+      if (shadowActive && typeof shadowActive.blur === "function") {
+        shadowActive.blur();
+      }
+    } catch {}
+    try {
+      if (typeof active.blur === "function") active.blur();
+    } catch {}
+  }
+  try {
+    el.focus({ preventScroll: true });
+  } catch {
+    try {
+      el.focus();
+    } catch {}
+  }
+  if (!editorFocused(el, doc)) {
+    selectEditorContents(el, doc, { collapseToEnd: true });
+    try {
+      el.focus();
+    } catch {}
+  }
+  return editorFocused(el, doc);
+}
+
+/** 当 execCommand 不可用或未落字时的 InputEvent 兜底写入 */
+function dispatchInputFallback(el, value, doc) {
+  try {
+    const win = doc?.defaultView || (typeof window !== "undefined" ? window : null);
+    const InputEventCtor =
+      win?.InputEvent || (typeof InputEvent === "function" ? InputEvent : null);
+    const EventCtor = win?.Event || (typeof Event === "function" ? Event : null);
+    const inputType = value ? "insertText" : "deleteContentBackward";
+
+    selectEditorContents(el, doc);
+
+    if (InputEventCtor && typeof el.dispatchEvent === "function") {
+      el.dispatchEvent(
+        new InputEventCtor("beforeinput", {
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          inputType,
+          data: value || null,
+        })
+      );
+    }
+
+    if (!matchesEditorText(el, value)) {
+      el.textContent = value;
+    }
+
+    if (typeof el.dispatchEvent === "function") {
+      const inputEvt = InputEventCtor
+        ? new InputEventCtor("input", {
+            bubbles: true,
+            cancelable: false,
+            composed: true,
+            inputType,
+            data: value || null,
+          })
+        : EventCtor
+          ? new EventCtor("input", { bubbles: true })
+          : { type: "input", bubbles: true };
+      el.dispatchEvent(inputEvt);
+    }
+    return matchesEditorText(el, value);
+  } catch {
+    return false;
+  }
 }
 
 /**
  * 覆盖输入框内容（空文本即清空）。
- * Slate 会忽略直接改 textContent / 派发 beforeinput，
- * 只有 execCommand 这条输入管线会走它的输入逻辑，并使发送按钮解除 disable。
- * 写完后复核一次：Slate 偶发把新内容与尚未渲染的旧内容合并（表现为串字），此时重写一次。
- *
- * 关键：`execCommand("selectAll")` 在输入框没拿到焦点时作用于**整个文档**——
- * 完全全屏下（评论区 display: none）就是这个情形：整页文字被选成蓝色，
- * 后续 insertText 也落不到输入框里，表现为「画面整片变蓝 + 发送失败」。
- * 因此先确认焦点落在输入框上再全选；拿不到焦点就直接失败，绝不碰文档选区。
+ * 1. 先从 Shadow DOM（如 `#dyex-panel-host`）可靠迁出焦点并聚焦 Light DOM `[contenteditable="true"]`；
+ * 2. 优先通过 `Range`/`Selection` 选中编辑器内全部现有内容（回退 `execCommand("selectAll")`），
+ *    再走 `execCommand("insertText" / "delete")` 触发 Slate / EditorKit 内部输入管线；
+ * 3. 若首次未完全覆写则显式 `selectAll + delete + insertText` 重试，必要时派发 `InputEvent` 兜底，
+ *    并严格校验编辑器最终文本与目标一致。
  */
-export function setEditorText(el, text) {
-  if (!el) return false;
+export function setEditorText(el, text, overrideDoc = null) {
+  const target = resolveEditableTarget(el);
+  if (!target) return false;
+  const doc = target.ownerDocument || getDoc(overrideDoc);
+  if (!doc) return false;
   const value = text == null ? "" : String(text);
-  const write = () => {
-    el.focus();
-    if (!editorFocused(el)) return false;
-    document.execCommand("selectAll", false);
-    return value ? document.execCommand("insertText", false, value) : document.execCommand("delete", false);
+
+  if (!focusEditor(target, doc)) {
+    clearPageSelection(target, doc);
+    return false;
+  }
+
+  if (!value && matchesEditorText(target, "")) {
+    return true;
+  }
+
+  const hasExec = typeof doc.execCommand === "function";
+
+  const tryExecReplace = (useExplicitSelectAll) => {
+    if (!hasExec) return false;
+    if (!focusEditor(target, doc)) return false;
+
+    if (useExplicitSelectAll) {
+      try {
+        doc.execCommand("selectAll", false);
+      } catch {}
+      if (value && getEditorText(target)) {
+        try {
+          doc.execCommand("delete", false);
+        } catch {}
+      }
+    } else {
+      selectEditorContents(target, doc);
+    }
+
+    try {
+      if (!value) {
+        doc.execCommand("delete", false);
+        return matchesEditorText(target, "");
+      }
+      const cmdOk = doc.execCommand("insertText", false, value);
+      return !!cmdOk && matchesEditorText(target, value);
+    } catch {
+      return false;
+    }
   };
-  let ok = write();
-  if (ok && getEditorText(el) !== value) ok = write();
-  if (!ok) clearPageSelection(el);
-  return ok;
+
+  let ok = tryExecReplace(false);
+  if (!ok) ok = tryExecReplace(true);
+  if (!ok && focusEditor(target, doc)) {
+    ok = dispatchInputFallback(target, value, doc);
+  }
+
+  if (ok) {
+    if (value) placeCaretAtEnd(target, doc);
+    return true;
+  }
+
+  clearPageSelection(target, doc);
+  return false;
 }
 
-/** 输入框没吃到这次输入时，清掉可能落在整个文档上的选区（否则整页蓝色高亮会一直挂着） */
-function clearPageSelection(el) {
-  const sel = el.ownerDocument && el.ownerDocument.getSelection && el.ownerDocument.getSelection();
-  if (!sel || !sel.rangeCount) return;
-  if (sel.anchorNode === el || el.contains(sel.anchorNode)) return;
-  sel.removeAllRanges();
+/**
+ * 异步可靠写入：应对从 Open Shadow DOM 刚点击按钮后 Chromium 焦点迁移滞后一个微任务/帧的边界场景。
+ */
+async function setEditorTextWithRetry(el, text, { doc = getDoc(), signal = null } = {}) {
+  if (setEditorText(el, text, doc)) return true;
+  if (signal?.aborted) return false;
+
+  await Promise.resolve();
+  if (signal?.aborted) return false;
+  const latest1 = el?.isConnected ? el : findChatInput(doc);
+  if (isChatInputReady(latest1) && setEditorText(latest1, text, doc)) return true;
+
+  await sleep(16, signal);
+  if (signal?.aborted) return false;
+  const latest2 = el?.isConnected ? el : findChatInput(doc);
+  if (isChatInputReady(latest2) && setEditorText(latest2, text, doc)) return true;
+
+  return false;
+}
+
+/** 判断评论区是否处于折叠态（本地自包含实现，避免跨包强依赖 Player） */
+function isChatPanelFolded(doc = getDoc()) {
+  if (!doc || typeof doc.querySelector !== "function") return false;
+  if (doc.querySelector('.chat_room_fold, [class*="chat_room_fold"]')) return true;
+  const rightBg =
+    doc.getElementById?.("RightBackgroundLayout") || doc.getElementById?.("chatroom") || null;
+  if (!rightBg || typeof rightBg.getBoundingClientRect !== "function") return false;
+  return rightBg.getBoundingClientRect().width < 20;
+}
+
+function findFoldChatBtn(doc = getDoc()) {
+  if (!doc) return null;
+  const direct = doc.querySelector("#RightBackgroundLayout .KH9DQgyz, #chatroom .KH9DQgyz");
+  if (direct) return direct;
+  const aud = doc.querySelector(
+    '#RightBackgroundLayout [data-e2e="live-room-audience"], #chatroom [data-e2e="live-room-audience"]'
+  );
+  if (aud && aud.parentElement) {
+    const firstSvgBox = Array.from(aud.parentElement.children).find((el) => el.querySelector("svg"));
+    if (firstSvgBox) return firstSvgBox;
+  }
+  return null;
+}
+
+function findUnfoldChatBtn(doc = getDoc()) {
+  if (!doc) return null;
+  const foldBox = doc.querySelector('.chat_room_fold, [class*="chat_room_fold"]');
+  if (!foldBox) return null;
+  return foldBox.querySelector("svg")?.parentElement || foldBox;
+}
+
+async function clickFoldChatBtn(doc = getDoc(), signal = null) {
+  for (let i = 0; i < 5; i++) {
+    if (signal?.aborted) return false;
+    if (isChatPanelFolded(doc)) return true;
+    const btn = findFoldChatBtn(doc);
+    if (btn) {
+      btn.click();
+      await sleep(250, signal);
+      if (isChatPanelFolded(doc)) return true;
+    }
+    await sleep(200, signal);
+  }
+  return false;
+}
+
+async function ensureChatPanelOpen(doc = getDoc(), signal = null) {
+  if (!isChatPanelFolded(doc)) return null;
+  const btn = findUnfoldChatBtn(doc);
+  if (!btn) return null;
+  btn.click();
+  for (let i = 0; i < 10; i++) {
+    if (signal?.aborted) return null;
+    await sleep(150, signal);
+    if (!isChatPanelFolded(doc)) break;
+  }
+  if (isChatPanelFolded(doc)) return null;
+  return async () => {
+    await clickFoldChatBtn(doc, signal);
+  };
 }
 
 /**
  * 仅把文本填进输入框，不发送（收藏列表点击填充用）；
  * 返回 false 表示未登录/两条输入路径都不可用/填充失败。
- * 完全全屏下优先填播放器底部输入条（用户在那里按回车即发送），避免为了填字去展开评论区。
  */
-export async function fillChat(text) {
-  if (isChatInputReady()) return setEditorText(findChatInput(), text);
-  // 完全全屏下先填播放器底部输入条（用户在那里按回车就能发），不必为了填字去展开评论区
-  if (setTextareaValue(findPlayerBarInput(), text)) return true;
-  return withUnfoldedChat(() => {
-    const input = findChatInput();
-    return isChatInputReady(input) ? setEditorText(input, text) : false;
-  });
+export async function fillChat(text, { doc = getDoc(), signal = null } = {}) {
+  const input = findChatInput(doc);
+  if (isChatInputReady(input)) {
+    const filled = await setEditorTextWithRetry(input, text, { doc, signal });
+    if (filled) return true;
+  }
+  if (setTextareaValue(findPlayerBarInput(doc), text)) return true;
+  return withUnfoldedChat(
+    async () => {
+      const el = findChatInput(doc);
+      return isChatInputReady(el) ? setEditorTextWithRetry(el, text, { doc, signal }) : false;
+    },
+    doc,
+    signal
+  );
 }
 
 /** 发送后输入框应被清空，据此判断页面是否真的接受了本次发送 */
-export function isEditorEmpty() {
-  const input = findChatInput();
+export function isEditorEmpty(doc = getDoc()) {
+  const input = findChatInput(doc);
   return !input || getEditorText(input) === "";
 }
 
-/** 等输入框被清空（= 页面确实把这条发出去了）；页面发送后会重建输入框，所以是轮询而不是单次延时 */
-async function waitEditorCleared() {
+async function waitEditorCleared(doc = getDoc(), signal = null) {
   for (let i = 0; i < CLEAR_POLL_TIMES; i++) {
-    await sleep(CLEAR_POLL_MS);
-    if (isEditorEmpty()) return true;
+    if (signal?.aborted) return false;
+    await sleep(CLEAR_POLL_MS, signal);
+    if (isEditorEmpty(doc)) return true;
   }
   return false;
 }
 
-/**
- * 抖音播放器自带的输入条（完全全屏下画面底部的「说点什么」）。
- * 完全全屏时抖音会把整个评论区从 DOM 里卸载，聊天编辑框随之消失，
- * 但这条输入条仍在（它是播放器控制层的一部分，鼠标靠近底部才滑上来），
- * 也是用户在完全全屏下唯一能打字发弹幕的地方。
- */
-function findPlayerBarInput() {
+/** 抖音播放器自带的输入条（完全全屏下画面底部的「说点什么」） */
+function findPlayerBarInput(doc = getDoc()) {
+  if (!doc || typeof doc.querySelector !== "function") return null;
   return (
-    document.querySelector('.douyin-player textarea[placeholder="说点什么"]') ||
-    [...document.querySelectorAll(".douyin-player textarea")].find((t) => t.isConnected) ||
+    doc.querySelector('.douyin-player textarea[placeholder="说点什么"]') ||
+    Array.from(doc.querySelectorAll(".douyin-player textarea")).find((t) => t.isConnected) ||
     null
   );
 }
@@ -116,7 +450,10 @@ function findPlayerBarInput() {
 /** 给 textarea 写值：必须走原生 setter + input 事件，React 才认这次输入 */
 function setTextareaValue(el, value) {
   if (!el) return false;
-  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+  const proto =
+    el.ownerDocument?.defaultView?.HTMLTextAreaElement?.prototype ||
+    (typeof HTMLTextAreaElement !== "undefined" ? HTMLTextAreaElement.prototype : null);
+  const setter = proto ? Object.getOwnPropertyDescriptor(proto, "value")?.set : null;
   if (!setter) return false;
   el.focus();
   setter.call(el, value);
@@ -124,7 +461,6 @@ function setTextareaValue(el, value) {
   return true;
 }
 
-/** 输入条以「回车」发送 */
 function pressEnter(el) {
   const opts = {
     key: "Enter",
@@ -140,80 +476,107 @@ function pressEnter(el) {
   }
 }
 
-/**
- * 用播放器底部输入条发送；返回 false 表示这条没能送出去
- * （抖音接受发送后会清空该输入条，据此判定）。
- */
-async function sendViaPlayerBar(text) {
-  const bar = findPlayerBarInput();
-  if (!bar || !setTextareaValue(bar, text)) return false;
-  await sleep(60);
-  markSelfSend();
-  pressEnter(bar);
-  for (let i = 0; i < 8; i++) {
-    await sleep(120);
-    if (!bar.isConnected || bar.value === "") return true;
-  }
-  // 没送出去：把内容清掉，免得留在输入条里跟着一起显示出去
-  if (bar.isConnected && bar.value) setTextareaValue(bar, "");
-  return false;
-}
-
-/** 等聊天编辑框渲染出来（展开评论区后抖音要一拍才挂上） */
-async function waitInputReady(timeout = 1500) {
+async function waitInputReady(doc = getDoc(), timeout = 1500, signal = null) {
   const end = Date.now() + timeout;
   while (Date.now() < end) {
-    if (isChatInputReady()) return true;
-    await sleep(100);
+    if (signal?.aborted) return false;
+    if (isChatInputReady(findChatInput(doc))) return true;
+    await sleep(100, signal);
   }
   return false;
 }
 
-/**
- * 聊天编辑框不可用时的兜底：临时展开评论区，发完再还原成折叠态。
- * 正常路径不会走到这里（完全全屏下由播放器底部输入条兜住），
- * 只有在输入条也读不到（抖音改版）时才需要这一手。
- */
-async function withUnfoldedChat(fn) {
-  const restore = await ensureChatPanelOpen();
+async function withUnfoldedChat(fn, doc = getDoc(), signal = null) {
+  const restore = await ensureChatPanelOpen(doc, signal);
   if (!restore) return false;
   try {
-    await waitInputReady();
+    await waitInputReady(doc, 1500, signal);
     return await fn();
   } finally {
     await restore();
   }
 }
 
-/** 走聊天编辑框发送（正常路径）：填字 + 点原生发送按钮，并按输入框是否被清空判定结果 */
-async function sendViaEditor(text, record) {
-  const input = findChatInput();
+/** Tier 3 (priority 30)：Slate execCommand + 原生发送按钮 */
+export async function sendViaEditor(text, sendCtx = {}) {
+  const doc = getDoc(sendCtx.doc);
+  const signal = sendCtx.signal || null;
+  const input = findChatInput(doc);
   if (!isChatInputReady(input)) return false;
-  if (!setEditorText(input, text)) return false;
-  await sleep(80);
-  const btn = document.querySelector(SEND_BTN);
+  if (!(await setEditorTextWithRetry(input, text, { doc, signal }))) return false;
+  await sleep(80, signal);
+  if (signal?.aborted) return false;
+  const btn = doc?.querySelector(SEND_BTN);
   if (!btn || btn.classList.contains("disable")) return false;
   markSelfSend();
   btn.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
-  if (record && (await waitEditorCleared())) recordSent(text);
+  if (sendCtx.record) {
+    await waitEditorCleared(doc, signal);
+  }
   return true;
 }
 
-/**
- * 发送一条弹幕；返回 false 表示未登录/无输入框/填充失败/发送按钮不可用。
- * record=false 用于循环发送：刷屏内容不该塞进上下键调取的历史。
- *
- * 三条路径，按「越不打扰画面越优先」排序：
- *   1. 聊天编辑框可用 → 直接发（正常模式）；
- *   2. 完全全屏把评论区整块卸载时 → 用播放器底部输入条发（画面不闪、用户也是这么发的）；
- *   3. 连输入条都读不到（抖音改版） → 临时展开评论区发完再折回。
- */
-export async function sendChat(text, { record = true } = {}) {
-  if (isChatInputReady()) {
-    if (await sendViaEditor(text, record)) return true;
-  } else if (await sendViaPlayerBar(text)) {
-    if (record) recordSent(text);
-    return true;
+/** Tier 4 (priority 40)：完全全屏播放器底部 textarea 输入条 */
+export async function sendViaPlayerBar(text, sendCtx = {}) {
+  const doc = getDoc(sendCtx.doc);
+  const signal = sendCtx.signal || null;
+  const bar = findPlayerBarInput(doc);
+  if (!bar || !setTextareaValue(bar, text)) return false;
+  await sleep(60, signal);
+  if (signal?.aborted) return false;
+  markSelfSend();
+  pressEnter(bar);
+  for (let i = 0; i < 8; i++) {
+    await sleep(120, signal);
+    if (!bar.isConnected || bar.value === "") return true;
   }
-  return withUnfoldedChat(() => sendViaEditor(text, record));
+  if (bar.isConnected && bar.value) setTextareaValue(bar, "");
+  return false;
+}
+
+/** Tier 5 (priority 50)：临时展开评论区兜底（仅用户主动且 allowExpand=true 时触发） */
+export async function sendViaTempExpand(text, sendCtx = {}) {
+  if (!sendCtx.allowExpand) return false;
+  const doc = getDoc(sendCtx.doc);
+  const signal = sendCtx.signal || null;
+  return withUnfoldedChat(() => sendViaEditor(text, sendCtx), doc, signal);
+}
+
+/**
+ * 向 `core/chatSender` 注册存量 3 级发送管线：
+ * - priority 30: `legacy-slate-exec`（Slate execCommand）
+ * - priority 40: `legacy-player-bar`（完全全屏底部 textarea）
+ * - priority 50: `legacy-temp-expand`（临时展开评论区兜底）
+ */
+export function registerLegacySenderTiers(sender = chatSender, signal = null) {
+  const unsubs = [
+    sender.registerSenderTier(30, "legacy-slate-exec", (text, sctx) =>
+      sendViaEditor(text, { ...sctx, signal })
+    ),
+    sender.registerSenderTier(40, "legacy-player-bar", (text, sctx) =>
+      sendViaPlayerBar(text, { ...sctx, signal })
+    ),
+    sender.registerSenderTier(50, "legacy-temp-expand", (text, sctx) =>
+      sendViaTempExpand(text, { ...sctx, signal })
+    ),
+  ];
+
+  const dispose = () => {
+    while (unsubs.length) {
+      try {
+        unsubs.pop()();
+      } catch {}
+    }
+  };
+  signal?.addEventListener?.("abort", dispose, { once: true });
+  return dispose;
+}
+
+/**
+ * 发送一条弹幕（经 `core/chatSender` 统一管线）：
+ * 修复 BUG-7：默认 `record = false`，+1 / 收藏 / 循环 / 福袋等自动化发送绝不污染手动发送历史；
+ * 仅在显式传 `record: true` 时记入历史。
+ */
+export async function sendChat(text, opts = {}) {
+  return chatSender.sendChat(text, { record: false, ...opts });
 }
