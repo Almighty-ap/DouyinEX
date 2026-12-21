@@ -222,6 +222,194 @@ test("player: 2026 WebCodecs MediaStream / MSE / WASM-Canvas / Unknown streamMod
   assert.equal(detectStreamMode({ mode: "video", video: { src: "blob:https://live.douyin.com/a" } }), "mse");
 });
 
+test("player: PK 回归 — 未持有目标行内样式所有权时不覆写宿主原生 transform/transformOrigin/filter，释放后仅清空一次", () => {
+  const writes = { transform: 0, transformOrigin: 0, filter: 0 };
+  const styleBacking = {
+    transform: "scale(0.82) translateY(-8%)",
+    transformOrigin: "50% 0%",
+    filter: "contrast(1.04)",
+  };
+  const pkVideo = {
+    nodeType: 1,
+    videoWidth: 1080,
+    videoHeight: 1920,
+    matches: () => false,
+    style: {
+      get transform() {
+        return styleBacking.transform;
+      },
+      set transform(v) {
+        writes.transform += 1;
+        styleBacking.transform = v;
+      },
+      get transformOrigin() {
+        return styleBacking.transformOrigin;
+      },
+      set transformOrigin(v) {
+        writes.transformOrigin += 1;
+        styleBacking.transformOrigin = v;
+      },
+      get filter() {
+        return styleBacking.filter;
+      },
+      set filter(v) {
+        writes.filter += 1;
+        styleBacking.filter = v;
+      },
+    },
+  };
+  const fakeDoc = {
+    querySelector: (sel) => (sel.includes("video") ? pkVideo : null),
+  };
+  const ctrl = createPlayerController({ doc: fakeDoc });
+
+  // 1. 未施加任何图层时，空置/移除/清空均严禁改写宿主原生 PK 行内样式
+  ctrl.setTransformLayer("video-visual", null, pkVideo);
+  ctrl.removeTransformLayer("video-visual", pkVideo);
+  ctrl.clearTransformLayers(pkVideo);
+  ctrl.setFilterLayer("video-visual", null, pkVideo);
+  ctrl.removeFilterLayer("video-visual", pkVideo);
+  ctrl.clearFilterLayers(pkVideo);
+  assert.equal(pkVideo.style.transform, "scale(0.82) translateY(-8%)");
+  assert.equal(pkVideo.style.transformOrigin, "50% 0%");
+  assert.equal(pkVideo.style.filter, "contrast(1.04)");
+  assert.deepEqual(writes, { transform: 0, transformOrigin: 0, filter: 0 });
+
+  // 2. 仅施加 transform（不带 transformOrigin）绝不清空宿主原生 transformOrigin
+  ctrl.setTransformLayer("flip", { flipX: true }, pkVideo);
+  assert.equal(pkVideo.style.transform, "scaleX(-1)");
+  assert.equal(pkVideo.style.transformOrigin, "50% 0%");
+  assert.equal(writes.transform, 1);
+  assert.equal(writes.transformOrigin, 0);
+
+  // 移除 flip：仅清空 transform 一次，transformOrigin 仍不受干扰
+  ctrl.removeTransformLayer("flip", pkVideo);
+  assert.equal(pkVideo.style.transform, "");
+  assert.equal(pkVideo.style.transformOrigin, "50% 0%");
+  assert.equal(writes.transform, 2);
+  assert.equal(writes.transformOrigin, 0);
+
+  // 3. 施加包含 transform + transformOrigin 与 filter 的图层，随后清空 -> 各自仅清空一次
+  ctrl.setTransformLayer("video-visual", { rotate: 90, transformOrigin: "center center" }, pkVideo);
+  ctrl.setFilterLayer("video-visual", { brightness: 1.2 }, pkVideo);
+  assert.equal(pkVideo.style.transform, "rotate(90deg)");
+  assert.equal(pkVideo.style.transformOrigin, "center center");
+  assert.equal(pkVideo.style.filter, "brightness(1.2)");
+
+  ctrl.clearTransformLayers(pkVideo);
+  ctrl.clearFilterLayers(pkVideo);
+  assert.equal(pkVideo.style.transform, "");
+  assert.equal(pkVideo.style.transformOrigin, "");
+  assert.equal(pkVideo.style.filter, "");
+
+  // 4. 清空后所有权已释放；抖音再次写入 PK 行内样式后，后续空置/移除/清空绝不再覆盖
+  styleBacking.transform = "scale(0.75) translateY(-10%)";
+  styleBacking.transformOrigin = "top center";
+  styleBacking.filter = "saturate(1.05)";
+  const beforeWrites = { ...writes };
+
+  ctrl.setTransformLayer("video-visual", null, pkVideo);
+  ctrl.removeTransformLayer("video-visual", pkVideo);
+  ctrl.clearTransformLayers(pkVideo);
+  ctrl.setFilterLayer("video-visual", null, pkVideo);
+  ctrl.removeFilterLayer("video-visual", pkVideo);
+  ctrl.clearFilterLayers(pkVideo);
+
+  assert.equal(pkVideo.style.transform, "scale(0.75) translateY(-10%)");
+  assert.equal(pkVideo.style.transformOrigin, "top center");
+  assert.equal(pkVideo.style.filter, "saturate(1.05)");
+  assert.deepEqual(writes, beforeWrites);
+});
+
+test("player: PK 多 <video> 场景下 getVideo 优先选择可见且活跃的最大画面，兼容单视频/无 querySelectorAll 的 mock DOM", () => {
+  const bgVideo = {
+    nodeType: 1,
+    videoWidth: 1920,
+    videoHeight: 1080,
+    readyState: 4,
+    style: {},
+    matches: (sel) => sel.includes("#BackgroundLayout"),
+    closest: (sel) => (sel === "#BackgroundLayout" ? { id: "BackgroundLayout" } : null),
+    getBoundingClientRect: () => ({ width: 1920, height: 1080 }),
+  };
+  const hiddenVideo = {
+    nodeType: 1,
+    videoWidth: 1920,
+    videoHeight: 1080,
+    readyState: 4,
+    style: { display: "none" },
+    matches: () => false,
+    closest: () => null,
+    getBoundingClientRect: () => ({ width: 1920, height: 1080 }),
+  };
+  const zeroRectVideo = {
+    nodeType: 1,
+    videoWidth: 1280,
+    videoHeight: 720,
+    src: "blob:https://live.douyin.com/inactive",
+    readyState: 2,
+    style: {},
+    matches: () => false,
+    closest: () => null,
+    getBoundingClientRect: () => ({ width: 0, height: 0 }),
+  };
+  const smallActiveVideo = {
+    nodeType: 1,
+    videoWidth: 480,
+    videoHeight: 270,
+    readyState: 4,
+    style: {},
+    matches: () => false,
+    closest: () => null,
+    getBoundingClientRect: () => ({ width: 320, height: 180 }),
+  };
+  const mainLiveVideo = {
+    nodeType: 1,
+    videoWidth: 1080,
+    videoHeight: 1920,
+    srcObject: { id: "pk-main-stream" },
+    readyState: 4,
+    style: {},
+    matches: () => false,
+    closest: () => null,
+    getBoundingClientRect: () => ({ width: 960, height: 540 }),
+  };
+
+  // 多视频并存：跳过背景/隐藏/0x0/小窗，选中主直播 <video>
+  const multiDoc = {
+    querySelectorAll(sel) {
+      if (sel === ".douyin-player video") {
+        return [bgVideo, hiddenVideo, zeroRectVideo, smallActiveVideo, mainLiveVideo];
+      }
+      return [];
+    },
+    querySelector: () => bgVideo,
+  };
+  assert.equal(createPlayerController({ doc: multiDoc }).getVideo(), mainLiveVideo);
+
+  // 所有候选均为未就绪空视频时，仍保持兼容回退到第一个可见视频
+  const idleVideo = {
+    nodeType: 1,
+    videoWidth: 0,
+    readyState: 0,
+    src: "",
+    style: {},
+    matches: () => false,
+    closest: () => null,
+  };
+  const idleDoc = {
+    querySelectorAll: (sel) => (sel === ".douyin-player video" ? [bgVideo, idleVideo] : []),
+    querySelector: () => bgVideo,
+  };
+  assert.equal(createPlayerController({ doc: idleDoc }).getVideo(), idleVideo);
+
+  // 仅实现 querySelector（无 querySelectorAll）的旧 mock DOM 完全兼容
+  const legacyOnlyDoc = {
+    querySelector: (sel) => (sel === ".douyin-player video" ? mainLiveVideo : null),
+  };
+  assert.equal(createPlayerController({ doc: legacyOnlyDoc }).getVideo(), mainLiveVideo);
+});
+
 test("chatSender: BUG-7 默认不记历史、多级降级、beforeSend 小尾巴、令牌桶限频与草稿/折叠态礼让守卫", async () => {
   let clock = 10000;
   let editorFocused = false;

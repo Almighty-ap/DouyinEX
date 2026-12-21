@@ -37,8 +37,115 @@ export function getPlayerContainer(doc = getDefaultDoc()) {
   );
 }
 
+function isBackgroundVideo(video) {
+  if (!video || typeof video !== "object") return false;
+  try {
+    if (
+      typeof video.matches === "function" &&
+      video.matches("#BackgroundLayout, #BackgroundLayout video")
+    ) {
+      return true;
+    }
+    if (typeof video.closest === "function" && video.closest("#BackgroundLayout")) {
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+function isHiddenVideo(video, doc = null) {
+  if (!video || typeof video !== "object") return false;
+  try {
+    if (video.hidden === true) return true;
+    if (video.style) {
+      if (String(video.style.display || "").trim().toLowerCase() === "none") return true;
+      if (String(video.style.visibility || "").trim().toLowerCase() === "hidden") return true;
+    }
+    const view = doc?.defaultView || getDefaultWin();
+    if (view && typeof view.getComputedStyle === "function" && isElement(video)) {
+      const cs = view.getComputedStyle(video);
+      if (cs && (cs.display === "none" || cs.visibility === "hidden")) {
+        return true;
+      }
+    }
+  } catch {}
+  return false;
+}
+
+function isActiveVideoCandidate(video) {
+  if (!video || typeof video !== "object") return false;
+  return (
+    (Number(video.videoWidth) || 0) > 0 ||
+    !!video.srcObject ||
+    (Number(video.readyState) || 0) > 0 ||
+    !!video.currentSrc ||
+    !!video.src
+  );
+}
+
+function getVideoArea(video) {
+  if (!video || typeof video !== "object") return 0;
+  try {
+    if (typeof video.getBoundingClientRect === "function") {
+      const rect = video.getBoundingClientRect();
+      if (rect && Number.isFinite(Number(rect.width)) && Number.isFinite(Number(rect.height))) {
+        const w = Number(rect.width);
+        const h = Number(rect.height);
+        return w > 0 && h > 0 ? w * h : 0;
+      }
+    }
+  } catch {}
+  const cw = Number(video.clientWidth) || 0;
+  const ch = Number(video.clientHeight) || 0;
+  if (cw > 0 && ch > 0) return cw * ch;
+  const vw = Number(video.videoWidth) || 0;
+  const vh = Number(video.videoHeight) || 0;
+  if (vw > 0 && vh > 0) return vw * vh;
+  return 0;
+}
+
+function pickLargestVideo(list) {
+  let best = list[0] || null;
+  let bestArea = best ? getVideoArea(best) : -1;
+  for (let i = 1; i < list.length; i += 1) {
+    const area = getVideoArea(list[i]);
+    if (area > bestArea) {
+      best = list[i];
+      bestArea = area;
+    }
+  }
+  return best;
+}
+
+const VIDEO_SELECTORS = [
+  ".douyin-player video",
+  '[data-e2e="living-container"] video',
+  "video",
+];
+
 export function getVideo(doc = getDefaultDoc()) {
-  if (!doc || typeof doc.querySelector !== "function") return null;
+  if (!doc) return null;
+  if (typeof doc.querySelectorAll === "function") {
+    let fallback = null;
+    for (const sel of VIDEO_SELECTORS) {
+      let rawList = null;
+      try {
+        rawList = doc.querySelectorAll(sel);
+      } catch {
+        rawList = null;
+      }
+      const candidates = rawList ? Array.from(rawList).filter(Boolean) : [];
+      if (candidates.length === 0) continue;
+      if (!fallback) fallback = candidates[0];
+
+      const visible = candidates.filter((v) => !isBackgroundVideo(v) && !isHiddenVideo(v, doc));
+      const active = visible.filter(isActiveVideoCandidate);
+      if (active.length > 0) return pickLargestVideo(active);
+      if (visible.length > 0) return pickLargestVideo(visible);
+    }
+    if (fallback) return fallback;
+  }
+  if (typeof doc.querySelector !== "function") return null;
   return (
     doc.querySelector(".douyin-player video") ||
     doc.querySelector('[data-e2e="living-container"] video') ||
@@ -317,6 +424,9 @@ export function createPlayerController({ doc = null, win = null } = {}) {
 
   const transformLayers = new Map();
   const filterLayers = new Map();
+  const ownedTransformTargets = new WeakSet();
+  const ownedTransformOriginTargets = new WeakSet();
+  const ownedFilterTargets = new WeakSet();
   const audioProviders = new Set();
   const fsListeners = new Set();
 
@@ -327,9 +437,30 @@ export function createPlayerController({ doc = null, win = null } = {}) {
   function applyTransformToSurface(surfaceEl) {
     const target = surfaceEl || getMediaSurface(resolveDoc()).element;
     const { transform, transformOrigin } = composeTransform(transformLayers);
-    if (target && target.style) {
-      target.style.transform = transform;
-      target.style.transformOrigin = transformOrigin;
+    if (target && typeof target === "object" && target.style) {
+      if (transform) {
+        if (target.style.transform !== transform) {
+          target.style.transform = transform;
+        }
+        ownedTransformTargets.add(target);
+      } else if (ownedTransformTargets.has(target)) {
+        if (target.style.transform !== "") {
+          target.style.transform = "";
+        }
+        ownedTransformTargets.delete(target);
+      }
+
+      if (transformOrigin) {
+        if (target.style.transformOrigin !== transformOrigin) {
+          target.style.transformOrigin = transformOrigin;
+        }
+        ownedTransformOriginTargets.add(target);
+      } else if (ownedTransformOriginTargets.has(target)) {
+        if (target.style.transformOrigin !== "") {
+          target.style.transformOrigin = "";
+        }
+        ownedTransformOriginTargets.delete(target);
+      }
     }
     return { transform, transformOrigin };
   }
@@ -354,8 +485,18 @@ export function createPlayerController({ doc = null, win = null } = {}) {
   function applyFilterToSurface(surfaceEl) {
     const target = surfaceEl || getMediaSurface(resolveDoc()).element;
     const filter = composeFilter(filterLayers);
-    if (target && target.style) {
-      target.style.filter = filter;
+    if (target && typeof target === "object" && target.style) {
+      if (filter) {
+        if (target.style.filter !== filter) {
+          target.style.filter = filter;
+        }
+        ownedFilterTargets.add(target);
+      } else if (ownedFilterTargets.has(target)) {
+        if (target.style.filter !== "") {
+          target.style.filter = "";
+        }
+        ownedFilterTargets.delete(target);
+      }
     }
     return filter;
   }

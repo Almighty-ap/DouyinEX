@@ -7,7 +7,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Tampermonkey-✔-499C3B?style=for-the-badge&logo=tampermonkey&logoColor=white" />
-  <img src="https://img.shields.io/badge/version-0.2.0-fe2c55?style=for-the-badge" />
+  <img src="https://img.shields.io/badge/version-0.2.1-fe2c55?style=for-the-badge" />
   <img src="https://img.shields.io/badge/UserScript-ES2020-fe2c55?style=for-the-badge" />
   <img src="https://img.shields.io/badge/抖音直播-live.douyin.com_%7C_www.douyin.com-000000?style=for-the-badge&logo=tiktok&logoColor=white" />
   <img src="https://img.shields.io/badge/License-MIT-2ea44f?style=for-the-badge" />
@@ -211,6 +211,12 @@ node --test tests/core-registry.test.js
 ---
 
 ## 更新日志
+
+### v0.2.1（2026-12-22）
+
+- 修复主播开启 PK / 连线时直播画面反复缩放抖动（类似横竖屏比例来回切换）的问题：为 `core/player.js` 与 `VideoVisual` 补齐按元素维度的行内样式归属追踪（`transform` / `transformOrigin` / `filter` / `clipPath`），默认空闲状态下不再覆写抖音播放器自身的 PK 缩放变换。
+- 优化 `VideoVisual` 对播放器容器的 DOM 变化监听，仅在媒体节点（`<video>` / `<canvas>`）增删或挂载容器变化时同步，避免弹幕与 PK 浮层高频刷新引发无效重算。
+- 优化 `getVideo()` 多视频节点选择策略，过滤背景/隐藏视频并优先匹配可见活跃主画面。
 
 ### v0.2.0（2026-12-20）
 

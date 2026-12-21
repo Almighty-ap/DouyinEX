@@ -525,3 +525,325 @@ test("Defect #5 回归：选中黑白/复古预设后手动调节饱和度/亮�
   ctrl.dispose();
   ac.abort();
 });
+
+test("PK 画面缩放振荡回归：默认闲置不覆写宿主行内 transform/transformOrigin/filter/clipPath，影院 clipPath 仅恢复一次，且非媒体 DOM 变更不触发同步", async () => {
+  const { mountVideoVisual } = await loadVideoVisualController();
+
+  function createTrackedElement({
+    tagName = "DIV",
+    initialStyle = {},
+    extra = {},
+  } = {}) {
+    const attrs = new Map();
+    const writes = {
+      transform: 0,
+      transformOrigin: 0,
+      filter: 0,
+      clipPath: 0,
+      setAttribute: 0,
+      removeAttribute: 0,
+    };
+    const backing = {
+      transform: initialStyle.transform ?? "",
+      transformOrigin: initialStyle.transformOrigin ?? "",
+      filter: initialStyle.filter ?? "",
+      clipPath: initialStyle.clipPath ?? "",
+    };
+    const el = {
+      nodeType: 1,
+      tagName,
+      isConnected: true,
+      _backing: backing,
+      _writes: writes,
+      style: {
+        get transform() {
+          return backing.transform;
+        },
+        set transform(v) {
+          writes.transform += 1;
+          backing.transform = v;
+        },
+        get transformOrigin() {
+          return backing.transformOrigin;
+        },
+        set transformOrigin(v) {
+          writes.transformOrigin += 1;
+          backing.transformOrigin = v;
+        },
+        get filter() {
+          return backing.filter;
+        },
+        set filter(v) {
+          writes.filter += 1;
+          backing.filter = v;
+        },
+        get clipPath() {
+          return backing.clipPath;
+        },
+        set clipPath(v) {
+          writes.clipPath += 1;
+          backing.clipPath = v;
+        },
+      },
+      matches: () => false,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      setAttribute(k, v) {
+        writes.setAttribute += 1;
+        attrs.set(k, String(v));
+      },
+      removeAttribute(k) {
+        writes.removeAttribute += 1;
+        attrs.delete(k);
+      },
+      getAttribute(k) {
+        return attrs.has(k) ? attrs.get(k) : null;
+      },
+      hasAttribute(k) {
+        return attrs.has(k);
+      },
+      addEventListener() {},
+      removeEventListener() {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+      ...extra,
+    };
+    return el;
+  }
+
+  // 捕获 MutationObserver 与 ResizeObserver 实例，并禁用 rAF 异步延迟
+  const mutationObservers = [];
+  const resizeObservers = [];
+  const prevMO = globalThis.MutationObserver;
+  const prevRO = globalThis.ResizeObserver;
+  const prevRAF = globalThis.requestAnimationFrame;
+  const prevCancelRAF = globalThis.cancelAnimationFrame;
+
+  globalThis.MutationObserver = class FakeMutationObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.disconnected = false;
+      mutationObservers.push(this);
+    }
+    observe() {}
+    disconnect() {
+      this.disconnected = true;
+    }
+    trigger(records) {
+      if (!this.disconnected) this.cb(records);
+    }
+  };
+  globalThis.ResizeObserver = class FakeResizeObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.disconnected = false;
+      resizeObservers.push(this);
+    }
+    observe() {}
+    disconnect() {
+      this.disconnected = true;
+    }
+    trigger() {
+      if (!this.disconnected) this.cb([]);
+    }
+  };
+  globalThis.requestAnimationFrame = undefined;
+  globalThis.cancelAnimationFrame = undefined;
+
+  try {
+    const fakeWrap = createTrackedElement({
+      tagName: "XG-VIDEO-CONTAINER",
+      initialStyle: { clipPath: "inset(2% 0%)" },
+    });
+    const fakeVideo = createTrackedElement({
+      tagName: "VIDEO",
+      initialStyle: {
+        transform: "scale(0.82) translateY(-8%)",
+        transformOrigin: "50% 0%",
+        filter: "contrast(1.02)",
+        clipPath: "inset(4% 0%)",
+      },
+      extra: {
+        videoWidth: 1920,
+        videoHeight: 1080,
+        clientWidth: 1280,
+        clientHeight: 720,
+        readyState: 4,
+        parentElement: fakeWrap,
+      },
+    });
+
+    const containerClasses = new Set();
+    const fakeContainer = {
+      nodeType: 1,
+      tagName: "DIV",
+      isConnected: true,
+      clientWidth: 1280,
+      clientHeight: 720,
+      matches: () => false,
+      classList: {
+        add: (...cls) => cls.forEach((c) => containerClasses.add(c)),
+        remove: (...cls) => cls.forEach((c) => containerClasses.delete(c)),
+        toggle: (c, force) => (force ? containerClasses.add(c) : containerClasses.delete(c)),
+      },
+      contains: (n) => n === fakeWrap || n === fakeVideo,
+      querySelectorAll: () => [],
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+    };
+
+    const fakeDoc = {
+      fullscreenElement: null,
+      querySelector(sel) {
+        if (sel === ".douyin-player") return fakeContainer;
+        if (sel.includes("video")) return fakeVideo;
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel.includes("video")) return [fakeVideo];
+        return [];
+      },
+    };
+
+    const settings = {
+      videoFitMode: "default",
+      videoFitForceVertical: false,
+      videoFilterPreset: "default",
+      videoBrightness: 100,
+      videoContrast: 100,
+      videoSaturate: 100,
+      videoHue: 0,
+      videoGrayscale: 0,
+      videoSepia: 0,
+      videoFlipX: false,
+      videoRotate: 0,
+      videoZoomEnabled: true,
+    };
+    const settingListeners = new Set();
+    const playerCtrl = createPlayerController({ doc: fakeDoc });
+    const ac = new AbortController();
+
+    const ctrl = mountVideoVisual({
+      signal: ac.signal,
+      player: playerCtrl,
+      styles: { applyStyle: () => {}, removeStyle: () => {} },
+      getSettings: () => settings,
+      setSetting: (k, v) => {
+        settings[k] = v;
+        settingListeners.forEach((fn) => fn(k, v));
+      },
+      onSettingChange: (fn) => {
+        settingListeners.add(fn);
+        return () => settingListeners.delete(fn);
+      },
+    });
+
+    let uiEmitCount = 0;
+    ctrl.subscribe(() => {
+      uiEmitCount += 1;
+    });
+
+    // 1. 默认设置挂载、触发非媒体 DOM 变更（弹幕/PK进度条）、resize、手动 syncVisualState：
+    //    绝不覆写抖音原生 transform / transformOrigin / filter / clipPath
+    const danmakuNode = { nodeType: 1, tagName: "DIV", querySelector: () => null };
+    const pkTimerNode = { nodeType: 1, tagName: "SPAN", querySelector: () => null };
+    mutationObservers[0].trigger([{ addedNodes: [danmakuNode], removedNodes: [pkTimerNode] }]);
+    assert.equal(uiEmitCount, 0, "普通弹幕/PK UI 节点 DOM 变更不得触发 syncVisualState");
+
+    resizeObservers[0].trigger();
+    assert.equal(uiEmitCount, 1);
+    ctrl.syncVisualState();
+    assert.equal(uiEmitCount, 2);
+
+    assert.equal(fakeVideo.style.transform, "scale(0.82) translateY(-8%)");
+    assert.equal(fakeVideo.style.transformOrigin, "50% 0%");
+    assert.equal(fakeVideo.style.filter, "contrast(1.02)");
+    assert.equal(fakeVideo.style.clipPath, "inset(4% 0%)");
+    assert.equal(fakeWrap.style.clipPath, "inset(2% 0%)");
+    assert.equal(fakeVideo.getAttribute("data-dyex-vv-surface"), null);
+    assert.deepEqual(fakeVideo._writes, {
+      transform: 0,
+      transformOrigin: 0,
+      filter: 0,
+      clipPath: 0,
+      setAttribute: 0,
+      removeAttribute: 0,
+    });
+    assert.deepEqual(fakeWrap._writes, {
+      transform: 0,
+      transformOrigin: 0,
+      filter: 0,
+      clipPath: 0,
+      setAttribute: 0,
+      removeAttribute: 0,
+    });
+
+    // 2. 切换 videoFitForceVertical（在 videoFitMode="default" 下）及切换到 cover/fill（无 transform 图层）
+    //    仍绝不覆写宿主原生 video.style.transform / transformOrigin
+    settings.videoFitForceVertical = true;
+    settingListeners.forEach((fn) => fn("videoFitForceVertical", true));
+    assert.equal(fakeVideo.style.transform, "scale(0.82) translateY(-8%)");
+    assert.equal(fakeVideo.style.transformOrigin, "50% 0%");
+    assert.equal(fakeVideo._writes.transform, 0);
+
+    ctrl.setFitMode("cover");
+    assert.equal(fakeVideo.getAttribute("data-dyex-vv-surface"), "1");
+    assert.equal(fakeVideo.getAttribute("data-dyex-vv-fit"), "cover");
+    assert.equal(fakeVideo.style.transform, "scale(0.82) translateY(-8%)");
+    assert.equal(fakeVideo.style.transformOrigin, "50% 0%");
+    assert.equal(fakeVideo._writes.transform, 0);
+
+    // 3. 开启影院模式在 wrapEl 施加 clipPath，关闭后仅清空一次；随后抖音新写入的 clipPath 必须保留
+    ctrl.setFitMode("cinema");
+    assert.ok(fakeWrap.style.clipPath.startsWith("inset("));
+    assert.equal(fakeVideo.style.clipPath, "inset(4% 0%)", "独立 wrap 存在时不得清掉 video 原生 clipPath");
+
+    ctrl.setFitMode("default");
+    assert.equal(fakeWrap.style.clipPath, "", "关闭影院模式应还原 DouyinEX 施加的 clipPath");
+    assert.equal(fakeVideo.getAttribute("data-dyex-vv-surface"), null);
+
+    fakeWrap._backing.clipPath = "inset(6% 0%)";
+    const wrapClipWritesAfterRestore = fakeWrap._writes.clipPath;
+    ctrl.syncVisualState();
+    assert.equal(fakeWrap.style.clipPath, "inset(6% 0%)");
+    assert.equal(fakeWrap._writes.clipPath, wrapClipWritesAfterRestore);
+
+    // 4. MutationObserver 过滤精度验证：
+    //    (a) 普通 DIV 仍不触发
+    const emitBefore = uiEmitCount;
+    mutationObservers[0].trigger([{ addedNodes: [danmakuNode], removedNodes: [] }]);
+    assert.equal(uiEmitCount, emitBefore);
+
+    //    (b) 添加/移除 <video> 或含 <video>/<canvas> 子节点的容器 -> 必须触发 sync
+    const addedVideo = { nodeType: 1, tagName: "VIDEO" };
+    mutationObservers[0].trigger([{ addedNodes: [addedVideo], removedNodes: [] }]);
+    assert.equal(uiEmitCount, emitBefore + 1);
+
+    const wrapperWithCanvas = {
+      nodeType: 1,
+      tagName: "DIV",
+      querySelector: (sel) => (sel.includes("canvas") ? { nodeType: 1, tagName: "CANVAS" } : null),
+    };
+    mutationObservers[0].trigger([{ addedNodes: [], removedNodes: [wrapperWithCanvas] }]);
+    assert.equal(uiEmitCount, emitBefore + 2);
+
+    //    (c) currentSurfaceEl 脱离 DOM（isConnected = false）-> 即使记录为普通 DIV 也必须触发重新探测
+    fakeVideo.isConnected = false;
+    mutationObservers[0].trigger([{ addedNodes: [danmakuNode], removedNodes: [] }]);
+    assert.equal(uiEmitCount, emitBefore + 3);
+    fakeVideo.isConnected = true;
+
+    // 5. 卸载 dispose 在闲置状态下也不覆写宿主原生 PK transform/clipPath
+    ctrl.dispose();
+    assert.equal(fakeVideo.style.transform, "scale(0.82) translateY(-8%)");
+    assert.equal(fakeVideo.style.transformOrigin, "50% 0%");
+    assert.equal(fakeVideo.style.filter, "contrast(1.02)");
+    assert.equal(fakeVideo.style.clipPath, "inset(4% 0%)");
+    assert.equal(fakeWrap.style.clipPath, "inset(6% 0%)");
+
+    ac.abort();
+  } finally {
+    globalThis.MutationObserver = prevMO;
+    globalThis.ResizeObserver = prevRO;
+    globalThis.requestAnimationFrame = prevRAF;
+    globalThis.cancelAnimationFrame = prevCancelRAF;
+  }
+});

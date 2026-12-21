@@ -212,6 +212,9 @@ export function mountVideoVisual(ctx = {}) {
   let settingBatchDepth = 0;
   let osdTimer = null;
   let osdEl = null;
+  let hasAppliedTransformLayer = false;
+  let hasAppliedFilterLayer = false;
+  const ownedClipPathTargets = new WeakSet();
 
   function runSettingBatch(fn) {
     settingBatchDepth += 1;
@@ -303,16 +306,51 @@ export function mountVideoVisual(ctx = {}) {
   }
 
   // ==================== 媒体表面与独立容器清理 ====================
+  function setAttrIfDiff(el, name, value) {
+    if (!isElement(el) || typeof el.setAttribute !== "function") return;
+    const next = String(value);
+    if (typeof el.getAttribute === "function" && el.getAttribute(name) === next) {
+      return;
+    }
+    el.setAttribute(name, next);
+  }
+
+  function removeAttrIfPresent(el, name) {
+    if (!isElement(el) || typeof el.removeAttribute !== "function") return;
+    if (typeof el.hasAttribute === "function") {
+      if (!el.hasAttribute(name)) return;
+    } else if (typeof el.getAttribute === "function") {
+      if (el.getAttribute(name) === null) return;
+    }
+    el.removeAttribute(name);
+  }
+
+  function applyOwnedClipPath(el, value) {
+    if (!isElement(el) || !el.style) return;
+    const next = typeof value === "string" ? value : "";
+    if (next) {
+      if (el.style.clipPath !== next) {
+        el.style.clipPath = next;
+      }
+      ownedClipPathTargets.add(el);
+    } else if (ownedClipPathTargets.has(el)) {
+      if (el.style.clipPath !== "") {
+        el.style.clipPath = "";
+      }
+      ownedClipPathTargets.delete(el);
+    }
+  }
+
   function clearElementFitAttrs(surfaceEl, wrapEl) {
     if (isElement(surfaceEl)) {
-      surfaceEl.removeAttribute("data-dyex-vv-surface");
-      surfaceEl.removeAttribute("data-dyex-vv-fit");
-      if (surfaceEl.style) surfaceEl.style.clipPath = "";
+      removeAttrIfPresent(surfaceEl, "data-dyex-vv-surface");
+      removeAttrIfPresent(surfaceEl, "data-dyex-vv-fit");
+      applyOwnedClipPath(surfaceEl, "");
     }
     if (isElement(wrapEl)) {
-      wrapEl.removeAttribute("data-dyex-vv-wrap");
-      wrapEl.removeAttribute("data-dyex-vv-fit");
-      if (wrapEl.style) wrapEl.style.clipPath = "";
+      removeAttrIfPresent(wrapEl, "data-dyex-vv-wrap");
+      removeAttrIfPresent(wrapEl, "data-dyex-vv-fit");
+      applyOwnedClipPath(wrapEl, "");
     }
   }
 
@@ -339,8 +377,14 @@ export function mountVideoVisual(ctx = {}) {
 
     if (surfaceEl !== currentSurfaceEl) {
       if (isElement(currentSurfaceEl)) {
-        playerSvc.removeTransformLayer(VISUAL_LAYER_ID, currentSurfaceEl);
-        playerSvc.removeFilterLayer(VISUAL_LAYER_ID, currentSurfaceEl);
+        if (hasAppliedTransformLayer) {
+          playerSvc.removeTransformLayer(VISUAL_LAYER_ID, currentSurfaceEl);
+          hasAppliedTransformLayer = false;
+        }
+        if (hasAppliedFilterLayer) {
+          playerSvc.removeFilterLayer(VISUAL_LAYER_ID, currentSurfaceEl);
+          hasAppliedFilterLayer = false;
+        }
         clearElementFitAttrs(currentSurfaceEl, currentWrapEl);
       }
       currentSurfaceEl = surfaceEl;
@@ -413,33 +457,57 @@ export function mountVideoVisual(ctx = {}) {
     const filterSpec = buildFilterLayerSpec(getCurrentFilterValues());
 
     if (isElement(surfaceEl)) {
-      surfaceEl.setAttribute("data-dyex-vv-surface", "1");
+      const isIdle =
+        fitPlan.effectiveMode === "default" &&
+        zoom <= 1 &&
+        composed.isIdentity &&
+        filterSpec === null;
+
+      if (isIdle) {
+        removeAttrIfPresent(surfaceEl, "data-dyex-vv-surface");
+      } else {
+        setAttrIfDiff(surfaceEl, "data-dyex-vv-surface", "1");
+      }
 
       // 仅对独立媒体容器或媒体表面施加 fit / clip-path，绝不触碰弹幕层与控制栏
       const needsClipWrap = fitPlan.effectiveMode !== "default" || zoom > 1;
+      const cinemaClip = fitPlan.effectiveMode === "cinema" ? fitPlan.clipPath : "";
       if (isElement(wrapEl)) {
-        if (needsClipWrap) wrapEl.setAttribute("data-dyex-vv-wrap", "1");
-        else wrapEl.removeAttribute("data-dyex-vv-wrap");
+        if (needsClipWrap) setAttrIfDiff(wrapEl, "data-dyex-vv-wrap", "1");
+        else removeAttrIfPresent(wrapEl, "data-dyex-vv-wrap");
 
         if (fitPlan.effectiveMode !== "default") {
-          wrapEl.setAttribute("data-dyex-vv-fit", fitPlan.effectiveMode);
+          setAttrIfDiff(wrapEl, "data-dyex-vv-fit", fitPlan.effectiveMode);
         } else {
-          wrapEl.removeAttribute("data-dyex-vv-fit");
+          removeAttrIfPresent(wrapEl, "data-dyex-vv-fit");
         }
-        wrapEl.style.clipPath = fitPlan.effectiveMode === "cinema" ? fitPlan.clipPath : "";
-        surfaceEl.style.clipPath = "";
+        applyOwnedClipPath(wrapEl, cinemaClip);
+        applyOwnedClipPath(surfaceEl, "");
       } else {
-        surfaceEl.style.clipPath = fitPlan.effectiveMode === "cinema" ? fitPlan.clipPath : "";
+        applyOwnedClipPath(surfaceEl, cinemaClip);
       }
 
       if (fitPlan.effectiveMode !== "default") {
-        surfaceEl.setAttribute("data-dyex-vv-fit", fitPlan.effectiveMode);
+        setAttrIfDiff(surfaceEl, "data-dyex-vv-fit", fitPlan.effectiveMode);
       } else {
-        surfaceEl.removeAttribute("data-dyex-vv-fit");
+        removeAttrIfPresent(surfaceEl, "data-dyex-vv-fit");
       }
 
-      playerSvc.setTransformLayer(VISUAL_LAYER_ID, composed.layerSpec, surfaceEl);
-      playerSvc.setFilterLayer(VISUAL_LAYER_ID, filterSpec, surfaceEl);
+      if (composed.layerSpec !== null) {
+        playerSvc.setTransformLayer(VISUAL_LAYER_ID, composed.layerSpec, surfaceEl);
+        hasAppliedTransformLayer = true;
+      } else if (hasAppliedTransformLayer) {
+        playerSvc.setTransformLayer(VISUAL_LAYER_ID, null, surfaceEl);
+        hasAppliedTransformLayer = false;
+      }
+
+      if (filterSpec !== null) {
+        playerSvc.setFilterLayer(VISUAL_LAYER_ID, filterSpec, surfaceEl);
+        hasAppliedFilterLayer = true;
+      } else if (hasAppliedFilterLayer) {
+        playerSvc.setFilterLayer(VISUAL_LAYER_ID, null, surfaceEl);
+        hasAppliedFilterLayer = false;
+      }
     }
 
     updatePanCursorHint();
@@ -457,6 +525,40 @@ export function mountVideoVisual(ctx = {}) {
     } else {
       syncVisualState();
     }
+  }
+
+  function nodeHasMediaSurface(node) {
+    if (!node || typeof node !== "object" || node.nodeType !== 1) return false;
+    const tag = typeof node.tagName === "string" ? node.tagName.toUpperCase() : "";
+    if (tag === "VIDEO" || tag === "CANVAS") return true;
+    if (typeof node.querySelector === "function") {
+      try {
+        if (node.querySelector("video, canvas")) return true;
+      } catch {}
+    }
+    return false;
+  }
+
+  function isMediaRelatedMutationRecords(records) {
+    if (!Array.isArray(records) || records.length === 0) return true;
+    if (!isElement(currentSurfaceEl) || !currentSurfaceEl.isConnected) return true;
+    if (
+      isElement(currentWrapEl) &&
+      (!currentWrapEl.isConnected || currentSurfaceEl.parentElement !== currentWrapEl)
+    ) {
+      return true;
+    }
+    for (const record of records) {
+      if (!record || typeof record !== "object") continue;
+      const lists = [record.addedNodes, record.removedNodes];
+      for (const list of lists) {
+        if (!list || typeof list.length !== "number") continue;
+        for (let i = 0; i < list.length; i += 1) {
+          if (nodeHasMediaSurface(list[i])) return true;
+        }
+      }
+    }
+    return false;
   }
 
   // ==================== 容器 ResizeObserver / MutationObserver ====================
@@ -482,7 +584,11 @@ export function mountVideoVisual(ctx = {}) {
 
     if (typeof MutationObserver === "function") {
       try {
-        mutationObserver = new MutationObserver(() => scheduleSync());
+        mutationObserver = new MutationObserver((records) => {
+          if (isMediaRelatedMutationRecords(records)) {
+            scheduleSync();
+          }
+        });
         mutationObserver.observe(container, { childList: true, subtree: true });
       } catch {}
     }
@@ -965,8 +1071,14 @@ export function mountVideoVisual(ctx = {}) {
     const surfaceTarget = isElement(currentSurfaceEl)
       ? currentSurfaceEl
       : playerSvc.getMediaSurface()?.element || null;
-    playerSvc.removeTransformLayer(VISUAL_LAYER_ID, surfaceTarget);
-    playerSvc.removeFilterLayer(VISUAL_LAYER_ID, surfaceTarget);
+    if (hasAppliedTransformLayer) {
+      playerSvc.removeTransformLayer(VISUAL_LAYER_ID, surfaceTarget);
+      hasAppliedTransformLayer = false;
+    }
+    if (hasAppliedFilterLayer) {
+      playerSvc.removeFilterLayer(VISUAL_LAYER_ID, surfaceTarget);
+      hasAppliedFilterLayer = false;
+    }
     clearElementFitAttrs(currentSurfaceEl, currentWrapEl);
     currentSurfaceEl = null;
     currentWrapEl = null;

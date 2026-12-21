@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DouyinEX-抖音直播间增强插件
 // @namespace    https://github.com/Almighty-ap/DouyinEX
-// @version      0.2.0
+// @version      0.2.1
 // @description  抖音直播间增强：复制直播流(原画/超清/高清) 自动最高画质 网页全屏/完全全屏 全屏净化 同步时间 滚轮调音量 弹幕接管与屏蔽 弹幕+1 弹幕收藏 循环发送弹幕 自动抢免费福袋 简洁模式
 // @author       DouyinEX
 // @license      MIT
@@ -1386,8 +1386,102 @@
     if (!doc || typeof doc.querySelector !== "function") return null;
     return doc.querySelector(".douyin-player") || doc.querySelector('[data-e2e="living-container"] .xgplayer') || null;
   }
+  function isBackgroundVideo(video) {
+    if (!video || typeof video !== "object") return false;
+    try {
+      if (typeof video.matches === "function" && video.matches("#BackgroundLayout, #BackgroundLayout video")) {
+        return true;
+      }
+      if (typeof video.closest === "function" && video.closest("#BackgroundLayout")) {
+        return true;
+      }
+    } catch {
+    }
+    return false;
+  }
+  function isHiddenVideo(video, doc = null) {
+    if (!video || typeof video !== "object") return false;
+    try {
+      if (video.hidden === true) return true;
+      if (video.style) {
+        if (String(video.style.display || "").trim().toLowerCase() === "none") return true;
+        if (String(video.style.visibility || "").trim().toLowerCase() === "hidden") return true;
+      }
+      const view = doc?.defaultView || getDefaultWin();
+      if (view && typeof view.getComputedStyle === "function" && isElement(video)) {
+        const cs = view.getComputedStyle(video);
+        if (cs && (cs.display === "none" || cs.visibility === "hidden")) {
+          return true;
+        }
+      }
+    } catch {
+    }
+    return false;
+  }
+  function isActiveVideoCandidate(video) {
+    if (!video || typeof video !== "object") return false;
+    return (Number(video.videoWidth) || 0) > 0 || !!video.srcObject || (Number(video.readyState) || 0) > 0 || !!video.currentSrc || !!video.src;
+  }
+  function getVideoArea(video) {
+    if (!video || typeof video !== "object") return 0;
+    try {
+      if (typeof video.getBoundingClientRect === "function") {
+        const rect = video.getBoundingClientRect();
+        if (rect && Number.isFinite(Number(rect.width)) && Number.isFinite(Number(rect.height))) {
+          const w = Number(rect.width);
+          const h = Number(rect.height);
+          return w > 0 && h > 0 ? w * h : 0;
+        }
+      }
+    } catch {
+    }
+    const cw = Number(video.clientWidth) || 0;
+    const ch = Number(video.clientHeight) || 0;
+    if (cw > 0 && ch > 0) return cw * ch;
+    const vw = Number(video.videoWidth) || 0;
+    const vh = Number(video.videoHeight) || 0;
+    if (vw > 0 && vh > 0) return vw * vh;
+    return 0;
+  }
+  function pickLargestVideo(list) {
+    let best = list[0] || null;
+    let bestArea = best ? getVideoArea(best) : -1;
+    for (let i = 1; i < list.length; i += 1) {
+      const area = getVideoArea(list[i]);
+      if (area > bestArea) {
+        best = list[i];
+        bestArea = area;
+      }
+    }
+    return best;
+  }
+  var VIDEO_SELECTORS = [
+    ".douyin-player video",
+    '[data-e2e="living-container"] video',
+    "video"
+  ];
   function getVideo(doc = getDefaultDoc()) {
-    if (!doc || typeof doc.querySelector !== "function") return null;
+    if (!doc) return null;
+    if (typeof doc.querySelectorAll === "function") {
+      let fallback = null;
+      for (const sel of VIDEO_SELECTORS) {
+        let rawList = null;
+        try {
+          rawList = doc.querySelectorAll(sel);
+        } catch {
+          rawList = null;
+        }
+        const candidates = rawList ? Array.from(rawList).filter(Boolean) : [];
+        if (candidates.length === 0) continue;
+        if (!fallback) fallback = candidates[0];
+        const visible = candidates.filter((v) => !isBackgroundVideo(v) && !isHiddenVideo(v, doc));
+        const active = visible.filter(isActiveVideoCandidate);
+        if (active.length > 0) return pickLargestVideo(active);
+        if (visible.length > 0) return pickLargestVideo(visible);
+      }
+      if (fallback) return fallback;
+    }
+    if (typeof doc.querySelector !== "function") return null;
     return doc.querySelector(".douyin-player video") || doc.querySelector('[data-e2e="living-container"] video') || doc.querySelector("video") || null;
   }
   function getProxyFromContainer(container) {
@@ -1575,6 +1669,9 @@
     const resolveWin = () => win2 || getDefaultWin();
     const transformLayers = /* @__PURE__ */ new Map();
     const filterLayers = /* @__PURE__ */ new Map();
+    const ownedTransformTargets = /* @__PURE__ */ new WeakSet();
+    const ownedTransformOriginTargets = /* @__PURE__ */ new WeakSet();
+    const ownedFilterTargets = /* @__PURE__ */ new WeakSet();
     const audioProviders = /* @__PURE__ */ new Set();
     const fsListeners = /* @__PURE__ */ new Set();
     let softFull = false;
@@ -1583,9 +1680,29 @@
     function applyTransformToSurface(surfaceEl) {
       const target = surfaceEl || getMediaSurface(resolveDoc3()).element;
       const { transform, transformOrigin } = composeTransform(transformLayers);
-      if (target && target.style) {
-        target.style.transform = transform;
-        target.style.transformOrigin = transformOrigin;
+      if (target && typeof target === "object" && target.style) {
+        if (transform) {
+          if (target.style.transform !== transform) {
+            target.style.transform = transform;
+          }
+          ownedTransformTargets.add(target);
+        } else if (ownedTransformTargets.has(target)) {
+          if (target.style.transform !== "") {
+            target.style.transform = "";
+          }
+          ownedTransformTargets.delete(target);
+        }
+        if (transformOrigin) {
+          if (target.style.transformOrigin !== transformOrigin) {
+            target.style.transformOrigin = transformOrigin;
+          }
+          ownedTransformOriginTargets.add(target);
+        } else if (ownedTransformOriginTargets.has(target)) {
+          if (target.style.transformOrigin !== "") {
+            target.style.transformOrigin = "";
+          }
+          ownedTransformOriginTargets.delete(target);
+        }
       }
       return { transform, transformOrigin };
     }
@@ -1606,8 +1723,18 @@
     function applyFilterToSurface(surfaceEl) {
       const target = surfaceEl || getMediaSurface(resolveDoc3()).element;
       const filter = composeFilter(filterLayers);
-      if (target && target.style) {
-        target.style.filter = filter;
+      if (target && typeof target === "object" && target.style) {
+        if (filter) {
+          if (target.style.filter !== filter) {
+            target.style.filter = filter;
+          }
+          ownedFilterTargets.add(target);
+        } else if (ownedFilterTargets.has(target)) {
+          if (target.style.filter !== "") {
+            target.style.filter = "";
+          }
+          ownedFilterTargets.delete(target);
+        }
       }
       return filter;
     }
@@ -27871,6 +27998,9 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
     let settingBatchDepth = 0;
     let osdTimer = null;
     let osdEl = null;
+    let hasAppliedTransformLayer = false;
+    let hasAppliedFilterLayer = false;
+    const ownedClipPathTargets = /* @__PURE__ */ new WeakSet();
     function runSettingBatch(fn) {
       settingBatchDepth += 1;
       try {
@@ -27948,16 +28078,48 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
         osdEl?.classList?.remove("is-show");
       }, 1100);
     }
+    function setAttrIfDiff(el2, name, value) {
+      if (!isElement(el2) || typeof el2.setAttribute !== "function") return;
+      const next = String(value);
+      if (typeof el2.getAttribute === "function" && el2.getAttribute(name) === next) {
+        return;
+      }
+      el2.setAttribute(name, next);
+    }
+    function removeAttrIfPresent(el2, name) {
+      if (!isElement(el2) || typeof el2.removeAttribute !== "function") return;
+      if (typeof el2.hasAttribute === "function") {
+        if (!el2.hasAttribute(name)) return;
+      } else if (typeof el2.getAttribute === "function") {
+        if (el2.getAttribute(name) === null) return;
+      }
+      el2.removeAttribute(name);
+    }
+    function applyOwnedClipPath(el2, value) {
+      if (!isElement(el2) || !el2.style) return;
+      const next = typeof value === "string" ? value : "";
+      if (next) {
+        if (el2.style.clipPath !== next) {
+          el2.style.clipPath = next;
+        }
+        ownedClipPathTargets.add(el2);
+      } else if (ownedClipPathTargets.has(el2)) {
+        if (el2.style.clipPath !== "") {
+          el2.style.clipPath = "";
+        }
+        ownedClipPathTargets.delete(el2);
+      }
+    }
     function clearElementFitAttrs(surfaceEl, wrapEl) {
       if (isElement(surfaceEl)) {
-        surfaceEl.removeAttribute("data-dyex-vv-surface");
-        surfaceEl.removeAttribute("data-dyex-vv-fit");
-        if (surfaceEl.style) surfaceEl.style.clipPath = "";
+        removeAttrIfPresent(surfaceEl, "data-dyex-vv-surface");
+        removeAttrIfPresent(surfaceEl, "data-dyex-vv-fit");
+        applyOwnedClipPath(surfaceEl, "");
       }
       if (isElement(wrapEl)) {
-        wrapEl.removeAttribute("data-dyex-vv-wrap");
-        wrapEl.removeAttribute("data-dyex-vv-fit");
-        if (wrapEl.style) wrapEl.style.clipPath = "";
+        removeAttrIfPresent(wrapEl, "data-dyex-vv-wrap");
+        removeAttrIfPresent(wrapEl, "data-dyex-vv-fit");
+        applyOwnedClipPath(wrapEl, "");
       }
     }
     function bindSurfaceListeners(surface) {
@@ -27980,8 +28142,14 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
       const surfaceEl = isElement(surface?.element) ? surface.element : null;
       if (surfaceEl !== currentSurfaceEl) {
         if (isElement(currentSurfaceEl)) {
-          playerSvc.removeTransformLayer(VISUAL_LAYER_ID, currentSurfaceEl);
-          playerSvc.removeFilterLayer(VISUAL_LAYER_ID, currentSurfaceEl);
+          if (hasAppliedTransformLayer) {
+            playerSvc.removeTransformLayer(VISUAL_LAYER_ID, currentSurfaceEl);
+            hasAppliedTransformLayer = false;
+          }
+          if (hasAppliedFilterLayer) {
+            playerSvc.removeFilterLayer(VISUAL_LAYER_ID, currentSurfaceEl);
+            hasAppliedFilterLayer = false;
+          }
           clearElementFitAttrs(currentSurfaceEl, currentWrapEl);
         }
         currentSurfaceEl = surfaceEl;
@@ -28038,28 +28206,46 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
       panY = composed.panY;
       const filterSpec = buildFilterLayerSpec(getCurrentFilterValues());
       if (isElement(surfaceEl)) {
-        surfaceEl.setAttribute("data-dyex-vv-surface", "1");
-        const needsClipWrap = fitPlan.effectiveMode !== "default" || zoom > 1;
-        if (isElement(wrapEl)) {
-          if (needsClipWrap) wrapEl.setAttribute("data-dyex-vv-wrap", "1");
-          else wrapEl.removeAttribute("data-dyex-vv-wrap");
-          if (fitPlan.effectiveMode !== "default") {
-            wrapEl.setAttribute("data-dyex-vv-fit", fitPlan.effectiveMode);
-          } else {
-            wrapEl.removeAttribute("data-dyex-vv-fit");
-          }
-          wrapEl.style.clipPath = fitPlan.effectiveMode === "cinema" ? fitPlan.clipPath : "";
-          surfaceEl.style.clipPath = "";
+        const isIdle = fitPlan.effectiveMode === "default" && zoom <= 1 && composed.isIdentity && filterSpec === null;
+        if (isIdle) {
+          removeAttrIfPresent(surfaceEl, "data-dyex-vv-surface");
         } else {
-          surfaceEl.style.clipPath = fitPlan.effectiveMode === "cinema" ? fitPlan.clipPath : "";
+          setAttrIfDiff(surfaceEl, "data-dyex-vv-surface", "1");
+        }
+        const needsClipWrap = fitPlan.effectiveMode !== "default" || zoom > 1;
+        const cinemaClip = fitPlan.effectiveMode === "cinema" ? fitPlan.clipPath : "";
+        if (isElement(wrapEl)) {
+          if (needsClipWrap) setAttrIfDiff(wrapEl, "data-dyex-vv-wrap", "1");
+          else removeAttrIfPresent(wrapEl, "data-dyex-vv-wrap");
+          if (fitPlan.effectiveMode !== "default") {
+            setAttrIfDiff(wrapEl, "data-dyex-vv-fit", fitPlan.effectiveMode);
+          } else {
+            removeAttrIfPresent(wrapEl, "data-dyex-vv-fit");
+          }
+          applyOwnedClipPath(wrapEl, cinemaClip);
+          applyOwnedClipPath(surfaceEl, "");
+        } else {
+          applyOwnedClipPath(surfaceEl, cinemaClip);
         }
         if (fitPlan.effectiveMode !== "default") {
-          surfaceEl.setAttribute("data-dyex-vv-fit", fitPlan.effectiveMode);
+          setAttrIfDiff(surfaceEl, "data-dyex-vv-fit", fitPlan.effectiveMode);
         } else {
-          surfaceEl.removeAttribute("data-dyex-vv-fit");
+          removeAttrIfPresent(surfaceEl, "data-dyex-vv-fit");
         }
-        playerSvc.setTransformLayer(VISUAL_LAYER_ID, composed.layerSpec, surfaceEl);
-        playerSvc.setFilterLayer(VISUAL_LAYER_ID, filterSpec, surfaceEl);
+        if (composed.layerSpec !== null) {
+          playerSvc.setTransformLayer(VISUAL_LAYER_ID, composed.layerSpec, surfaceEl);
+          hasAppliedTransformLayer = true;
+        } else if (hasAppliedTransformLayer) {
+          playerSvc.setTransformLayer(VISUAL_LAYER_ID, null, surfaceEl);
+          hasAppliedTransformLayer = false;
+        }
+        if (filterSpec !== null) {
+          playerSvc.setFilterLayer(VISUAL_LAYER_ID, filterSpec, surfaceEl);
+          hasAppliedFilterLayer = true;
+        } else if (hasAppliedFilterLayer) {
+          playerSvc.setFilterLayer(VISUAL_LAYER_ID, null, surfaceEl);
+          hasAppliedFilterLayer = false;
+        }
       }
       updatePanCursorHint();
       emitUiState();
@@ -28075,6 +28261,36 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
       } else {
         syncVisualState();
       }
+    }
+    function nodeHasMediaSurface(node) {
+      if (!node || typeof node !== "object" || node.nodeType !== 1) return false;
+      const tag = typeof node.tagName === "string" ? node.tagName.toUpperCase() : "";
+      if (tag === "VIDEO" || tag === "CANVAS") return true;
+      if (typeof node.querySelector === "function") {
+        try {
+          if (node.querySelector("video, canvas")) return true;
+        } catch {
+        }
+      }
+      return false;
+    }
+    function isMediaRelatedMutationRecords(records) {
+      if (!Array.isArray(records) || records.length === 0) return true;
+      if (!isElement(currentSurfaceEl) || !currentSurfaceEl.isConnected) return true;
+      if (isElement(currentWrapEl) && (!currentWrapEl.isConnected || currentSurfaceEl.parentElement !== currentWrapEl)) {
+        return true;
+      }
+      for (const record of records) {
+        if (!record || typeof record !== "object") continue;
+        const lists = [record.addedNodes, record.removedNodes];
+        for (const list of lists) {
+          if (!list || typeof list.length !== "number") continue;
+          for (let i = 0; i < list.length; i += 1) {
+            if (nodeHasMediaSurface(list[i])) return true;
+          }
+        }
+      }
+      return false;
     }
     function attachContainerObservers(container) {
       resizeObserver?.disconnect();
@@ -28095,7 +28311,11 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
       }
       if (typeof MutationObserver === "function") {
         try {
-          mutationObserver = new MutationObserver(() => scheduleSync());
+          mutationObserver = new MutationObserver((records) => {
+            if (isMediaRelatedMutationRecords(records)) {
+              scheduleSync();
+            }
+          });
           mutationObserver.observe(container, { childList: true, subtree: true });
         } catch {
         }
@@ -28515,8 +28735,14 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
       osdEl?.remove?.();
       osdEl = null;
       const surfaceTarget = isElement(currentSurfaceEl) ? currentSurfaceEl : playerSvc.getMediaSurface()?.element || null;
-      playerSvc.removeTransformLayer(VISUAL_LAYER_ID, surfaceTarget);
-      playerSvc.removeFilterLayer(VISUAL_LAYER_ID, surfaceTarget);
+      if (hasAppliedTransformLayer) {
+        playerSvc.removeTransformLayer(VISUAL_LAYER_ID, surfaceTarget);
+        hasAppliedTransformLayer = false;
+      }
+      if (hasAppliedFilterLayer) {
+        playerSvc.removeFilterLayer(VISUAL_LAYER_ID, surfaceTarget);
+        hasAppliedFilterLayer = false;
+      }
       clearElementFitAttrs(currentSurfaceEl, currentWrapEl);
       currentSurfaceEl = null;
       currentWrapEl = null;
@@ -29259,7 +29485,7 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
   }
 
   // src/main.js
-  var VERSION = true ? "0.2.0" : "0.2.0";
+  var VERSION = true ? "0.2.1" : "0.2.0";
   earlyHooks.installEarlyHooks();
   try {
     const initialHref = win?.location?.href || (typeof location !== "undefined" ? location.href : "");
