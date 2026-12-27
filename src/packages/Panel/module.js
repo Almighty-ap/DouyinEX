@@ -19,6 +19,7 @@ export default defineModule({
   persist: true,
   settings: {
     ballPos: { type: "any", default: null },
+    ballHidden: { type: "boolean", default: false },
   },
   menu: [
     {

@@ -18,6 +18,8 @@ const BALL_SVG = `<svg viewBox="0 0 108 108" xmlns="http://www.w3.org/2000/svg" 
 <circle cx="54" cy="54" r="50" fill="#16161a"/><path d="M54 6a48 48 0 0 0-48 48h30a18 18 0 0 1 36 0h30A48 48 0 0 0 54 6z" fill="#fe2c55"/>
 <circle cx="54" cy="54" r="18" fill="#fff" stroke="#16161a" stroke-width="6"/></svg>`;
 
+const BALL_CLOSE_SVG = `<svg viewBox="0 0 12 12" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M3 3l6 6M9 3l-6 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/></svg>`;
+
 // 仅针对 src/common/dom.js 旧版 toast() 的 Light DOM #dyex-toast ID 兜底样式，严禁含任何页面通用选择器
 const LEGACY_TOAST_CSS = `#dyex-toast{position:fixed;left:50%;top:72px;transform:translateX(-50%);padding:8px 16px;border-radius:8px;background:rgba(18,18,24,.92);border:1px solid rgba(255,255,255,.14);color:#fff;font-size:13px;line-height:1.4;z-index:2147483647;opacity:0;pointer-events:none;transition:opacity .2s;box-shadow:0 8px 24px rgba(0,0,0,.45);}#dyex-toast.is-show{opacity:1;}#dyex-toast[data-type="success"]{background:rgba(21,128,61,.94);}#dyex-toast[data-type="error"]{background:rgba(185,28,28,.94);}#dyex-toast[data-type="warn"],#dyex-toast[data-type="warning"]{background:rgba(180,83,9,.94);}`;
 
@@ -102,6 +104,7 @@ export function mountPanel(ctx) {
   let currentRoute = ctx?.router?.getCurrentRoute?.() || ctx?.route || { type: "non-room", isRoom: false, webRid: null };
   let currentRoomEpoch = ctx?.lifecycle?.getRoomEpoch?.() ?? ctx?.roomEpoch ?? 1;
   let isFullscreen = !!ctx?.player?.getFullscreenState?.()?.isFullscreen;
+  let isBallHidden = !!ctx?.getSettings?.()?.ballHidden;
 
   // 会话期保留折叠区块状态，防止切换 Tab 丢失展开偏好
   const collapsedState = new Map();
@@ -131,6 +134,15 @@ export function mountPanel(ctx) {
   ball.setAttribute("aria-expanded", "false");
   ball.title = "DouyinEX 设置（可拖拽移动）";
   ball.innerHTML = BALL_SVG;
+
+  const ballCloseBtn = document.createElement("button");
+  ballCloseBtn.type = "button";
+  ballCloseBtn.id = "dyex-ball-close";
+  ballCloseBtn.className = "dyex-ball-close";
+  ballCloseBtn.setAttribute("aria-label", "关闭悬浮球");
+  ballCloseBtn.title = "关闭悬浮球（点击底栏 DouyinEX 图标可重新显示）";
+  ballCloseBtn.innerHTML = BALL_CLOSE_SVG;
+  ball.appendChild(ballCloseBtn);
 
   // 面板主壳
   const panel = document.createElement("div");
@@ -240,11 +252,47 @@ export function mountPanel(ctx) {
   }
 
   function updateBallVisibility() {
-    const shouldShow = !!currentRoute?.isRoom && !isFullscreen;
+    const shouldShow = !!currentRoute?.isRoom && !isFullscreen && !isBallHidden;
     ball.classList.toggle("is-hidden", !shouldShow);
+    ball.setAttribute("aria-hidden", shouldShow ? "false" : "true");
+    ball.setAttribute("tabindex", shouldShow ? "0" : "-1");
+    ballCloseBtn.tabIndex = shouldShow ? 0 : -1;
     if (shouldShow) {
       applySavedBallPos();
+      if (isOpen) positionPanel();
     }
+  }
+
+  function setBallHidden(next) {
+    const nextVal = !!next;
+    const changed = isBallHidden !== nextVal;
+    isBallHidden = nextVal;
+    if (typeof ctx?.setSetting === "function") {
+      const stored = !!ctx?.getSettings?.()?.ballHidden;
+      if (stored !== nextVal) {
+        ctx.setSetting("ballHidden", nextVal);
+      }
+    }
+    updateBallVisibility();
+    return changed;
+  }
+
+  function hideBall({ notify = false } = {}) {
+    if (disposed) return false;
+    const changed = setBallHidden(true);
+    if (changed && notify) {
+      const toolbarEnabled = ctx?.getSettings?.()?.showVideoToolbar !== false;
+      const tip = toolbarEnabled
+        ? "悬浮球已隐藏，点击播放器底栏 DouyinEX 图标可重新显示"
+        : "悬浮球已隐藏；当前未开启底栏图标，可按 Alt+P 打开设置恢复";
+      showShadowToast(tip, "info", 2800);
+    }
+    return changed;
+  }
+
+  function showBall() {
+    if (disposed) return false;
+    return setBallHidden(false);
   }
 
   function positionPanel() {
@@ -433,6 +481,9 @@ export function mountPanel(ctx) {
         toggle,
         switchTab,
         refresh,
+        showBall,
+        hideBall,
+        isBallHidden: () => isBallHidden,
         isOpen: () => isOpen,
         getActiveTab: () => activeTab,
         shadowRoot,
@@ -669,23 +720,55 @@ export function mountPanel(ctx) {
     }
   };
 
-  ball.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0) return;
-    clearJustDragged();
-    const r = ball.getBoundingClientRect();
-    dragStartX = e.clientX;
-    dragStartY = e.clientY;
-    dragStartLeft = r.left;
-    dragStartTop = r.top;
-    dragPointerId = e.pointerId;
-    dragging = false;
-    try {
-      ball.setPointerCapture(e.pointerId);
-    } catch {}
-  });
+  const detachDragWindowListeners = () => {
+    window.removeEventListener("pointermove", onBallPointerMove);
+    window.removeEventListener("pointerup", finishBallPointer);
+    window.removeEventListener("pointercancel", cancelBallDrag);
+    window.removeEventListener("blur", cancelBallDrag);
+  };
 
-  ball.addEventListener("pointermove", (e) => {
+  const cancelBallDrag = (e) => {
+    if (dragPointerId === null) return;
+    if (e && typeof e.pointerId === "number" && dragPointerId !== e.pointerId) return;
+    const pid = dragPointerId;
+    dragPointerId = null;
+    dragging = false;
+    ball.classList.remove("is-dragging");
+    detachDragWindowListeners();
+    try {
+      ball.releasePointerCapture(pid);
+    } catch {}
+  };
+
+  const finishBallPointer = (e) => {
+    if (dragPointerId === null) return;
+    if (e && typeof e.pointerId === "number" && dragPointerId !== e.pointerId) return;
+    const pid = dragPointerId;
+    dragPointerId = null;
+    detachDragWindowListeners();
+    try {
+      ball.releasePointerCapture(pid);
+    } catch {}
+    if (dragging) {
+      ball.classList.remove("is-dragging");
+      const r = ball.getBoundingClientRect();
+      ctx?.setSetting?.("ballPos", { left: Math.round(r.left), top: Math.round(r.top) });
+      dragging = false;
+      justDragged = true;
+      if (justDraggedTimer) clearTimeout(justDraggedTimer);
+      justDraggedTimer = setTimeout(() => {
+        justDragged = false;
+        justDraggedTimer = null;
+      }, 150);
+    }
+  };
+
+  const onBallPointerMove = (e) => {
     if (dragPointerId !== e.pointerId) return;
+    if (e.pointerType === "mouse" && typeof e.buttons === "number" && (e.buttons & 1) === 0) {
+      finishBallPointer(e);
+      return;
+    }
     const dx = e.clientX - dragStartX;
     const dy = e.clientY - dragStartY;
     if (!dragging && Math.hypot(dx, dy) > 4) {
@@ -702,37 +785,61 @@ export function mountPanel(ctx) {
     ball.style.right = "auto";
     ball.style.bottom = "auto";
     if (isOpen) positionPanel();
-  });
+  };
 
-  const finishBallPointer = (e) => {
-    if (dragPointerId !== e.pointerId) return;
+  const isBallCloseTarget = (target) => {
+    if (!target) return false;
+    if (target === ballCloseBtn) return true;
     try {
-      ball.releasePointerCapture(e.pointerId);
-    } catch {}
-    dragPointerId = null;
-    if (dragging) {
-      ball.classList.remove("is-dragging");
-      const r = ball.getBoundingClientRect();
-      ctx?.setSetting?.("ballPos", { left: Math.round(r.left), top: Math.round(r.top) });
-      dragging = false;
-      justDragged = true;
-      if (justDraggedTimer) clearTimeout(justDraggedTimer);
-      justDraggedTimer = setTimeout(() => {
-        justDragged = false;
-        justDraggedTimer = null;
-      }, 150);
+      return typeof target.closest === "function" && !!target.closest("#dyex-ball-close");
+    } catch {
+      return false;
     }
   };
 
-  ball.addEventListener("pointerup", finishBallPointer);
-  ball.addEventListener("pointercancel", (e) => {
-    if (dragPointerId !== e.pointerId) return;
-    dragPointerId = null;
-    dragging = false;
-    ball.classList.remove("is-dragging");
+  ballCloseBtn.addEventListener("pointerdown", (e) => {
+    e.stopPropagation();
   });
 
+  ballCloseBtn.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (disposed || isBallHidden) return;
+    hideBall({ notify: true });
+  });
+
+  ballCloseBtn.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " " || e.key === "Spacebar") {
+      e.stopPropagation();
+    }
+  });
+
+  ball.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || isBallCloseTarget(e.target)) return;
+    clearJustDragged();
+    const r = ball.getBoundingClientRect();
+    dragStartX = e.clientX;
+    dragStartY = e.clientY;
+    dragStartLeft = r.left;
+    dragStartTop = r.top;
+    dragPointerId = e.pointerId;
+    dragging = false;
+    window.addEventListener("pointermove", onBallPointerMove);
+    window.addEventListener("pointerup", finishBallPointer);
+    window.addEventListener("pointercancel", cancelBallDrag);
+    window.addEventListener("blur", cancelBallDrag);
+    try {
+      ball.setPointerCapture(e.pointerId);
+    } catch {}
+  });
+
+  ball.addEventListener("pointermove", onBallPointerMove);
+  ball.addEventListener("pointerup", finishBallPointer);
+  ball.addEventListener("pointercancel", cancelBallDrag);
+  ball.addEventListener("lostpointercapture", finishBallPointer);
+
   ball.addEventListener("click", (e) => {
+    if (isBallCloseTarget(e.target)) return;
     if (justDragged) {
       clearJustDragged();
       e.preventDefault();
@@ -742,6 +849,7 @@ export function mountPanel(ctx) {
   });
 
   ball.addEventListener("keydown", (e) => {
+    if (e.target !== ball) return;
     if (e.defaultPrevented || e.isComposing || e.repeat) return;
     if (e.altKey || e.ctrlKey || e.metaKey) return;
     if (e.key === "Enter" || e.key === " " || e.key === "Spacebar") {
@@ -829,8 +937,12 @@ export function mountPanel(ctx) {
     ) || (() => {});
 
   const unsubBallSetting =
-    ctx?.onSettingChange?.((key) => {
+    ctx?.onSettingChange?.((key, val) => {
       if (key === "ballPos") applySavedBallPos();
+      else if (key === "ballHidden") {
+        isBallHidden = !!val;
+        updateBallVisibility();
+      }
     }) || (() => {});
 
   const unsubOpen =
@@ -844,6 +956,10 @@ export function mountPanel(ctx) {
   const unsubRefresh =
     ctx?.eventBus?.on?.("panel:refresh", (payload) => refresh(extractTabFromPayload(payload)), { signal }) ||
     (() => {});
+  const unsubShowBall =
+    ctx?.eventBus?.on?.("panel:ball:show", () => showBall(), { signal }) || (() => {});
+  const unsubHideBall =
+    ctx?.eventBus?.on?.("panel:ball:hide", () => hideBall(), { signal }) || (() => {});
   const unsubToast =
     ctx?.eventBus?.on?.(
       "ui:toast",
@@ -871,6 +987,7 @@ export function mountPanel(ctx) {
   function dispose() {
     if (disposed) return;
     disposed = true;
+    cancelBallDrag();
     clearJustDragged();
     clearTabRender();
     for (const t of toastTimers) clearTimeout(t);
@@ -889,6 +1006,8 @@ export function mountPanel(ctx) {
     unsubClose();
     unsubToggle();
     unsubRefresh();
+    unsubShowBall();
+    unsubHideBall();
     unsubToast();
 
     ctx?.styles?.removeStyle?.(shadowRoot, STYLE_ID);
@@ -905,6 +1024,9 @@ export function mountPanel(ctx) {
     toggle,
     switchTab,
     refresh,
+    showBall,
+    hideBall,
+    isBallHidden: () => isBallHidden,
     showToast: showShadowToast,
     isOpen: () => isOpen,
     getActiveTab: () => activeTab,

@@ -7,7 +7,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Tampermonkey-✔-499C3B?style=for-the-badge&logo=tampermonkey&logoColor=white" />
-  <img src="https://img.shields.io/badge/version-0.2.1-fe2c55?style=for-the-badge" />
+  <img src="https://img.shields.io/badge/version-0.2.2-fe2c55?style=for-the-badge" />
   <img src="https://img.shields.io/badge/UserScript-ES2020-fe2c55?style=for-the-badge" />
   <img src="https://img.shields.io/badge/抖音直播-live.douyin.com_%7C_www.douyin.com-000000?style=for-the-badge&logo=tiktok&logoColor=white" />
   <img src="https://img.shields.io/badge/License-MIT-2ea44f?style=for-the-badge" />
@@ -100,7 +100,7 @@ v0.2.0 重构了底层架构：使用 `src/core/` 模块注册表（支持 `repl
 
 ### 5. 系统与配置（`system`）
 
-- **设置面板与悬浮球**：悬浮球可拖拽并记住位置，进入全屏时自动隐藏。
+- **设置面板与悬浮球**：悬浮球可拖拽并记住位置，支持点击右上角关闭按钮隐藏（点击播放器底栏 DouyinEX 图标重新显示），进入全屏时自动隐藏。
 - **全局快捷键**：集中管理所有快捷键，支持重新录制、冲突检测和恢复默认。
 - **禁止下播自动跳房**：检测到下播跳房倒计时浮层时自动点击取消。
 - **P2P 与 WebRTC 防护**：在启动早期拦截 `RTCPeerConnection`（默认关闭；目前网页端实测未发现 PCDN / WebRTC P2P 上传特征，仅作预防性开关，变更后建议刷新页面）。
@@ -113,7 +113,7 @@ v0.2.0 重构了底层架构：使用 `src/core/` 模块注册表（支持 `repl
 
 ### 打开设置面板
 
-- 点击直播间右下角悬浮球（拖拽可移动位置）。
+- 点击直播间右下角悬浮球（拖拽可移动位置；点击右上角关闭按钮可隐藏，点击播放器底栏 DouyinEX 图标重新显示）。
 - 按 `Alt+P`（可在任意直播间或非房间页打开/关闭）。
 - 点击浏览器 Tampermonkey 图标 →「打开/关闭设置面板」。
 
@@ -211,6 +211,11 @@ node --test tests/core-registry.test.js
 ---
 
 ## 更新日志
+
+### v0.2.2（2026-12-27）
+
+- 悬浮球右上角新增关闭按钮：点击后隐藏悬浮球并持久化记住状态（刷新页面、切房或进退全屏均不自动弹出），点击播放器底栏 DouyinEX 图标可重新显示。
+- 加固悬浮球拖拽释放处理，监听 `window` 级释放/失焦与 `lostpointercapture`，避免拖拽移出窗口或失去指针捕获时残留拖拽态。
 
 ### v0.2.1（2026-12-22）
 

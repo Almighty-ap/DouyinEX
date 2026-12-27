@@ -55,6 +55,7 @@ export const BASE_SETTINGS_SCHEMA = Object.freeze({
   autoLottery: { type: "boolean", default: false },
   autoLotteryFollow: { type: "boolean", default: false },
   ballPos: { type: "any", default: null },
+  ballHidden: { type: "boolean", default: false },
   plus1: { type: "boolean", default: true },
   danmakuTakeover: { type: "boolean", default: true },
   dmFontSize: { type: "number", min: 12, max: 40, integer: true, default: 20 },

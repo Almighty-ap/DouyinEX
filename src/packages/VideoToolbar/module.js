@@ -651,6 +651,18 @@ function mountVideoToolbar(ctx) {
     }, HOVER_CLOSE_DELAY_MS);
   }
 
+  function syncTriggerTooltip() {
+    if (!iconBtn) return;
+    const ballHidden = !!ctx.getSettings?.()?.ballHidden;
+    iconBtn.title = ballHidden
+      ? "DouyinEX 快捷菜单（点击重新显示悬浮球）"
+      : "DouyinEX 快捷菜单";
+    iconBtn.setAttribute(
+      "aria-label",
+      ballHidden ? "DouyinEX 快捷工具栏，点击重新显示悬浮球" : "DouyinEX 快捷工具栏"
+    );
+  }
+
   function createToolbarElement() {
     const root = document.createElement("div");
     root.id = BTN_ID;
@@ -721,10 +733,30 @@ function mountVideoToolbar(ctx) {
       scheduleHoverClose();
     });
 
-    // 点击按钮：支持钉住展开或收起（规避悬停刚展开就被点击瞬间关掉）
+    // 点击按钮：若悬浮球已隐藏则优先恢复显示；否则支持钉住展开或收起（规避悬停刚展开就被点击瞬间关掉）
     trigger.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
+      const wasBallHidden = !!ctx.getSettings?.()?.ballHidden;
+      if (wasBallHidden) {
+        ctx.setSetting?.("ballHidden", false);
+        ctx.eventBus?.emit?.("panel:ball:show");
+        syncTriggerTooltip();
+        const isFull = !!(
+          ctx.player?.getFullscreenState?.()?.isFullscreen ??
+          ctx.player?.isFullscreen?.()
+        );
+        if (isFull) {
+          ctx.eventBus?.emit?.("ui:toast", {
+            message: "悬浮球已恢复，退出全屏后显示",
+            type: "info",
+            duration: 2400,
+          });
+        } else {
+          closeMenu();
+          return;
+        }
+      }
       if (!openMode) {
         openMenu("click");
       } else if (openMode === "hover") {
@@ -774,6 +806,7 @@ function mountVideoToolbar(ctx) {
     menuEl = popover;
     listEl = list;
     countEl = count;
+    syncTriggerTooltip();
     return root;
   }
 
@@ -839,6 +872,7 @@ function mountVideoToolbar(ctx) {
     }
 
     currentRightBar = rightBar;
+    syncTriggerTooltip();
     updateActiveDot();
     attachObserverToBestContainer();
     return true;
@@ -922,6 +956,10 @@ function mountVideoToolbar(ctx) {
       enabled = !!val;
       if (enabled) activate();
       else teardownDom();
+      return;
+    }
+    if (key === "ballHidden") {
+      syncTriggerTooltip();
       return;
     }
     if (enabled && openMode) {

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DouyinEX-抖音直播间增强插件
 // @namespace    https://github.com/Almighty-ap/DouyinEX
-// @version      0.2.1
+// @version      0.2.2
 // @description  抖音直播间增强：复制直播流(原画/超清/高清) 自动最高画质 网页全屏/完全全屏 全屏净化 同步时间 滚轮调音量 弹幕接管与屏蔽 弹幕+1 弹幕收藏 循环发送弹幕 自动抢免费福袋 简洁模式
 // @author       DouyinEX
 // @license      MIT
@@ -682,6 +682,7 @@
     autoLottery: { type: "boolean", default: false },
     autoLotteryFollow: { type: "boolean", default: false },
     ballPos: { type: "any", default: null },
+    ballHidden: { type: "boolean", default: false },
     plus1: { type: "boolean", default: true },
     danmakuTakeover: { type: "boolean", default: true },
     dmFontSize: { type: "number", min: 12, max: 40, integer: true, default: 20 },
@@ -22256,7 +22257,7 @@ header [data-e2e*="unread" i],
   });
 
   // src/packages/Panel/Panel.css
-  var Panel_default = '/* DouyinEX v0.2.0 \u2014 Open Shadow DOM Stylesheet (Panel, 5 Tabs, Floating Ball, Toast, UI Primitives)\n * Strictly isolated inside #dyex-panel-host ShadowRoot; ZERO Light DOM page rules.\n */\n\n:host {\n  all: initial !important;\n  position: fixed !important;\n  top: 0 !important;\n  left: 0 !important;\n  width: 0 !important;\n  height: 0 !important;\n  overflow: visible !important;\n  z-index: 2147483000 !important;\n  pointer-events: none !important;\n  color-scheme: dark;\n  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",\n    "Hiragino Sans GB", "Microsoft YaHei", sans-serif !important;\n  font-size: 13px !important;\n  line-height: 1.5 !important;\n}\n\n.dyex-root {\n  --dyex-accent: #fe2c55;\n  --dyex-accent-hover: #ff4569;\n  --dyex-accent-soft: rgba(254, 44, 85, 0.16);\n  --dyex-accent-border: rgba(254, 44, 85, 0.42);\n  --dyex-bg: rgba(20, 20, 26, 0.94);\n  --dyex-surface: rgba(255, 255, 255, 0.045);\n  --dyex-surface-hover: rgba(255, 255, 255, 0.085);\n  --dyex-input-bg: rgba(12, 12, 16, 0.72);\n  --dyex-border: rgba(255, 255, 255, 0.09);\n  --dyex-border-strong: rgba(255, 255, 255, 0.16);\n  --dyex-text: #f3f4f6;\n  --dyex-text-sub: #a1a1aa;\n  --dyex-text-muted: #71717a;\n  --dyex-success: #22c55e;\n  --dyex-warn: #f59e0b;\n  --dyex-danger: #ef4444;\n  --dyex-radius-sm: 6px;\n  --dyex-radius-md: 10px;\n  --dyex-radius-lg: 14px;\n  color: var(--dyex-text);\n  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",\n    "Hiragino Sans GB", "Microsoft YaHei", sans-serif;\n  font-size: 13px;\n  line-height: 1.5;\n  -webkit-font-smoothing: antialiased;\n}\n\n.dyex-root *,\n.dyex-root *::before,\n.dyex-root *::after {\n  box-sizing: border-box;\n}\n\n/* ==================== Floating Ball ==================== */\n\n#dyex-ball {\n  position: fixed;\n  right: 18px;\n  bottom: 200px;\n  width: 42px;\n  height: 42px;\n  border-radius: 50%;\n  background: #ffffff;\n  border: 1.5px solid rgba(255, 255, 255, 0.2);\n  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(0, 0, 0, 0.2);\n  cursor: grab;\n  touch-action: none;\n  pointer-events: auto;\n  z-index: 2147483001;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  user-select: none;\n  -webkit-user-select: none;\n  transition: transform 0.16s ease, opacity 0.2s ease, box-shadow 0.16s ease;\n}\n\n#dyex-ball:hover {\n  transform: scale(1.08);\n  box-shadow: 0 6px 20px rgba(254, 44, 85, 0.35), 0 0 0 2px rgba(254, 44, 85, 0.5);\n}\n\n#dyex-ball.is-active {\n  box-shadow: 0 6px 22px rgba(254, 44, 85, 0.45), 0 0 0 2px var(--dyex-accent);\n}\n\n#dyex-ball.is-dragging {\n  cursor: grabbing;\n  transition: none;\n  transform: scale(1.06);\n}\n\n#dyex-ball.is-hidden {\n  opacity: 0 !important;\n  pointer-events: none !important;\n  transform: scale(0.75);\n}\n\n#dyex-ball svg {\n  width: 30px;\n  height: 30px;\n  pointer-events: none;\n  display: block;\n}\n\n/* ==================== Settings Panel Shell ==================== */\n\n#dyex-panel {\n  position: fixed;\n  right: 70px;\n  bottom: 80px;\n  width: 420px;\n  max-width: calc(100vw - 24px);\n  height: min(560px, calc(100vh - 32px));\n  max-height: calc(100vh - 24px);\n  display: flex;\n  flex-direction: column;\n  background: var(--dyex-bg);\n  backdrop-filter: blur(18px) saturate(150%);\n  -webkit-backdrop-filter: blur(18px) saturate(150%);\n  color: var(--dyex-text);\n  border: 1px solid var(--dyex-border-strong);\n  border-radius: var(--dyex-radius-lg);\n  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(0, 0, 0, 0.35);\n  overflow: hidden;\n  z-index: 2147483002;\n  opacity: 0;\n  visibility: hidden;\n  pointer-events: none;\n  transform: translateY(6px) scale(0.985);\n  transition: opacity 0.16s ease, transform 0.16s ease, visibility 0.16s ease;\n}\n\n#dyex-panel.is-open {\n  opacity: 1;\n  visibility: visible;\n  pointer-events: auto;\n  transform: translateY(0) scale(1);\n}\n\n/* Header */\n.dyex-panel-header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 11px 14px 10px;\n  border-bottom: 1px solid var(--dyex-border);\n  background: rgba(255, 255, 255, 0.025);\n  flex-shrink: 0;\n  user-select: none;\n}\n\n.dyex-panel-brand {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  min-width: 0;\n}\n\n.dyex-panel-logo {\n  width: 20px;\n  height: 20px;\n  flex-shrink: 0;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n}\n\n.dyex-panel-logo svg {\n  width: 20px;\n  height: 20px;\n  display: block;\n}\n\n.dyex-panel-title {\n  font-size: 14px;\n  font-weight: 600;\n  letter-spacing: 0.2px;\n  color: var(--dyex-text);\n  white-space: nowrap;\n}\n\n.dyex-route-badge {\n  font-size: 11px;\n  line-height: 18px;\n  padding: 0 7px;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.07);\n  border: 1px solid var(--dyex-border);\n  color: var(--dyex-text-sub);\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  max-width: 150px;\n}\n\n.dyex-route-badge.is-room {\n  background: var(--dyex-accent-soft);\n  border-color: var(--dyex-accent-border);\n  color: #ff8fa3;\n}\n\n.dyex-close-btn {\n  width: 26px;\n  height: 26px;\n  padding: 0;\n  margin: 0;\n  border: 0;\n  border-radius: var(--dyex-radius-sm);\n  background: transparent;\n  color: var(--dyex-text-sub);\n  font-size: 18px;\n  line-height: 1;\n  cursor: pointer;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  flex-shrink: 0;\n  transition: background 0.14s ease, color 0.14s ease;\n}\n\n.dyex-close-btn:hover {\n  background: rgba(255, 255, 255, 0.1);\n  color: #ffffff;\n}\n\n/* 5-Tab Navigation Bar */\n.dyex-tabs {\n  display: grid;\n  grid-template-columns: repeat(5, minmax(0, 1fr));\n  gap: 4px;\n  padding: 8px 10px;\n  border-bottom: 1px solid var(--dyex-border);\n  background: rgba(0, 0, 0, 0.22);\n  flex-shrink: 0;\n  user-select: none;\n}\n\n.dyex-tab {\n  appearance: none;\n  -webkit-appearance: none;\n  border: 1px solid transparent;\n  border-radius: 7px;\n  background: transparent;\n  color: var(--dyex-text-sub);\n  font-family: inherit;\n  font-size: 12px;\n  font-weight: 500;\n  line-height: 1.2;\n  padding: 6px 4px;\n  margin: 0;\n  cursor: pointer;\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  text-align: center;\n  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;\n}\n\n.dyex-tab:hover {\n  background: rgba(255, 255, 255, 0.065);\n  color: var(--dyex-text);\n}\n\n.dyex-tab.is-active {\n  background: var(--dyex-accent-soft);\n  border-color: var(--dyex-accent-border);\n  color: #ffffff;\n  font-weight: 600;\n}\n\n#dyex-ball:focus-visible,\n.dyex-tab:focus-visible,\n.dyex-close-btn:focus-visible,\n.dyex-btn:focus-visible,\n.dyex-btn-primary:focus-visible,\n.dyex-btn-danger:focus-visible,\n.dyex-chip:focus-visible,\n.dyex-input:focus-visible,\n.dyex-textarea:focus-visible,\n.dyex-select:focus-visible {\n  outline: 2px solid var(--dyex-accent);\n  outline-offset: 1px;\n}\n\n/* Scrollable Tab Content Body */\n.dyex-panel-body {\n  flex: 1 1 auto;\n  min-height: 120px;\n  overflow-y: auto;\n  overflow-x: hidden;\n  overscroll-behavior: contain;\n  padding: 12px;\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n}\n\n.dyex-panel-body::-webkit-scrollbar,\n.dyex-list::-webkit-scrollbar,\n.dyex-fav-list::-webkit-scrollbar {\n  width: 6px;\n  height: 6px;\n}\n\n.dyex-panel-body::-webkit-scrollbar-track,\n.dyex-list::-webkit-scrollbar-track,\n.dyex-fav-list::-webkit-scrollbar-track {\n  background: transparent;\n}\n\n.dyex-panel-body::-webkit-scrollbar-thumb,\n.dyex-list::-webkit-scrollbar-thumb,\n.dyex-fav-list::-webkit-scrollbar-thumb {\n  background: rgba(255, 255, 255, 0.16);\n  border-radius: 999px;\n}\n\n.dyex-panel-body::-webkit-scrollbar-thumb:hover,\n.dyex-list::-webkit-scrollbar-thumb:hover,\n.dyex-fav-list::-webkit-scrollbar-thumb:hover {\n  background: rgba(255, 255, 255, 0.28);\n}\n\n/* Footer */\n.dyex-panel-footer {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 8px 14px;\n  border-top: 1px solid var(--dyex-border);\n  background: rgba(0, 0, 0, 0.24);\n  font-size: 11px;\n  color: var(--dyex-text-muted);\n  flex-shrink: 0;\n  user-select: none;\n}\n\n.dyex-footer-version {\n  font-weight: 500;\n  color: var(--dyex-text-sub);\n}\n\n.dyex-footer-link {\n  color: var(--dyex-text-sub);\n  text-decoration: none;\n  display: inline-flex;\n  align-items: center;\n  gap: 3px;\n  transition: color 0.14s ease;\n}\n\n.dyex-footer-link:hover {\n  color: var(--dyex-accent);\n  text-decoration: underline;\n}\n\n/* ==================== Reusable Dark-Theme UI Primitives ==================== */\n\n.dyex-section {\n  background: var(--dyex-surface);\n  border: 1px solid var(--dyex-border);\n  border-radius: var(--dyex-radius-md);\n  padding: 10px 12px;\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n}\n\n.dyex-section-header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n}\n\n.dyex-section.is-collapsible > .dyex-section-header {\n  cursor: pointer;\n  user-select: none;\n}\n\n.dyex-section-title {\n  margin: 0;\n  font-size: 12.5px;\n  font-weight: 600;\n  color: #ff6b86;\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  letter-spacing: 0.2px;\n}\n\n.dyex-collapse-arrow {\n  display: inline-block;\n  font-size: 11px;\n  color: var(--dyex-text-sub);\n  transition: transform 0.15s ease;\n}\n\n.dyex-section.is-collapsible:not(.is-collapsed) .dyex-collapse-arrow {\n  transform: rotate(90deg);\n}\n\n.dyex-section-body {\n  display: flex;\n  flex-direction: column;\n  gap: 7px;\n}\n\n.dyex-section.is-collapsed > .dyex-section-body {\n  display: none;\n}\n\n.dyex-row {\n  display: flex;\n  flex-wrap: nowrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 12px;\n  min-height: 26px;\n}\n\nlabel.dyex-row {\n  cursor: pointer;\n}\n\n.dyex-row-inline {\n  display: flex;\n  align-items: center;\n  justify-content: flex-start;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n\n.dyex-row-stack {\n  display: flex;\n  flex-direction: column;\n  gap: 5px;\n}\n\n.dyex-grow {\n  flex: 1 1 0;\n  min-width: 0;\n}\n\n.dyex-label-wrap,\ndiv.dyex-grow {\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n  flex: 1 1 auto;\n  min-width: 0;\n}\n\n.dyex-row-stack > .dyex-grow,\n.dyex-row-stack > .dyex-label-wrap {\n  flex: 0 0 auto;\n}\n\n.dyex-row > .dyex-row-inline {\n  min-width: 0;\n}\n\n.dyex-row > .dyex-label-wrap + .dyex-row-inline,\n.dyex-row > .dyex-grow + .dyex-row-inline,\n.dyex-row > .dyex-ctrl {\n  flex-shrink: 0;\n  flex-wrap: nowrap;\n}\n\n.dyex-label {\n  font-size: 13px;\n  color: var(--dyex-text);\n  font-weight: 400;\n  line-height: 1.4;\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  word-break: break-word;\n}\n\nlabel.dyex-label > span {\n  min-width: 0;\n}\n\n/* Legacy modules (Player/Stream/Lottery) nest .dyex-desc inside .dyex-label */\n.dyex-label:has(> .dyex-desc) {\n  display: flex;\n  flex-direction: column;\n  align-items: flex-start;\n  gap: 2px;\n  flex: 1 1 auto;\n  min-width: 0;\n}\n\n.dyex-row > .dyex-label:has(+ .dyex-switch),\n.dyex-row > .dyex-label:has(+ .dyex-select),\n.dyex-row > .dyex-label:has(+ .dyex-slider-wrap) {\n  flex: 1 1 auto;\n  min-width: 0;\n}\n\n/* Fallback for raw .dyex-row with sibling .dyex-label + .dyex-desc + control without wrapper */\n.dyex-row:has(> .dyex-label):has(> .dyex-desc):has(> .dyex-switch, > .dyex-select, > .dyex-btn, > .dyex-slider-wrap, > .dyex-input-num) {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) auto;\n  column-gap: 12px;\n  row-gap: 2px;\n  align-items: center;\n}\n\n.dyex-row:has(> .dyex-label):has(> .dyex-desc):has(> .dyex-switch, > .dyex-select, > .dyex-btn, > .dyex-slider-wrap, > .dyex-input-num) > .dyex-label {\n  grid-column: 1;\n  grid-row: 1;\n}\n\n.dyex-row:has(> .dyex-label):has(> .dyex-desc):has(> .dyex-switch, > .dyex-select, > .dyex-btn, > .dyex-slider-wrap, > .dyex-input-num) > .dyex-desc {\n  grid-column: 1;\n  grid-row: 2;\n}\n\n.dyex-row:has(> .dyex-label):has(> .dyex-desc):has(> .dyex-switch, > .dyex-select, > .dyex-btn, > .dyex-slider-wrap, > .dyex-input-num) > :is(.dyex-switch, .dyex-select, .dyex-btn, .dyex-slider-wrap, .dyex-input-num) {\n  grid-column: 2;\n  grid-row: 1 / span 2;\n  justify-self: end;\n}\n\n.dyex-desc {\n  font-size: 11.5px;\n  color: var(--dyex-text-sub);\n  line-height: 1.4;\n  margin: 0;\n  word-break: break-word;\n}\n\n.dyex-row > .dyex-desc,\n.dyex-row > .dyex-hint,\n.dyex-row > .dyex-tip {\n  min-width: 0;\n}\n\n.dyex-hint,\n.dyex-tip {\n  font-size: 11.5px;\n  color: var(--dyex-text-muted);\n  line-height: 1.45;\n  margin: 0;\n}\n\n.dyex-divider {\n  height: 1px;\n  width: 100%;\n  background: var(--dyex-border);\n  margin: 2px 0;\n  border: 0;\n}\n\n.dyex-badge {\n  display: inline-flex;\n  align-items: center;\n  flex-shrink: 0;\n  white-space: nowrap;\n  padding: 1px 6px;\n  border-radius: 999px;\n  font-size: 11px;\n  line-height: 16px;\n  background: rgba(255, 255, 255, 0.08);\n  color: var(--dyex-text-sub);\n}\n\n/* Switch: supports BOTH <input type="checkbox" class="dyex-switch"> AND <label class="dyex-switch"><input type="checkbox"><span></span></label> */\n.dyex-switch {\n  flex-shrink: 0;\n}\ninput[type="checkbox"].dyex-switch {\n  appearance: none;\n  -webkit-appearance: none;\n  position: relative;\n  width: 36px;\n  height: 20px;\n  margin: 0;\n  flex-shrink: 0;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.16);\n  border: 1px solid rgba(255, 255, 255, 0.12);\n  cursor: pointer;\n  transition: background 0.16s ease, border-color 0.16s ease;\n}\n\ninput[type="checkbox"].dyex-switch::before {\n  content: "";\n  position: absolute;\n  top: 2px;\n  left: 2px;\n  width: 14px;\n  height: 14px;\n  border-radius: 50%;\n  background: #ffffff;\n  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);\n  transition: transform 0.16s ease;\n}\n\ninput[type="checkbox"].dyex-switch:checked {\n  background: var(--dyex-accent);\n  border-color: var(--dyex-accent);\n}\n\ninput[type="checkbox"].dyex-switch:checked::before {\n  transform: translateX(16px);\n}\n\ninput[type="checkbox"].dyex-switch:disabled {\n  opacity: 0.45;\n  cursor: not-allowed;\n}\n\nlabel.dyex-switch {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n  width: 36px;\n  height: 20px;\n  flex-shrink: 0;\n  cursor: pointer;\n  user-select: none;\n}\n\nlabel.dyex-switch > input[type="checkbox"] {\n  position: absolute;\n  opacity: 0;\n  width: 0;\n  height: 0;\n  margin: 0;\n  pointer-events: none;\n}\n\nlabel.dyex-switch > span {\n  position: relative;\n  display: block;\n  width: 36px;\n  height: 20px;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.16);\n  border: 1px solid rgba(255, 255, 255, 0.12);\n  transition: background 0.16s ease, border-color 0.16s ease;\n}\n\nlabel.dyex-switch > span::before {\n  content: "";\n  position: absolute;\n  top: 2px;\n  left: 2px;\n  width: 14px;\n  height: 14px;\n  border-radius: 50%;\n  background: #ffffff;\n  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);\n  transition: transform 0.16s ease;\n}\n\nlabel.dyex-switch > input[type="checkbox"]:checked + span {\n  background: var(--dyex-accent);\n  border-color: var(--dyex-accent);\n}\n\nlabel.dyex-switch > input[type="checkbox"]:checked + span::before {\n  transform: translateX(16px);\n}\n\nlabel.dyex-switch > input[type="checkbox"]:disabled + span {\n  opacity: 0.45;\n  cursor: not-allowed;\n}\n\nlabel.dyex-switch > input[type="checkbox"]:focus-visible + span {\n  outline: 2px solid var(--dyex-accent);\n  outline-offset: 2px;\n}\n\n/* Fallback accent for bare checkboxes inside panel */\n#dyex-panel input[type="checkbox"]:not(.dyex-switch) {\n  accent-color: var(--dyex-accent);\n  cursor: pointer;\n}\n\n/* Buttons */\n.dyex-btn,\n.dyex-btn-primary,\n.dyex-btn-danger {\n  appearance: none;\n  -webkit-appearance: none;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  flex-shrink: 0;\n  gap: 5px;\n  padding: 5px 11px;\n  margin: 0;\n  border-radius: var(--dyex-radius-sm);\n  border: 1px solid var(--dyex-border-strong);\n  background: rgba(255, 255, 255, 0.08);\n  color: var(--dyex-text);\n  font-family: inherit;\n  font-size: 12px;\n  font-weight: 500;\n  line-height: 1.3;\n  cursor: pointer;\n  white-space: nowrap;\n  user-select: none;\n  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.08s ease;\n}\n\n.dyex-btn:hover {\n  background: rgba(255, 255, 255, 0.14);\n  border-color: rgba(255, 255, 255, 0.24);\n}\n\n.dyex-btn:active,\n.dyex-btn-primary:active,\n.dyex-btn-danger:active {\n  transform: scale(0.97);\n}\n\n.dyex-btn.is-active {\n  background: var(--dyex-accent-soft);\n  border-color: var(--dyex-accent-border);\n  color: #ffffff;\n}\n\n.dyex-btn-primary {\n  background: var(--dyex-accent);\n  border-color: var(--dyex-accent);\n  color: #ffffff;\n}\n\n.dyex-btn-primary:hover {\n  background: var(--dyex-accent-hover);\n  border-color: var(--dyex-accent-hover);\n}\n\n.dyex-btn-danger {\n  background: rgba(239, 68, 68, 0.15);\n  border-color: rgba(239, 68, 68, 0.38);\n  color: #fca5a5;\n}\n\n.dyex-btn-danger:hover {\n  background: #dc2626;\n  border-color: #dc2626;\n  color: #ffffff;\n}\n\n.dyex-btn-ghost {\n  background: transparent;\n  border-color: transparent;\n  color: var(--dyex-text-sub);\n}\n\n.dyex-btn-ghost:hover {\n  background: rgba(255, 255, 255, 0.08);\n  border-color: transparent;\n  color: var(--dyex-text);\n}\n\n.dyex-btn-sm {\n  padding: 3px 8px;\n  font-size: 11.5px;\n}\n\n.dyex-btn:disabled,\n.dyex-btn-primary:disabled,\n.dyex-btn-danger:disabled {\n  opacity: 0.45;\n  cursor: not-allowed;\n  transform: none;\n}\n\n/* Inputs, Textareas, Selects */\n.dyex-input,\n.dyex-textarea,\n.dyex-select {\n  font-family: inherit;\n  font-size: 12.5px;\n  line-height: 1.4;\n  color: var(--dyex-text);\n  background: var(--dyex-input-bg);\n  border: 1px solid var(--dyex-border-strong);\n  border-radius: var(--dyex-radius-sm);\n  padding: 5px 8px;\n  transition: border-color 0.14s ease, background 0.14s ease;\n}\n\n.dyex-input::placeholder,\n.dyex-textarea::placeholder {\n  color: var(--dyex-text-muted);\n}\n\n.dyex-input:hover,\n.dyex-textarea:hover,\n.dyex-select:hover {\n  border-color: rgba(255, 255, 255, 0.26);\n}\n\n.dyex-input:focus,\n.dyex-textarea:focus,\n.dyex-select:focus {\n  border-color: var(--dyex-accent);\n  outline: none;\n}\n\n.dyex-input-num {\n  width: 76px;\n  flex-shrink: 0;\n  text-align: center;\n  font-variant-numeric: tabular-nums;\n}\n\n.dyex-textarea {\n  width: 100%;\n  min-height: 64px;\n  resize: vertical;\n  display: block;\n}\n\n.dyex-select {\n  cursor: pointer;\n  flex-shrink: 0;\n  min-width: 96px;\n  max-width: 180px;\n}\n\n.dyex-select.dyex-grow {\n  flex: 1 1 0;\n  min-width: 0;\n  max-width: none;\n}\n\n.dyex-select option {\n  background: #1b1b22;\n  color: var(--dyex-text);\n}\n\n/* Slider */\n.dyex-slider-wrap {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-shrink: 0;\n}\n\n.dyex-slider {\n  appearance: none;\n  -webkit-appearance: none;\n  width: 120px;\n  height: 5px;\n  border-radius: 999px;\n  background: linear-gradient(\n    to right,\n    var(--dyex-accent) 0%,\n    var(--dyex-accent) var(--dyex-slider-pct, 0%),\n    rgba(255, 255, 255, 0.16) var(--dyex-slider-pct, 0%),\n    rgba(255, 255, 255, 0.16) 100%\n  );\n  accent-color: var(--dyex-accent);\n  cursor: pointer;\n  margin: 0;\n}\n\n.dyex-slider::-moz-range-track {\n  height: 5px;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.16);\n}\n\n.dyex-slider::-moz-range-progress {\n  height: 5px;\n  border-radius: 999px;\n  background: var(--dyex-accent);\n}\n\n.dyex-slider::-webkit-slider-thumb {\n  -webkit-appearance: none;\n  appearance: none;\n  width: 14px;\n  height: 14px;\n  border-radius: 50%;\n  background: var(--dyex-accent);\n  border: 2px solid #ffffff;\n  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);\n  cursor: pointer;\n  transition: transform 0.12s ease;\n}\n\n.dyex-slider::-webkit-slider-thumb:hover {\n  transform: scale(1.15);\n}\n\n.dyex-slider::-moz-range-thumb {\n  width: 14px;\n  height: 14px;\n  border-radius: 50%;\n  background: var(--dyex-accent);\n  border: 2px solid #ffffff;\n  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);\n  cursor: pointer;\n}\n\n.dyex-val {\n  min-width: 44px;\n  text-align: right;\n  font-size: 12px;\n  font-weight: 500;\n  color: #ff6b86;\n  font-variant-numeric: tabular-nums;\n}\n\n/* Chips */\n.dyex-chip {\n  appearance: none;\n  -webkit-appearance: none;\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  padding: 3px 9px;\n  border-radius: 999px;\n  border: 1px solid var(--dyex-border-strong);\n  background: rgba(255, 255, 255, 0.06);\n  color: var(--dyex-text-sub);\n  font-family: inherit;\n  font-size: 11.5px;\n  line-height: 1.4;\n  cursor: pointer;\n  user-select: none;\n  white-space: nowrap;\n  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;\n}\n\n.dyex-chip:hover {\n  background: rgba(255, 255, 255, 0.12);\n  color: var(--dyex-text);\n}\n\n.dyex-chip.is-active {\n  background: var(--dyex-accent-soft);\n  border-color: var(--dyex-accent-border);\n  color: #ffffff;\n}\n\n/* Grid */\n.dyex-grid {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));\n  gap: 6px;\n}\n\n.dyex-grid-2 {\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));\n  gap: 6px;\n}\n\n.dyex-grid-3 {\n  display: grid;\n  grid-template-columns: repeat(3, minmax(0, 1fr));\n  gap: 6px;\n}\n\n/* Lists (Favorites / Presets / Blacklist) */\n.dyex-list,\n.dyex-fav-list {\n  max-height: 180px;\n  overflow-y: auto;\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n}\n\n.dyex-list-item,\n.dyex-fav-item {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  padding: 4px 6px;\n  border-radius: var(--dyex-radius-sm);\n  background: rgba(255, 255, 255, 0.03);\n  border: 1px solid rgba(255, 255, 255, 0.05);\n}\n\n.dyex-list-item:hover,\n.dyex-fav-item:hover {\n  background: rgba(255, 255, 255, 0.065);\n}\n\n.dyex-list-text,\n.dyex-fav-text {\n  flex: 1 1 0;\n  min-width: 0;\n  cursor: pointer;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  font-size: 12.5px;\n}\n\n.dyex-list-text:hover,\n.dyex-fav-text:hover {\n  color: #ff6b86;\n}\n\n/* Collapsible Legacy Helpers */\n.dyex-fold {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  cursor: pointer;\n  user-select: none;\n}\n\n.dyex-fold-arrow {\n  display: inline-block;\n  transition: transform 0.15s ease;\n}\n\n.dyex-fold.is-open .dyex-fold-arrow {\n  transform: rotate(90deg);\n}\n\n.dyex-fold-body {\n  display: none;\n}\n\n.dyex-fold-body.is-open {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n}\n\n/* Empty & Error States */\n.dyex-empty {\n  padding: 28px 16px;\n  text-align: center;\n  color: var(--dyex-text-muted);\n  font-size: 12.5px;\n  border: 1px dashed var(--dyex-border);\n  border-radius: var(--dyex-radius-md);\n}\n\n.dyex-error-box {\n  padding: 8px 10px;\n  border-radius: var(--dyex-radius-sm);\n  background: rgba(239, 68, 68, 0.12);\n  border: 1px solid rgba(239, 68, 68, 0.35);\n  color: #fca5a5;\n  font-size: 12px;\n}\n\n/* ==================== Shadow DOM Toast Stack ==================== */\n\n#dyex-toast-stack {\n  position: fixed;\n  top: 72px;\n  left: 50%;\n  transform: translateX(-50%);\n  display: flex;\n  flex-direction: column;\n  align-items: center;\n  gap: 8px;\n  z-index: 2147483647;\n  pointer-events: none;\n  max-width: min(420px, calc(100vw - 32px));\n}\n\n.dyex-toast {\n  padding: 8px 16px;\n  border-radius: 8px;\n  background: rgba(18, 18, 24, 0.92);\n  border: 1px solid rgba(255, 255, 255, 0.14);\n  backdrop-filter: blur(12px);\n  -webkit-backdrop-filter: blur(12px);\n  color: #ffffff;\n  font-size: 13px;\n  line-height: 1.4;\n  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);\n  opacity: 0;\n  transform: translateY(-6px) scale(0.96);\n  transition: opacity 0.18s ease, transform 0.18s ease;\n  word-break: break-word;\n  text-align: center;\n}\n\n.dyex-toast.is-show {\n  opacity: 1;\n  transform: translateY(0) scale(1);\n}\n\n.dyex-toast[data-type="success"] {\n  background: rgba(21, 128, 61, 0.94);\n  border-color: rgba(74, 222, 128, 0.35);\n}\n\n.dyex-toast[data-type="error"] {\n  background: rgba(185, 28, 28, 0.94);\n  border-color: rgba(248, 113, 113, 0.4);\n}\n\n.dyex-toast[data-type="warn"],\n.dyex-toast[data-type="warning"] {\n  background: rgba(180, 83, 9, 0.94);\n  border-color: rgba(251, 191, 36, 0.4);\n}\n\n/* ==================== Responsive Adjustments ==================== */\n\n@media (max-width: 460px) {\n  #dyex-panel {\n    width: calc(100vw - 16px);\n    max-width: calc(100vw - 16px);\n    max-height: calc(100vh - 24px);\n    border-radius: 12px;\n  }\n\n  .dyex-tabs {\n    gap: 2px;\n    padding: 6px 6px;\n  }\n\n  .dyex-tab {\n    font-size: 11px;\n    padding: 6px 2px;\n  }\n}\n';
+  var Panel_default = '/* DouyinEX v0.2.0 \u2014 Open Shadow DOM Stylesheet (Panel, 5 Tabs, Floating Ball, Toast, UI Primitives)\n * Strictly isolated inside #dyex-panel-host ShadowRoot; ZERO Light DOM page rules.\n */\n\n:host {\n  all: initial !important;\n  position: fixed !important;\n  top: 0 !important;\n  left: 0 !important;\n  width: 0 !important;\n  height: 0 !important;\n  overflow: visible !important;\n  z-index: 2147483000 !important;\n  pointer-events: none !important;\n  color-scheme: dark;\n  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",\n    "Hiragino Sans GB", "Microsoft YaHei", sans-serif !important;\n  font-size: 13px !important;\n  line-height: 1.5 !important;\n}\n\n.dyex-root {\n  --dyex-accent: #fe2c55;\n  --dyex-accent-hover: #ff4569;\n  --dyex-accent-soft: rgba(254, 44, 85, 0.16);\n  --dyex-accent-border: rgba(254, 44, 85, 0.42);\n  --dyex-bg: rgba(20, 20, 26, 0.94);\n  --dyex-surface: rgba(255, 255, 255, 0.045);\n  --dyex-surface-hover: rgba(255, 255, 255, 0.085);\n  --dyex-input-bg: rgba(12, 12, 16, 0.72);\n  --dyex-border: rgba(255, 255, 255, 0.09);\n  --dyex-border-strong: rgba(255, 255, 255, 0.16);\n  --dyex-text: #f3f4f6;\n  --dyex-text-sub: #a1a1aa;\n  --dyex-text-muted: #71717a;\n  --dyex-success: #22c55e;\n  --dyex-warn: #f59e0b;\n  --dyex-danger: #ef4444;\n  --dyex-radius-sm: 6px;\n  --dyex-radius-md: 10px;\n  --dyex-radius-lg: 14px;\n  color: var(--dyex-text);\n  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",\n    "Hiragino Sans GB", "Microsoft YaHei", sans-serif;\n  font-size: 13px;\n  line-height: 1.5;\n  -webkit-font-smoothing: antialiased;\n}\n\n.dyex-root *,\n.dyex-root *::before,\n.dyex-root *::after {\n  box-sizing: border-box;\n}\n\n/* ==================== Floating Ball ==================== */\n\n#dyex-ball {\n  position: fixed;\n  right: 18px;\n  bottom: 200px;\n  width: 42px;\n  height: 42px;\n  border-radius: 50%;\n  background: #ffffff;\n  border: 1.5px solid rgba(255, 255, 255, 0.2);\n  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(0, 0, 0, 0.2);\n  cursor: grab;\n  touch-action: none;\n  pointer-events: auto;\n  z-index: 2147483001;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  user-select: none;\n  -webkit-user-select: none;\n  transition: transform 0.16s ease, opacity 0.2s ease, box-shadow 0.16s ease;\n}\n\n#dyex-ball:hover {\n  transform: scale(1.08);\n  box-shadow: 0 6px 20px rgba(254, 44, 85, 0.35), 0 0 0 2px rgba(254, 44, 85, 0.5);\n}\n\n#dyex-ball.is-active {\n  box-shadow: 0 6px 22px rgba(254, 44, 85, 0.45), 0 0 0 2px var(--dyex-accent);\n}\n\n#dyex-ball.is-dragging {\n  cursor: grabbing;\n  transition: none;\n  transform: scale(1.06);\n}\n\n#dyex-ball.is-hidden {\n  opacity: 0 !important;\n  pointer-events: none !important;\n  transform: scale(0.75);\n}\n\n#dyex-ball > svg {\n  width: 30px;\n  height: 30px;\n  pointer-events: none;\n  display: block;\n}\n\n.dyex-ball-close {\n  appearance: none;\n  -webkit-appearance: none;\n  position: absolute;\n  top: -5px;\n  right: -5px;\n  width: 18px;\n  height: 18px;\n  padding: 0;\n  margin: 0;\n  border-radius: 50%;\n  border: 1.5px solid rgba(255, 255, 255, 0.88);\n  background: rgba(22, 22, 26, 0.94);\n  color: #f3f4f6;\n  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);\n  cursor: pointer;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  line-height: 1;\n  z-index: 1;\n  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.14s ease, opacity 0.14s ease;\n}\n\n.dyex-ball-close:hover {\n  background: var(--dyex-accent);\n  border-color: #ffffff;\n  color: #ffffff;\n  transform: scale(1.1);\n}\n\n.dyex-ball-close:active {\n  transform: scale(0.92);\n}\n\n.dyex-ball-close svg {\n  width: 10px;\n  height: 10px;\n  display: block;\n  pointer-events: none;\n}\n\n#dyex-ball.is-dragging .dyex-ball-close,\n#dyex-ball.is-hidden .dyex-ball-close {\n  opacity: 0 !important;\n  pointer-events: none !important;\n}\n\n/* ==================== Settings Panel Shell ==================== */\n\n#dyex-panel {\n  position: fixed;\n  right: 70px;\n  bottom: 80px;\n  width: 420px;\n  max-width: calc(100vw - 24px);\n  height: min(560px, calc(100vh - 32px));\n  max-height: calc(100vh - 24px);\n  display: flex;\n  flex-direction: column;\n  background: var(--dyex-bg);\n  backdrop-filter: blur(18px) saturate(150%);\n  -webkit-backdrop-filter: blur(18px) saturate(150%);\n  color: var(--dyex-text);\n  border: 1px solid var(--dyex-border-strong);\n  border-radius: var(--dyex-radius-lg);\n  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(0, 0, 0, 0.35);\n  overflow: hidden;\n  z-index: 2147483002;\n  opacity: 0;\n  visibility: hidden;\n  pointer-events: none;\n  transform: translateY(6px) scale(0.985);\n  transition: opacity 0.16s ease, transform 0.16s ease, visibility 0.16s ease;\n}\n\n#dyex-panel.is-open {\n  opacity: 1;\n  visibility: visible;\n  pointer-events: auto;\n  transform: translateY(0) scale(1);\n}\n\n/* Header */\n.dyex-panel-header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 11px 14px 10px;\n  border-bottom: 1px solid var(--dyex-border);\n  background: rgba(255, 255, 255, 0.025);\n  flex-shrink: 0;\n  user-select: none;\n}\n\n.dyex-panel-brand {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  min-width: 0;\n}\n\n.dyex-panel-logo {\n  width: 20px;\n  height: 20px;\n  flex-shrink: 0;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n}\n\n.dyex-panel-logo svg {\n  width: 20px;\n  height: 20px;\n  display: block;\n}\n\n.dyex-panel-title {\n  font-size: 14px;\n  font-weight: 600;\n  letter-spacing: 0.2px;\n  color: var(--dyex-text);\n  white-space: nowrap;\n}\n\n.dyex-route-badge {\n  font-size: 11px;\n  line-height: 18px;\n  padding: 0 7px;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.07);\n  border: 1px solid var(--dyex-border);\n  color: var(--dyex-text-sub);\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  max-width: 150px;\n}\n\n.dyex-route-badge.is-room {\n  background: var(--dyex-accent-soft);\n  border-color: var(--dyex-accent-border);\n  color: #ff8fa3;\n}\n\n.dyex-close-btn {\n  width: 26px;\n  height: 26px;\n  padding: 0;\n  margin: 0;\n  border: 0;\n  border-radius: var(--dyex-radius-sm);\n  background: transparent;\n  color: var(--dyex-text-sub);\n  font-size: 18px;\n  line-height: 1;\n  cursor: pointer;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  flex-shrink: 0;\n  transition: background 0.14s ease, color 0.14s ease;\n}\n\n.dyex-close-btn:hover {\n  background: rgba(255, 255, 255, 0.1);\n  color: #ffffff;\n}\n\n/* 5-Tab Navigation Bar */\n.dyex-tabs {\n  display: grid;\n  grid-template-columns: repeat(5, minmax(0, 1fr));\n  gap: 4px;\n  padding: 8px 10px;\n  border-bottom: 1px solid var(--dyex-border);\n  background: rgba(0, 0, 0, 0.22);\n  flex-shrink: 0;\n  user-select: none;\n}\n\n.dyex-tab {\n  appearance: none;\n  -webkit-appearance: none;\n  border: 1px solid transparent;\n  border-radius: 7px;\n  background: transparent;\n  color: var(--dyex-text-sub);\n  font-family: inherit;\n  font-size: 12px;\n  font-weight: 500;\n  line-height: 1.2;\n  padding: 6px 4px;\n  margin: 0;\n  cursor: pointer;\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  text-align: center;\n  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;\n}\n\n.dyex-tab:hover {\n  background: rgba(255, 255, 255, 0.065);\n  color: var(--dyex-text);\n}\n\n.dyex-tab.is-active {\n  background: var(--dyex-accent-soft);\n  border-color: var(--dyex-accent-border);\n  color: #ffffff;\n  font-weight: 600;\n}\n\n#dyex-ball:focus-visible,\n.dyex-ball-close:focus-visible,\n.dyex-tab:focus-visible,\n.dyex-close-btn:focus-visible,\n.dyex-btn:focus-visible,\n.dyex-btn-primary:focus-visible,\n.dyex-btn-danger:focus-visible,\n.dyex-chip:focus-visible,\n.dyex-input:focus-visible,\n.dyex-textarea:focus-visible,\n.dyex-select:focus-visible {\n  outline: 2px solid var(--dyex-accent);\n  outline-offset: 1px;\n}\n\n/* Scrollable Tab Content Body */\n.dyex-panel-body {\n  flex: 1 1 auto;\n  min-height: 120px;\n  overflow-y: auto;\n  overflow-x: hidden;\n  overscroll-behavior: contain;\n  padding: 12px;\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n}\n\n.dyex-panel-body::-webkit-scrollbar,\n.dyex-list::-webkit-scrollbar,\n.dyex-fav-list::-webkit-scrollbar {\n  width: 6px;\n  height: 6px;\n}\n\n.dyex-panel-body::-webkit-scrollbar-track,\n.dyex-list::-webkit-scrollbar-track,\n.dyex-fav-list::-webkit-scrollbar-track {\n  background: transparent;\n}\n\n.dyex-panel-body::-webkit-scrollbar-thumb,\n.dyex-list::-webkit-scrollbar-thumb,\n.dyex-fav-list::-webkit-scrollbar-thumb {\n  background: rgba(255, 255, 255, 0.16);\n  border-radius: 999px;\n}\n\n.dyex-panel-body::-webkit-scrollbar-thumb:hover,\n.dyex-list::-webkit-scrollbar-thumb:hover,\n.dyex-fav-list::-webkit-scrollbar-thumb:hover {\n  background: rgba(255, 255, 255, 0.28);\n}\n\n/* Footer */\n.dyex-panel-footer {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 8px 14px;\n  border-top: 1px solid var(--dyex-border);\n  background: rgba(0, 0, 0, 0.24);\n  font-size: 11px;\n  color: var(--dyex-text-muted);\n  flex-shrink: 0;\n  user-select: none;\n}\n\n.dyex-footer-version {\n  font-weight: 500;\n  color: var(--dyex-text-sub);\n}\n\n.dyex-footer-link {\n  color: var(--dyex-text-sub);\n  text-decoration: none;\n  display: inline-flex;\n  align-items: center;\n  gap: 3px;\n  transition: color 0.14s ease;\n}\n\n.dyex-footer-link:hover {\n  color: var(--dyex-accent);\n  text-decoration: underline;\n}\n\n/* ==================== Reusable Dark-Theme UI Primitives ==================== */\n\n.dyex-section {\n  background: var(--dyex-surface);\n  border: 1px solid var(--dyex-border);\n  border-radius: var(--dyex-radius-md);\n  padding: 10px 12px;\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n}\n\n.dyex-section-header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n}\n\n.dyex-section.is-collapsible > .dyex-section-header {\n  cursor: pointer;\n  user-select: none;\n}\n\n.dyex-section-title {\n  margin: 0;\n  font-size: 12.5px;\n  font-weight: 600;\n  color: #ff6b86;\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  letter-spacing: 0.2px;\n}\n\n.dyex-collapse-arrow {\n  display: inline-block;\n  font-size: 11px;\n  color: var(--dyex-text-sub);\n  transition: transform 0.15s ease;\n}\n\n.dyex-section.is-collapsible:not(.is-collapsed) .dyex-collapse-arrow {\n  transform: rotate(90deg);\n}\n\n.dyex-section-body {\n  display: flex;\n  flex-direction: column;\n  gap: 7px;\n}\n\n.dyex-section.is-collapsed > .dyex-section-body {\n  display: none;\n}\n\n.dyex-row {\n  display: flex;\n  flex-wrap: nowrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 12px;\n  min-height: 26px;\n}\n\nlabel.dyex-row {\n  cursor: pointer;\n}\n\n.dyex-row-inline {\n  display: flex;\n  align-items: center;\n  justify-content: flex-start;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n\n.dyex-row-stack {\n  display: flex;\n  flex-direction: column;\n  gap: 5px;\n}\n\n.dyex-grow {\n  flex: 1 1 0;\n  min-width: 0;\n}\n\n.dyex-label-wrap,\ndiv.dyex-grow {\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n  flex: 1 1 auto;\n  min-width: 0;\n}\n\n.dyex-row-stack > .dyex-grow,\n.dyex-row-stack > .dyex-label-wrap {\n  flex: 0 0 auto;\n}\n\n.dyex-row > .dyex-row-inline {\n  min-width: 0;\n}\n\n.dyex-row > .dyex-label-wrap + .dyex-row-inline,\n.dyex-row > .dyex-grow + .dyex-row-inline,\n.dyex-row > .dyex-ctrl {\n  flex-shrink: 0;\n  flex-wrap: nowrap;\n}\n\n.dyex-label {\n  font-size: 13px;\n  color: var(--dyex-text);\n  font-weight: 400;\n  line-height: 1.4;\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  word-break: break-word;\n}\n\nlabel.dyex-label > span {\n  min-width: 0;\n}\n\n/* Legacy modules (Player/Stream/Lottery) nest .dyex-desc inside .dyex-label */\n.dyex-label:has(> .dyex-desc) {\n  display: flex;\n  flex-direction: column;\n  align-items: flex-start;\n  gap: 2px;\n  flex: 1 1 auto;\n  min-width: 0;\n}\n\n.dyex-row > .dyex-label:has(+ .dyex-switch),\n.dyex-row > .dyex-label:has(+ .dyex-select),\n.dyex-row > .dyex-label:has(+ .dyex-slider-wrap) {\n  flex: 1 1 auto;\n  min-width: 0;\n}\n\n/* Fallback for raw .dyex-row with sibling .dyex-label + .dyex-desc + control without wrapper */\n.dyex-row:has(> .dyex-label):has(> .dyex-desc):has(> .dyex-switch, > .dyex-select, > .dyex-btn, > .dyex-slider-wrap, > .dyex-input-num) {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) auto;\n  column-gap: 12px;\n  row-gap: 2px;\n  align-items: center;\n}\n\n.dyex-row:has(> .dyex-label):has(> .dyex-desc):has(> .dyex-switch, > .dyex-select, > .dyex-btn, > .dyex-slider-wrap, > .dyex-input-num) > .dyex-label {\n  grid-column: 1;\n  grid-row: 1;\n}\n\n.dyex-row:has(> .dyex-label):has(> .dyex-desc):has(> .dyex-switch, > .dyex-select, > .dyex-btn, > .dyex-slider-wrap, > .dyex-input-num) > .dyex-desc {\n  grid-column: 1;\n  grid-row: 2;\n}\n\n.dyex-row:has(> .dyex-label):has(> .dyex-desc):has(> .dyex-switch, > .dyex-select, > .dyex-btn, > .dyex-slider-wrap, > .dyex-input-num) > :is(.dyex-switch, .dyex-select, .dyex-btn, .dyex-slider-wrap, .dyex-input-num) {\n  grid-column: 2;\n  grid-row: 1 / span 2;\n  justify-self: end;\n}\n\n.dyex-desc {\n  font-size: 11.5px;\n  color: var(--dyex-text-sub);\n  line-height: 1.4;\n  margin: 0;\n  word-break: break-word;\n}\n\n.dyex-row > .dyex-desc,\n.dyex-row > .dyex-hint,\n.dyex-row > .dyex-tip {\n  min-width: 0;\n}\n\n.dyex-hint,\n.dyex-tip {\n  font-size: 11.5px;\n  color: var(--dyex-text-muted);\n  line-height: 1.45;\n  margin: 0;\n}\n\n.dyex-divider {\n  height: 1px;\n  width: 100%;\n  background: var(--dyex-border);\n  margin: 2px 0;\n  border: 0;\n}\n\n.dyex-badge {\n  display: inline-flex;\n  align-items: center;\n  flex-shrink: 0;\n  white-space: nowrap;\n  padding: 1px 6px;\n  border-radius: 999px;\n  font-size: 11px;\n  line-height: 16px;\n  background: rgba(255, 255, 255, 0.08);\n  color: var(--dyex-text-sub);\n}\n\n/* Switch: supports BOTH <input type="checkbox" class="dyex-switch"> AND <label class="dyex-switch"><input type="checkbox"><span></span></label> */\n.dyex-switch {\n  flex-shrink: 0;\n}\ninput[type="checkbox"].dyex-switch {\n  appearance: none;\n  -webkit-appearance: none;\n  position: relative;\n  width: 36px;\n  height: 20px;\n  margin: 0;\n  flex-shrink: 0;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.16);\n  border: 1px solid rgba(255, 255, 255, 0.12);\n  cursor: pointer;\n  transition: background 0.16s ease, border-color 0.16s ease;\n}\n\ninput[type="checkbox"].dyex-switch::before {\n  content: "";\n  position: absolute;\n  top: 2px;\n  left: 2px;\n  width: 14px;\n  height: 14px;\n  border-radius: 50%;\n  background: #ffffff;\n  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);\n  transition: transform 0.16s ease;\n}\n\ninput[type="checkbox"].dyex-switch:checked {\n  background: var(--dyex-accent);\n  border-color: var(--dyex-accent);\n}\n\ninput[type="checkbox"].dyex-switch:checked::before {\n  transform: translateX(16px);\n}\n\ninput[type="checkbox"].dyex-switch:disabled {\n  opacity: 0.45;\n  cursor: not-allowed;\n}\n\nlabel.dyex-switch {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n  width: 36px;\n  height: 20px;\n  flex-shrink: 0;\n  cursor: pointer;\n  user-select: none;\n}\n\nlabel.dyex-switch > input[type="checkbox"] {\n  position: absolute;\n  opacity: 0;\n  width: 0;\n  height: 0;\n  margin: 0;\n  pointer-events: none;\n}\n\nlabel.dyex-switch > span {\n  position: relative;\n  display: block;\n  width: 36px;\n  height: 20px;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.16);\n  border: 1px solid rgba(255, 255, 255, 0.12);\n  transition: background 0.16s ease, border-color 0.16s ease;\n}\n\nlabel.dyex-switch > span::before {\n  content: "";\n  position: absolute;\n  top: 2px;\n  left: 2px;\n  width: 14px;\n  height: 14px;\n  border-radius: 50%;\n  background: #ffffff;\n  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);\n  transition: transform 0.16s ease;\n}\n\nlabel.dyex-switch > input[type="checkbox"]:checked + span {\n  background: var(--dyex-accent);\n  border-color: var(--dyex-accent);\n}\n\nlabel.dyex-switch > input[type="checkbox"]:checked + span::before {\n  transform: translateX(16px);\n}\n\nlabel.dyex-switch > input[type="checkbox"]:disabled + span {\n  opacity: 0.45;\n  cursor: not-allowed;\n}\n\nlabel.dyex-switch > input[type="checkbox"]:focus-visible + span {\n  outline: 2px solid var(--dyex-accent);\n  outline-offset: 2px;\n}\n\n/* Fallback accent for bare checkboxes inside panel */\n#dyex-panel input[type="checkbox"]:not(.dyex-switch) {\n  accent-color: var(--dyex-accent);\n  cursor: pointer;\n}\n\n/* Buttons */\n.dyex-btn,\n.dyex-btn-primary,\n.dyex-btn-danger {\n  appearance: none;\n  -webkit-appearance: none;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  flex-shrink: 0;\n  gap: 5px;\n  padding: 5px 11px;\n  margin: 0;\n  border-radius: var(--dyex-radius-sm);\n  border: 1px solid var(--dyex-border-strong);\n  background: rgba(255, 255, 255, 0.08);\n  color: var(--dyex-text);\n  font-family: inherit;\n  font-size: 12px;\n  font-weight: 500;\n  line-height: 1.3;\n  cursor: pointer;\n  white-space: nowrap;\n  user-select: none;\n  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.08s ease;\n}\n\n.dyex-btn:hover {\n  background: rgba(255, 255, 255, 0.14);\n  border-color: rgba(255, 255, 255, 0.24);\n}\n\n.dyex-btn:active,\n.dyex-btn-primary:active,\n.dyex-btn-danger:active {\n  transform: scale(0.97);\n}\n\n.dyex-btn.is-active {\n  background: var(--dyex-accent-soft);\n  border-color: var(--dyex-accent-border);\n  color: #ffffff;\n}\n\n.dyex-btn-primary {\n  background: var(--dyex-accent);\n  border-color: var(--dyex-accent);\n  color: #ffffff;\n}\n\n.dyex-btn-primary:hover {\n  background: var(--dyex-accent-hover);\n  border-color: var(--dyex-accent-hover);\n}\n\n.dyex-btn-danger {\n  background: rgba(239, 68, 68, 0.15);\n  border-color: rgba(239, 68, 68, 0.38);\n  color: #fca5a5;\n}\n\n.dyex-btn-danger:hover {\n  background: #dc2626;\n  border-color: #dc2626;\n  color: #ffffff;\n}\n\n.dyex-btn-ghost {\n  background: transparent;\n  border-color: transparent;\n  color: var(--dyex-text-sub);\n}\n\n.dyex-btn-ghost:hover {\n  background: rgba(255, 255, 255, 0.08);\n  border-color: transparent;\n  color: var(--dyex-text);\n}\n\n.dyex-btn-sm {\n  padding: 3px 8px;\n  font-size: 11.5px;\n}\n\n.dyex-btn:disabled,\n.dyex-btn-primary:disabled,\n.dyex-btn-danger:disabled {\n  opacity: 0.45;\n  cursor: not-allowed;\n  transform: none;\n}\n\n/* Inputs, Textareas, Selects */\n.dyex-input,\n.dyex-textarea,\n.dyex-select {\n  font-family: inherit;\n  font-size: 12.5px;\n  line-height: 1.4;\n  color: var(--dyex-text);\n  background: var(--dyex-input-bg);\n  border: 1px solid var(--dyex-border-strong);\n  border-radius: var(--dyex-radius-sm);\n  padding: 5px 8px;\n  transition: border-color 0.14s ease, background 0.14s ease;\n}\n\n.dyex-input::placeholder,\n.dyex-textarea::placeholder {\n  color: var(--dyex-text-muted);\n}\n\n.dyex-input:hover,\n.dyex-textarea:hover,\n.dyex-select:hover {\n  border-color: rgba(255, 255, 255, 0.26);\n}\n\n.dyex-input:focus,\n.dyex-textarea:focus,\n.dyex-select:focus {\n  border-color: var(--dyex-accent);\n  outline: none;\n}\n\n.dyex-input-num {\n  width: 76px;\n  flex-shrink: 0;\n  text-align: center;\n  font-variant-numeric: tabular-nums;\n}\n\n.dyex-textarea {\n  width: 100%;\n  min-height: 64px;\n  resize: vertical;\n  display: block;\n}\n\n.dyex-select {\n  cursor: pointer;\n  flex-shrink: 0;\n  min-width: 96px;\n  max-width: 180px;\n}\n\n.dyex-select.dyex-grow {\n  flex: 1 1 0;\n  min-width: 0;\n  max-width: none;\n}\n\n.dyex-select option {\n  background: #1b1b22;\n  color: var(--dyex-text);\n}\n\n/* Slider */\n.dyex-slider-wrap {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-shrink: 0;\n}\n\n.dyex-slider {\n  appearance: none;\n  -webkit-appearance: none;\n  width: 120px;\n  height: 5px;\n  border-radius: 999px;\n  background: linear-gradient(\n    to right,\n    var(--dyex-accent) 0%,\n    var(--dyex-accent) var(--dyex-slider-pct, 0%),\n    rgba(255, 255, 255, 0.16) var(--dyex-slider-pct, 0%),\n    rgba(255, 255, 255, 0.16) 100%\n  );\n  accent-color: var(--dyex-accent);\n  cursor: pointer;\n  margin: 0;\n}\n\n.dyex-slider::-moz-range-track {\n  height: 5px;\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.16);\n}\n\n.dyex-slider::-moz-range-progress {\n  height: 5px;\n  border-radius: 999px;\n  background: var(--dyex-accent);\n}\n\n.dyex-slider::-webkit-slider-thumb {\n  -webkit-appearance: none;\n  appearance: none;\n  width: 14px;\n  height: 14px;\n  border-radius: 50%;\n  background: var(--dyex-accent);\n  border: 2px solid #ffffff;\n  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);\n  cursor: pointer;\n  transition: transform 0.12s ease;\n}\n\n.dyex-slider::-webkit-slider-thumb:hover {\n  transform: scale(1.15);\n}\n\n.dyex-slider::-moz-range-thumb {\n  width: 14px;\n  height: 14px;\n  border-radius: 50%;\n  background: var(--dyex-accent);\n  border: 2px solid #ffffff;\n  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);\n  cursor: pointer;\n}\n\n.dyex-val {\n  min-width: 44px;\n  text-align: right;\n  font-size: 12px;\n  font-weight: 500;\n  color: #ff6b86;\n  font-variant-numeric: tabular-nums;\n}\n\n/* Chips */\n.dyex-chip {\n  appearance: none;\n  -webkit-appearance: none;\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  padding: 3px 9px;\n  border-radius: 999px;\n  border: 1px solid var(--dyex-border-strong);\n  background: rgba(255, 255, 255, 0.06);\n  color: var(--dyex-text-sub);\n  font-family: inherit;\n  font-size: 11.5px;\n  line-height: 1.4;\n  cursor: pointer;\n  user-select: none;\n  white-space: nowrap;\n  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;\n}\n\n.dyex-chip:hover {\n  background: rgba(255, 255, 255, 0.12);\n  color: var(--dyex-text);\n}\n\n.dyex-chip.is-active {\n  background: var(--dyex-accent-soft);\n  border-color: var(--dyex-accent-border);\n  color: #ffffff;\n}\n\n/* Grid */\n.dyex-grid {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));\n  gap: 6px;\n}\n\n.dyex-grid-2 {\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));\n  gap: 6px;\n}\n\n.dyex-grid-3 {\n  display: grid;\n  grid-template-columns: repeat(3, minmax(0, 1fr));\n  gap: 6px;\n}\n\n/* Lists (Favorites / Presets / Blacklist) */\n.dyex-list,\n.dyex-fav-list {\n  max-height: 180px;\n  overflow-y: auto;\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n}\n\n.dyex-list-item,\n.dyex-fav-item {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  padding: 4px 6px;\n  border-radius: var(--dyex-radius-sm);\n  background: rgba(255, 255, 255, 0.03);\n  border: 1px solid rgba(255, 255, 255, 0.05);\n}\n\n.dyex-list-item:hover,\n.dyex-fav-item:hover {\n  background: rgba(255, 255, 255, 0.065);\n}\n\n.dyex-list-text,\n.dyex-fav-text {\n  flex: 1 1 0;\n  min-width: 0;\n  cursor: pointer;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  font-size: 12.5px;\n}\n\n.dyex-list-text:hover,\n.dyex-fav-text:hover {\n  color: #ff6b86;\n}\n\n/* Collapsible Legacy Helpers */\n.dyex-fold {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  cursor: pointer;\n  user-select: none;\n}\n\n.dyex-fold-arrow {\n  display: inline-block;\n  transition: transform 0.15s ease;\n}\n\n.dyex-fold.is-open .dyex-fold-arrow {\n  transform: rotate(90deg);\n}\n\n.dyex-fold-body {\n  display: none;\n}\n\n.dyex-fold-body.is-open {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n}\n\n/* Empty & Error States */\n.dyex-empty {\n  padding: 28px 16px;\n  text-align: center;\n  color: var(--dyex-text-muted);\n  font-size: 12.5px;\n  border: 1px dashed var(--dyex-border);\n  border-radius: var(--dyex-radius-md);\n}\n\n.dyex-error-box {\n  padding: 8px 10px;\n  border-radius: var(--dyex-radius-sm);\n  background: rgba(239, 68, 68, 0.12);\n  border: 1px solid rgba(239, 68, 68, 0.35);\n  color: #fca5a5;\n  font-size: 12px;\n}\n\n/* ==================== Shadow DOM Toast Stack ==================== */\n\n#dyex-toast-stack {\n  position: fixed;\n  top: 72px;\n  left: 50%;\n  transform: translateX(-50%);\n  display: flex;\n  flex-direction: column;\n  align-items: center;\n  gap: 8px;\n  z-index: 2147483647;\n  pointer-events: none;\n  max-width: min(420px, calc(100vw - 32px));\n}\n\n.dyex-toast {\n  padding: 8px 16px;\n  border-radius: 8px;\n  background: rgba(18, 18, 24, 0.92);\n  border: 1px solid rgba(255, 255, 255, 0.14);\n  backdrop-filter: blur(12px);\n  -webkit-backdrop-filter: blur(12px);\n  color: #ffffff;\n  font-size: 13px;\n  line-height: 1.4;\n  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);\n  opacity: 0;\n  transform: translateY(-6px) scale(0.96);\n  transition: opacity 0.18s ease, transform 0.18s ease;\n  word-break: break-word;\n  text-align: center;\n}\n\n.dyex-toast.is-show {\n  opacity: 1;\n  transform: translateY(0) scale(1);\n}\n\n.dyex-toast[data-type="success"] {\n  background: rgba(21, 128, 61, 0.94);\n  border-color: rgba(74, 222, 128, 0.35);\n}\n\n.dyex-toast[data-type="error"] {\n  background: rgba(185, 28, 28, 0.94);\n  border-color: rgba(248, 113, 113, 0.4);\n}\n\n.dyex-toast[data-type="warn"],\n.dyex-toast[data-type="warning"] {\n  background: rgba(180, 83, 9, 0.94);\n  border-color: rgba(251, 191, 36, 0.4);\n}\n\n/* ==================== Responsive Adjustments ==================== */\n\n@media (max-width: 460px) {\n  #dyex-panel {\n    width: calc(100vw - 16px);\n    max-width: calc(100vw - 16px);\n    max-height: calc(100vh - 24px);\n    border-radius: 12px;\n  }\n\n  .dyex-tabs {\n    gap: 2px;\n    padding: 6px 6px;\n  }\n\n  .dyex-tab {\n    font-size: 11px;\n    padding: 6px 2px;\n  }\n}\n';
 
   // src/packages/Panel/Panel.js
   var HOST_ID = "dyex-panel-host";
@@ -22267,6 +22268,7 @@ header [data-e2e*="unread" i],
   var BALL_SVG = `<svg viewBox="0 0 108 108" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
 <circle cx="54" cy="54" r="50" fill="#16161a"/><path d="M54 6a48 48 0 0 0-48 48h30a18 18 0 0 1 36 0h30A48 48 0 0 0 54 6z" fill="#fe2c55"/>
 <circle cx="54" cy="54" r="18" fill="#fff" stroke="#16161a" stroke-width="6"/></svg>`;
+  var BALL_CLOSE_SVG = `<svg viewBox="0 0 12 12" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M3 3l6 6M9 3l-6 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/></svg>`;
   var LEGACY_TOAST_CSS = `#dyex-toast{position:fixed;left:50%;top:72px;transform:translateX(-50%);padding:8px 16px;border-radius:8px;background:rgba(18,18,24,.92);border:1px solid rgba(255,255,255,.14);color:#fff;font-size:13px;line-height:1.4;z-index:2147483647;opacity:0;pointer-events:none;transition:opacity .2s;box-shadow:0 8px 24px rgba(0,0,0,.45);}#dyex-toast.is-show{opacity:1;}#dyex-toast[data-type="success"]{background:rgba(21,128,61,.94);}#dyex-toast[data-type="error"]{background:rgba(185,28,28,.94);}#dyex-toast[data-type="warn"],#dyex-toast[data-type="warning"]{background:rgba(180,83,9,.94);}`;
   var activeController3 = null;
   function clamp2(val, min, max) {
@@ -22329,6 +22331,7 @@ header [data-e2e*="unread" i],
     let currentRoute = ctx?.router?.getCurrentRoute?.() || ctx?.route || { type: "non-room", isRoom: false, webRid: null };
     let currentRoomEpoch = ctx?.lifecycle?.getRoomEpoch?.() ?? ctx?.roomEpoch ?? 1;
     let isFullscreen = !!ctx?.player?.getFullscreenState?.()?.isFullscreen;
+    let isBallHidden = !!ctx?.getSettings?.()?.ballHidden;
     const collapsedState = /* @__PURE__ */ new Map();
     let tabRenderController = null;
     let tabCleanups = [];
@@ -22350,6 +22353,14 @@ header [data-e2e*="unread" i],
     ball.setAttribute("aria-expanded", "false");
     ball.title = "DouyinEX \u8BBE\u7F6E\uFF08\u53EF\u62D6\u62FD\u79FB\u52A8\uFF09";
     ball.innerHTML = BALL_SVG;
+    const ballCloseBtn = document.createElement("button");
+    ballCloseBtn.type = "button";
+    ballCloseBtn.id = "dyex-ball-close";
+    ballCloseBtn.className = "dyex-ball-close";
+    ballCloseBtn.setAttribute("aria-label", "\u5173\u95ED\u60AC\u6D6E\u7403");
+    ballCloseBtn.title = "\u5173\u95ED\u60AC\u6D6E\u7403\uFF08\u70B9\u51FB\u5E95\u680F DouyinEX \u56FE\u6807\u53EF\u91CD\u65B0\u663E\u793A\uFF09";
+    ballCloseBtn.innerHTML = BALL_CLOSE_SVG;
+    ball.appendChild(ballCloseBtn);
     const panel = document.createElement("div");
     panel.id = "dyex-panel";
     panel.setAttribute("role", "dialog");
@@ -22432,11 +22443,42 @@ header [data-e2e*="unread" i],
       routeBadge.classList.toggle("is-room", info.isRoom);
     }
     function updateBallVisibility() {
-      const shouldShow = !!currentRoute?.isRoom && !isFullscreen;
+      const shouldShow = !!currentRoute?.isRoom && !isFullscreen && !isBallHidden;
       ball.classList.toggle("is-hidden", !shouldShow);
+      ball.setAttribute("aria-hidden", shouldShow ? "false" : "true");
+      ball.setAttribute("tabindex", shouldShow ? "0" : "-1");
+      ballCloseBtn.tabIndex = shouldShow ? 0 : -1;
       if (shouldShow) {
         applySavedBallPos();
+        if (isOpen) positionPanel();
       }
+    }
+    function setBallHidden(next) {
+      const nextVal = !!next;
+      const changed = isBallHidden !== nextVal;
+      isBallHidden = nextVal;
+      if (typeof ctx?.setSetting === "function") {
+        const stored = !!ctx?.getSettings?.()?.ballHidden;
+        if (stored !== nextVal) {
+          ctx.setSetting("ballHidden", nextVal);
+        }
+      }
+      updateBallVisibility();
+      return changed;
+    }
+    function hideBall({ notify: notify11 = false } = {}) {
+      if (disposed) return false;
+      const changed = setBallHidden(true);
+      if (changed && notify11) {
+        const toolbarEnabled = ctx?.getSettings?.()?.showVideoToolbar !== false;
+        const tip = toolbarEnabled ? "\u60AC\u6D6E\u7403\u5DF2\u9690\u85CF\uFF0C\u70B9\u51FB\u64AD\u653E\u5668\u5E95\u680F DouyinEX \u56FE\u6807\u53EF\u91CD\u65B0\u663E\u793A" : "\u60AC\u6D6E\u7403\u5DF2\u9690\u85CF\uFF1B\u5F53\u524D\u672A\u5F00\u542F\u5E95\u680F\u56FE\u6807\uFF0C\u53EF\u6309 Alt+P \u6253\u5F00\u8BBE\u7F6E\u6062\u590D";
+        showShadowToast(tip, "info", 2800);
+      }
+      return changed;
+    }
+    function showBall() {
+      if (disposed) return false;
+      return setBallHidden(false);
     }
     function positionPanel() {
       if (!isOpen || disposed) return;
@@ -22606,6 +22648,9 @@ header [data-e2e*="unread" i],
           toggle,
           switchTab,
           refresh,
+          showBall,
+          hideBall,
+          isBallHidden: () => isBallHidden,
           isOpen: () => isOpen,
           getActiveTab: () => activeTab,
           shadowRoot
@@ -22807,23 +22852,54 @@ header [data-e2e*="unread" i],
         justDraggedTimer = null;
       }
     };
-    ball.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0) return;
-      clearJustDragged();
-      const r = ball.getBoundingClientRect();
-      dragStartX = e.clientX;
-      dragStartY = e.clientY;
-      dragStartLeft = r.left;
-      dragStartTop = r.top;
-      dragPointerId = e.pointerId;
+    const detachDragWindowListeners = () => {
+      window.removeEventListener("pointermove", onBallPointerMove);
+      window.removeEventListener("pointerup", finishBallPointer);
+      window.removeEventListener("pointercancel", cancelBallDrag);
+      window.removeEventListener("blur", cancelBallDrag);
+    };
+    const cancelBallDrag = (e) => {
+      if (dragPointerId === null) return;
+      if (e && typeof e.pointerId === "number" && dragPointerId !== e.pointerId) return;
+      const pid = dragPointerId;
+      dragPointerId = null;
       dragging = false;
+      ball.classList.remove("is-dragging");
+      detachDragWindowListeners();
       try {
-        ball.setPointerCapture(e.pointerId);
+        ball.releasePointerCapture(pid);
       } catch {
       }
-    });
-    ball.addEventListener("pointermove", (e) => {
+    };
+    const finishBallPointer = (e) => {
+      if (dragPointerId === null) return;
+      if (e && typeof e.pointerId === "number" && dragPointerId !== e.pointerId) return;
+      const pid = dragPointerId;
+      dragPointerId = null;
+      detachDragWindowListeners();
+      try {
+        ball.releasePointerCapture(pid);
+      } catch {
+      }
+      if (dragging) {
+        ball.classList.remove("is-dragging");
+        const r = ball.getBoundingClientRect();
+        ctx?.setSetting?.("ballPos", { left: Math.round(r.left), top: Math.round(r.top) });
+        dragging = false;
+        justDragged = true;
+        if (justDraggedTimer) clearTimeout(justDraggedTimer);
+        justDraggedTimer = setTimeout(() => {
+          justDragged = false;
+          justDraggedTimer = null;
+        }, 150);
+      }
+    };
+    const onBallPointerMove = (e) => {
       if (dragPointerId !== e.pointerId) return;
+      if (e.pointerType === "mouse" && typeof e.buttons === "number" && (e.buttons & 1) === 0) {
+        finishBallPointer(e);
+        return;
+      }
       const dx = e.clientX - dragStartX;
       const dy = e.clientY - dragStartY;
       if (!dragging && Math.hypot(dx, dy) > 4) {
@@ -22840,35 +22916,55 @@ header [data-e2e*="unread" i],
       ball.style.right = "auto";
       ball.style.bottom = "auto";
       if (isOpen) positionPanel();
-    });
-    const finishBallPointer = (e) => {
-      if (dragPointerId !== e.pointerId) return;
+    };
+    const isBallCloseTarget = (target) => {
+      if (!target) return false;
+      if (target === ballCloseBtn) return true;
       try {
-        ball.releasePointerCapture(e.pointerId);
+        return typeof target.closest === "function" && !!target.closest("#dyex-ball-close");
       } catch {
-      }
-      dragPointerId = null;
-      if (dragging) {
-        ball.classList.remove("is-dragging");
-        const r = ball.getBoundingClientRect();
-        ctx?.setSetting?.("ballPos", { left: Math.round(r.left), top: Math.round(r.top) });
-        dragging = false;
-        justDragged = true;
-        if (justDraggedTimer) clearTimeout(justDraggedTimer);
-        justDraggedTimer = setTimeout(() => {
-          justDragged = false;
-          justDraggedTimer = null;
-        }, 150);
+        return false;
       }
     };
-    ball.addEventListener("pointerup", finishBallPointer);
-    ball.addEventListener("pointercancel", (e) => {
-      if (dragPointerId !== e.pointerId) return;
-      dragPointerId = null;
-      dragging = false;
-      ball.classList.remove("is-dragging");
+    ballCloseBtn.addEventListener("pointerdown", (e) => {
+      e.stopPropagation();
     });
+    ballCloseBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (disposed || isBallHidden) return;
+      hideBall({ notify: true });
+    });
+    ballCloseBtn.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " " || e.key === "Spacebar") {
+        e.stopPropagation();
+      }
+    });
+    ball.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || isBallCloseTarget(e.target)) return;
+      clearJustDragged();
+      const r = ball.getBoundingClientRect();
+      dragStartX = e.clientX;
+      dragStartY = e.clientY;
+      dragStartLeft = r.left;
+      dragStartTop = r.top;
+      dragPointerId = e.pointerId;
+      dragging = false;
+      window.addEventListener("pointermove", onBallPointerMove);
+      window.addEventListener("pointerup", finishBallPointer);
+      window.addEventListener("pointercancel", cancelBallDrag);
+      window.addEventListener("blur", cancelBallDrag);
+      try {
+        ball.setPointerCapture(e.pointerId);
+      } catch {
+      }
+    });
+    ball.addEventListener("pointermove", onBallPointerMove);
+    ball.addEventListener("pointerup", finishBallPointer);
+    ball.addEventListener("pointercancel", cancelBallDrag);
+    ball.addEventListener("lostpointercapture", finishBallPointer);
     ball.addEventListener("click", (e) => {
+      if (isBallCloseTarget(e.target)) return;
       if (justDragged) {
         clearJustDragged();
         e.preventDefault();
@@ -22877,6 +22973,7 @@ header [data-e2e*="unread" i],
       toggle();
     });
     ball.addEventListener("keydown", (e) => {
+      if (e.target !== ball) return;
       if (e.defaultPrevented || e.isComposing || e.repeat) return;
       if (e.altKey || e.ctrlKey || e.metaKey) return;
       if (e.key === "Enter" || e.key === " " || e.key === "Spacebar") {
@@ -22951,8 +23048,12 @@ header [data-e2e*="unread" i],
       { signal }
     ) || (() => {
     });
-    const unsubBallSetting = ctx?.onSettingChange?.((key) => {
+    const unsubBallSetting = ctx?.onSettingChange?.((key, val) => {
       if (key === "ballPos") applySavedBallPos();
+      else if (key === "ballHidden") {
+        isBallHidden = !!val;
+        updateBallVisibility();
+      }
     }) || (() => {
     });
     const unsubOpen = ctx?.eventBus?.on?.("panel:open", (payload) => open(extractTabFromPayload(payload)), { signal }) || (() => {
@@ -22962,6 +23063,10 @@ header [data-e2e*="unread" i],
     const unsubToggle = ctx?.eventBus?.on?.("panel:toggle", (payload) => toggle(extractTabFromPayload(payload)), { signal }) || (() => {
     });
     const unsubRefresh = ctx?.eventBus?.on?.("panel:refresh", (payload) => refresh(extractTabFromPayload(payload)), { signal }) || (() => {
+    });
+    const unsubShowBall = ctx?.eventBus?.on?.("panel:ball:show", () => showBall(), { signal }) || (() => {
+    });
+    const unsubHideBall = ctx?.eventBus?.on?.("panel:ball:hide", () => hideBall(), { signal }) || (() => {
     });
     const unsubToast = ctx?.eventBus?.on?.(
       "ui:toast",
@@ -22987,6 +23092,7 @@ header [data-e2e*="unread" i],
     function dispose() {
       if (disposed) return;
       disposed = true;
+      cancelBallDrag();
       clearJustDragged();
       clearTabRender();
       for (const t of toastTimers) clearTimeout(t);
@@ -23003,6 +23109,8 @@ header [data-e2e*="unread" i],
       unsubClose();
       unsubToggle();
       unsubRefresh();
+      unsubShowBall();
+      unsubHideBall();
       unsubToast();
       ctx?.styles?.removeStyle?.(shadowRoot, STYLE_ID4);
       if (document.head) {
@@ -23017,6 +23125,9 @@ header [data-e2e*="unread" i],
       toggle,
       switchTab,
       refresh,
+      showBall,
+      hideBall,
+      isBallHidden: () => isBallHidden,
       showToast: showShadowToast,
       isOpen: () => isOpen,
       getActiveTab: () => activeTab,
@@ -23040,7 +23151,8 @@ header [data-e2e*="unread" i],
     routes: ["room", "non-room"],
     persist: true,
     settings: {
-      ballPos: { type: "any", default: null }
+      ballPos: { type: "any", default: null },
+      ballHidden: { type: "boolean", default: false }
     },
     menu: [
       {
@@ -27082,6 +27194,15 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
         if (openMode === "hover") closeMenu();
       }, HOVER_CLOSE_DELAY_MS);
     }
+    function syncTriggerTooltip() {
+      if (!iconBtn) return;
+      const ballHidden = !!ctx.getSettings?.()?.ballHidden;
+      iconBtn.title = ballHidden ? "DouyinEX \u5FEB\u6377\u83DC\u5355\uFF08\u70B9\u51FB\u91CD\u65B0\u663E\u793A\u60AC\u6D6E\u7403\uFF09" : "DouyinEX \u5FEB\u6377\u83DC\u5355";
+      iconBtn.setAttribute(
+        "aria-label",
+        ballHidden ? "DouyinEX \u5FEB\u6377\u5DE5\u5177\u680F\uFF0C\u70B9\u51FB\u91CD\u65B0\u663E\u793A\u60AC\u6D6E\u7403" : "DouyinEX \u5FEB\u6377\u5DE5\u5177\u680F"
+      );
+    }
     function createToolbarElement() {
       const root = document.createElement("div");
       root.id = BTN_ID;
@@ -27141,6 +27262,23 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
       trigger.addEventListener("click", (e) => {
         e.preventDefault();
         e.stopPropagation();
+        const wasBallHidden = !!ctx.getSettings?.()?.ballHidden;
+        if (wasBallHidden) {
+          ctx.setSetting?.("ballHidden", false);
+          ctx.eventBus?.emit?.("panel:ball:show");
+          syncTriggerTooltip();
+          const isFull = !!(ctx.player?.getFullscreenState?.()?.isFullscreen ?? ctx.player?.isFullscreen?.());
+          if (isFull) {
+            ctx.eventBus?.emit?.("ui:toast", {
+              message: "\u60AC\u6D6E\u7403\u5DF2\u6062\u590D\uFF0C\u9000\u51FA\u5168\u5C4F\u540E\u663E\u793A",
+              type: "info",
+              duration: 2400
+            });
+          } else {
+            closeMenu();
+            return;
+          }
+        }
         if (!openMode) {
           openMenu("click");
         } else if (openMode === "hover") {
@@ -27186,6 +27324,7 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
       menuEl = popover;
       listEl = list;
       countEl = count;
+      syncTriggerTooltip();
       return root;
     }
     function attachObserverToBestContainer() {
@@ -27241,6 +27380,7 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
         }
       }
       currentRightBar = rightBar;
+      syncTriggerTooltip();
       updateActiveDot();
       attachObserverToBestContainer();
       return true;
@@ -27317,6 +27457,10 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
         enabled = !!val;
         if (enabled) activate();
         else teardownDom();
+        return;
+      }
+      if (key === "ballHidden") {
+        syncTriggerTooltip();
         return;
       }
       if (enabled && openMode) {
@@ -29485,7 +29629,7 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
   }
 
   // src/main.js
-  var VERSION = true ? "0.2.1" : "0.2.0";
+  var VERSION = true ? "0.2.2" : "0.2.0";
   earlyHooks.installEarlyHooks();
   try {
     const initialHref = win?.location?.href || (typeof location !== "undefined" ? location.href : "");

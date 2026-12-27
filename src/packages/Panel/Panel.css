@@ -98,11 +98,59 @@
   transform: scale(0.75);
 }
 
-#dyex-ball svg {
+#dyex-ball > svg {
   width: 30px;
   height: 30px;
   pointer-events: none;
   display: block;
+}
+
+.dyex-ball-close {
+  appearance: none;
+  -webkit-appearance: none;
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  margin: 0;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, 0.88);
+  background: rgba(22, 22, 26, 0.94);
+  color: #f3f4f6;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+  z-index: 1;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.14s ease, opacity 0.14s ease;
+}
+
+.dyex-ball-close:hover {
+  background: var(--dyex-accent);
+  border-color: #ffffff;
+  color: #ffffff;
+  transform: scale(1.1);
+}
+
+.dyex-ball-close:active {
+  transform: scale(0.92);
+}
+
+.dyex-ball-close svg {
+  width: 10px;
+  height: 10px;
+  display: block;
+  pointer-events: none;
+}
+
+#dyex-ball.is-dragging .dyex-ball-close,
+#dyex-ball.is-hidden .dyex-ball-close {
+  opacity: 0 !important;
+  pointer-events: none !important;
 }
 
 /* ==================== Settings Panel Shell ==================== */
@@ -273,6 +321,7 @@
 }
 
 #dyex-ball:focus-visible,
+.dyex-ball-close:focus-visible,
 .dyex-tab:focus-visible,
 .dyex-close-btn:focus-visible,
 .dyex-btn:focus-visible,
