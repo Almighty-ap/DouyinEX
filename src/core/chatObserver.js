@@ -22,38 +22,51 @@ function getDefaultMutationObserver() {
   return typeof MutationObserver === "function" ? MutationObserver : null;
 }
 
-/** 从单个变更节点（Element 或 Text）收集关联的 `.webcast-chatroom___item` 元素至 outSet */
-export function collectChatItemsFromNode(
+/** 仅向上收集 node 自身或其祖先 `.webcast-chatroom___item`（严禁向下 querySelectorAll） */
+export function collectEnclosingChatItem(
   node,
   outSet,
   itemSelector = DEFAULT_CHAT_ITEM_SELECTOR
 ) {
   if (!node || !outSet) return;
-  if (isDomElement(node)) {
-    try {
-      if (typeof node.matches === "function" && node.matches(itemSelector)) {
-        outSet.add(node);
-      }
-    } catch {}
-    try {
-      const ancestor =
-        typeof node.closest === "function" ? node.closest(itemSelector) : null;
-      if (isDomElement(ancestor)) outSet.add(ancestor);
-    } catch {}
-    try {
-      node.querySelectorAll?.(itemSelector).forEach((el) => {
-        if (isDomElement(el)) outSet.add(el);
-      });
-    } catch {}
-    return;
-  }
+  const targetEl = isDomElement(node)
+    ? node
+    : isDomElement(node.parentElement)
+      ? node.parentElement
+      : isDomElement(node.parentNode)
+        ? node.parentNode
+        : null;
+  if (!targetEl) return;
 
-  const parent = node.parentElement;
-  if (isDomElement(parent)) {
+  try {
+    if (typeof targetEl.matches === "function" && targetEl.matches(itemSelector)) {
+      outSet.add(targetEl);
+    }
+  } catch {}
+  try {
+    const ancestor =
+      typeof targetEl.closest === "function" ? targetEl.closest(itemSelector) : null;
+    if (isDomElement(ancestor)) outSet.add(ancestor);
+  } catch {}
+}
+
+/** 从单个变更节点（Element 或 Text）收集关联的 `.webcast-chatroom___item` 元素至 outSet */
+export function collectChatItemsFromNode(
+  node,
+  outSet,
+  itemSelector = DEFAULT_CHAT_ITEM_SELECTOR,
+  { includeDescendants = true } = {}
+) {
+  if (!node || !outSet) return;
+  collectEnclosingChatItem(node, outSet, itemSelector);
+  if (includeDescendants && isDomElement(node)) {
     try {
-      const ancestor =
-        typeof parent.closest === "function" ? parent.closest(itemSelector) : null;
-      if (isDomElement(ancestor)) outSet.add(ancestor);
+      const found = node.querySelectorAll?.(itemSelector);
+      if (found) {
+        for (let i = 0; i < found.length; i += 1) {
+          if (isDomElement(found[i])) outSet.add(found[i]);
+        }
+      }
     } catch {}
   }
 }
@@ -100,6 +113,18 @@ export function createChatObserver({
     }
   }
 
+  function safeIncludeSecondary(sub) {
+    if (!sub || sub.signal?.aborted) return false;
+    if (typeof sub.includeSecondaryLists === "function") {
+      try {
+        return !!sub.includeSecondaryLists();
+      } catch {
+        return false;
+      }
+    }
+    return !!sub.includeSecondaryLists;
+  }
+
   function countActiveSubscribers() {
     let count = 0;
     for (const sub of subscribers.values()) {
@@ -111,7 +136,7 @@ export function createChatObserver({
   function countActiveSecondarySubscribers() {
     let count = 0;
     for (const sub of subscribers.values()) {
-      if (sub.includeSecondaryLists && safeIsActive(sub)) count += 1;
+      if (safeIsActive(sub) && safeIncludeSecondary(sub)) count += 1;
     }
     return count;
   }
@@ -172,7 +197,7 @@ export function createChatObserver({
 
     for (const sub of Array.from(subscribers.values())) {
       if (!safeIsActive(sub) || typeof sub.onItems !== "function") continue;
-      if (secondaryOnly && !sub.includeSecondaryLists) continue;
+      if (secondaryOnly && !safeIncludeSecondary(sub)) continue;
       try {
         sub.onItems(touched, sourceList);
       } catch {}
@@ -196,13 +221,13 @@ export function createChatObserver({
     for (const m of mutations || []) {
       if (!m) continue;
       if (m.type === "characterData") {
-        collectChatItemsFromNode(m.target, touched, itemSelector);
+        collectEnclosingChatItem(m.target, touched, itemSelector);
       } else if (m.type === "childList") {
         const added = m.addedNodes || [];
         for (let i = 0; i < added.length; i += 1) {
           collectChatItemsFromNode(added[i], touched, itemSelector);
         }
-        collectChatItemsFromNode(m.target, touched, itemSelector);
+        collectEnclosingChatItem(m.target, touched, itemSelector);
       }
     }
 
@@ -329,6 +354,7 @@ export function createChatObserver({
     if (!needPoll) {
       stopPoller();
       disconnectObserver();
+      disconnectAllSecondaryObservers();
       return;
     }
     if (pollTimer === null && pollMs > 0 && typeof setIntervalFn === "function") {
@@ -363,6 +389,9 @@ export function createChatObserver({
       }
       syncObserverAttachment();
       syncPoller();
+      if (subscribers.size === 0 && listListeners.size === 0) {
+        listEl = null;
+      }
     };
 
     const entry = {
@@ -370,7 +399,10 @@ export function createChatObserver({
       isActive: typeof sub.isActive === "function" ? sub.isActive : () => true,
       onItems: typeof sub.onItems === "function" ? sub.onItems : null,
       onListChange: typeof sub.onListChange === "function" ? sub.onListChange : null,
-      includeSecondaryLists: !!sub.includeSecondaryLists,
+      includeSecondaryLists:
+        typeof sub.includeSecondaryLists === "function"
+          ? sub.includeSecondaryLists
+          : !!sub.includeSecondaryLists,
       signal: sub.signal || null,
       unsub,
     };
@@ -399,6 +431,9 @@ export function createChatObserver({
       signal?.removeEventListener?.("abort", unsub);
       listListeners.delete(cb);
       syncPoller();
+      if (subscribers.size === 0 && listListeners.size === 0) {
+        listEl = null;
+      }
     };
     listListeners.add(cb);
     signal?.addEventListener?.("abort", unsub, { once: true });

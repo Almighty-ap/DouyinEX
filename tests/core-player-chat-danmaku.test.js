@@ -8,7 +8,11 @@ import {
   createPlayerController,
 } from "../src/core/player.js";
 import { createChatSender, createTokenBucket } from "../src/core/chatSender.js";
-import { createChatObserver } from "../src/core/chatObserver.js";
+import {
+  createChatObserver,
+  collectChatItemsFromNode,
+  collectEnclosingChatItem,
+} from "../src/core/chatObserver.js";
 import { createDanmakuBridge } from "../src/core/danmakuBridge.js";
 import { createEventBus, EVENTS } from "../src/core/eventBus.js";
 
@@ -934,12 +938,12 @@ test("chatObserver: includeSecondaryLists opt-in（默认隔离 list #1、晚挂
   assert.deepEqual(defaultGot, []);
   assert.deepEqual(optInGot, [{ src: "list1", ids: ["sec-init"] }]);
 
-  // list #1 动态新增条目：仅分发给 opt-in 订阅者（m.target === list1 时一并收集其 querySelectorAll 返回的现有条目）
+  // list #1 动态新增条目：仅分发给 opt-in 订阅者，绝不对父容器 m.target === list1 向下全扫旧条目 sec-init
   createdObservers[1].emit([{ type: "childList", target: list1, addedNodes: [secDynItem] }]);
   assert.deepEqual(defaultGot, []);
   assert.deepEqual(optInGot, [
     { src: "list1", ids: ["sec-init"] },
-    { src: "list1", ids: ["sec-dyn", "sec-init"] },
+    { src: "list1", ids: ["sec-dyn"] },
   ]);
 
   // list #0 变更仍正常分发给双方
@@ -963,5 +967,311 @@ test("chatObserver: includeSecondaryLists opt-in（默认隔离 list #1、晚挂
 
   unsubDefault();
   assert.equal(obs.getStats().observing, false);
+  obs.destroy();
+});
+
+test("chatObserver: m.target 父容器隔离（仅派发新增条目、纯移除 0 派发、item 内部增删与 characterData 仅派发单条）", () => {
+  const createdObservers = [];
+  class FakeMO {
+    constructor(cb) {
+      this.cb = cb;
+      this.target = null;
+      this.disconnected = false;
+      createdObservers.push(this);
+    }
+    observe(target) {
+      this.target = target;
+      this.disconnected = false;
+    }
+    disconnect() {
+      this.disconnected = true;
+    }
+    emit(records) {
+      if (!this.disconnected) this.cb(records);
+    }
+  }
+
+  const makeItem = (id) => ({
+    nodeType: 1,
+    id,
+    isConnected: true,
+    matches: (s) => s === ".webcast-chatroom___item",
+    closest: () => null,
+    querySelectorAll: () => [],
+  });
+
+  const oldItem1 = makeItem("old-1");
+  const oldItem2 = makeItem("old-2");
+  const newItem1 = makeItem("new-1");
+  const newItem2 = makeItem("new-2");
+  const newItem3 = makeItem("new-3");
+
+  let listQsaCalls = 0;
+  let itemsBoxQsaCalls = 0;
+  const list0 = {
+    nodeType: 1,
+    id: "list0",
+    isConnected: true,
+    matches: () => false,
+    closest: () => null,
+    querySelectorAll: (s) => {
+      listQsaCalls += 1;
+      return s === ".webcast-chatroom___item" ? [oldItem1, oldItem2, newItem1] : [];
+    },
+  };
+  const itemsBox = {
+    nodeType: 1,
+    id: "items-box",
+    isConnected: true,
+    matches: () => false,
+    closest: () => null,
+    querySelectorAll: (s) => {
+      itemsBoxQsaCalls += 1;
+      return s === ".webcast-chatroom___item" ? [oldItem1, oldItem2, newItem1] : [];
+    },
+  };
+  const addedWrapper = {
+    nodeType: 1,
+    id: "wrapper",
+    isConnected: true,
+    matches: () => false,
+    closest: () => null,
+    querySelectorAll: (s) => (s === ".webcast-chatroom___item" ? [newItem2, newItem3] : []),
+  };
+  const oldItem1Inner = {
+    nodeType: 1,
+    id: "old-1-inner",
+    isConnected: true,
+    matches: () => false,
+    closest: (s) => (s === ".webcast-chatroom___item" ? oldItem1 : null),
+    querySelectorAll: () => [],
+  };
+  const badgeSpan = {
+    nodeType: 1,
+    id: "badge",
+    isConnected: true,
+    matches: () => false,
+    closest: (s) => (s === ".webcast-chatroom___item" ? oldItem1 : null),
+    querySelectorAll: () => [],
+  };
+  const oldItem2Inner = {
+    nodeType: 1,
+    id: "old-2-inner",
+    isConnected: true,
+    matches: () => false,
+    closest: (s) => (s === ".webcast-chatroom___item" ? oldItem2 : null),
+    querySelectorAll: () => [],
+  };
+  const nestedText = { nodeType: 3, parentElement: oldItem2Inner };
+  const directText = { nodeType: 3, parentElement: oldItem2 };
+  const strayText = { nodeType: 3, parentElement: itemsBox };
+
+  const fakeDoc = {
+    querySelector: (s) => (s === ".webcast-chatroom___list" ? list0 : null),
+    querySelectorAll: (s) => (s === ".webcast-chatroom___list" ? [list0] : []),
+  };
+
+  const obs = createChatObserver({
+    doc: fakeDoc,
+    MutationObserverCtor: FakeMO,
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+  });
+
+  const dispatches = [];
+  const unsub = obs.subscribe({
+    id: "sub",
+    isActive: () => true,
+    onItems: (items) => dispatches.push(Array.from(items).map((n) => n.id)),
+  });
+
+  assert.equal(createdObservers.length, 1);
+  const mo = createdObservers[0];
+
+  // 1. 主列表父容器新增 1 条节点：只派发新增条目，绝不对 list0 调用 querySelectorAll 扫兄弟旧条目
+  mo.emit([{ type: "childList", target: list0, addedNodes: [newItem1], removedNodes: [] }]);
+  assert.deepEqual(dispatches, [["new-1"]]);
+  assert.equal(listQsaCalls, 0);
+
+  // 2. items 父容器新增包裹多个新条目的容器：仅向下收集新增子树，绝不扫 itemsBox 旧兄弟
+  mo.emit([{ type: "childList", target: itemsBox, addedNodes: [addedWrapper], removedNodes: [] }]);
+  assert.deepEqual(dispatches, [["new-1"], ["new-2", "new-3"]]);
+  assert.equal(itemsBoxQsaCalls, 0);
+
+  // 3. 父容器仅删除节点（addedNodes 为空）：派发次数为 0，batchCount 不增长
+  const batchesBeforeRemove = obs.getStats().batchCount;
+  mo.emit([
+    { type: "childList", target: list0, addedNodes: [], removedNodes: [oldItem1] },
+    { type: "childList", target: itemsBox, addedNodes: [], removedNodes: [oldItem2] },
+  ]);
+  assert.equal(dispatches.length, 2);
+  assert.equal(obs.getStats().batchCount, batchesBeforeRemove);
+  assert.equal(listQsaCalls, 0);
+  assert.equal(itemsBoxQsaCalls, 0);
+
+  // 4. item 内部子节点新增/删除：仅派发该单条 item
+  mo.emit([{ type: "childList", target: oldItem1, addedNodes: [badgeSpan], removedNodes: [] }]);
+  mo.emit([{ type: "childList", target: oldItem1Inner, addedNodes: [], removedNodes: [badgeSpan] }]);
+  assert.deepEqual(dispatches.slice(2), [["old-1"], ["old-1"]]);
+
+  // 5. item 内部 characterData（嵌套元素下与直接挂在 item 下）：仅派发该单条 item
+  mo.emit([{ type: "characterData", target: nestedText }]);
+  mo.emit([{ type: "characterData", target: directText }]);
+  assert.deepEqual(dispatches.slice(4), [["old-2"], ["old-2"]]);
+
+  // 6. 非 item 容器下的游离文本 characterData：0 派发且不触发父容器 querySelectorAll
+  mo.emit([{ type: "characterData", target: strayText }]);
+  assert.equal(dispatches.length, 6);
+  assert.equal(itemsBoxQsaCalls, 0);
+
+  // 7. 直接校验导出辅助函数语义：collectChatItemsFromNode 默认收集子树，collectEnclosingChatItem 永不扫后代
+  const fromSubtree = new Set();
+  collectChatItemsFromNode(addedWrapper, fromSubtree);
+  assert.deepEqual(
+    Array.from(fromSubtree).map((n) => n.id),
+    ["new-2", "new-3"]
+  );
+  const enclosingOnly = new Set();
+  collectEnclosingChatItem(itemsBox, enclosingOnly);
+  assert.equal(enclosingOnly.size, 0);
+  assert.equal(itemsBoxQsaCalls, 0);
+
+  unsub();
+  obs.destroy();
+});
+
+test("chatObserver: includeSecondaryLists 动态谓词函数（false 不挂、true->false 经 refresh 断开、异常兜底与全退订清理）", () => {
+  const createdObservers = [];
+  class FakeMO {
+    constructor(cb) {
+      this.cb = cb;
+      this.target = null;
+      this.disconnected = false;
+      createdObservers.push(this);
+    }
+    observe(target) {
+      this.target = target;
+      this.disconnected = false;
+    }
+    disconnect() {
+      this.disconnected = true;
+    }
+    emit(records) {
+      if (!this.disconnected) this.cb(records);
+    }
+  }
+
+  const makeItem = (id) => ({
+    nodeType: 1,
+    id,
+    isConnected: true,
+    matches: (s) => s === ".webcast-chatroom___item",
+    closest: () => null,
+    querySelectorAll: () => [],
+  });
+  const secInit = makeItem("sec-init");
+  const secDyn = makeItem("sec-dyn");
+  const primItem = makeItem("prim-1");
+
+  const list0 = { nodeType: 1, id: "list0", isConnected: true, querySelectorAll: () => [] };
+  const list1 = {
+    nodeType: 1,
+    id: "list1",
+    isConnected: true,
+    querySelectorAll: (s) => (s === ".webcast-chatroom___item" ? [secInit] : []),
+  };
+  const fakeDoc = {
+    querySelector: (s) => (s === ".webcast-chatroom___list" ? list0 : null),
+    querySelectorAll: (s) => (s === ".webcast-chatroom___list" ? [list0, list1] : []),
+  };
+
+  let clearedCount = 0;
+  const obs = createChatObserver({
+    doc: fakeDoc,
+    MutationObserverCtor: FakeMO,
+    setIntervalFn: () => 99,
+    clearIntervalFn: () => {
+      clearedCount += 1;
+    },
+  });
+
+  let wantSecondary = false;
+  const dynGot = [];
+  const brokenGot = [];
+
+  const unsubDyn = obs.subscribe({
+    id: "dyn-sub",
+    isActive: () => true,
+    includeSecondaryLists: () => wantSecondary,
+    onItems: (items, src) => dynGot.push({ src: src?.id, ids: Array.from(items).map((n) => n.id) }),
+  });
+  const unsubBroken = obs.subscribe({
+    id: "broken-sub",
+    isActive: () => true,
+    includeSecondaryLists: () => {
+      throw new Error("predicate boom");
+    },
+    onItems: (items, src) => brokenGot.push({ src: src?.id, ids: Array.from(items).map((n) => n.id) }),
+  });
+
+  // 1. 谓词返回 false（以及抛错兜底为 false）：仅挂主列表 observer，不挂次级 observer
+  assert.equal(obs.getStats().observing, true);
+  assert.equal(obs.getStats().secondaryObserverCount, 0);
+  assert.equal(createdObservers.length, 1);
+  assert.equal(createdObservers[0].target, list0);
+
+  // 主列表仍正常分发给两个订阅者
+  createdObservers[0].emit([{ type: "childList", target: list0, addedNodes: [primItem] }]);
+  assert.deepEqual(dynGot, [{ src: "list0", ids: ["prim-1"] }]);
+  assert.deepEqual(brokenGot, [{ src: "list0", ids: ["prim-1"] }]);
+
+  // 2. false -> true + refresh：自动挂载 list #1 并仅补发给 dyn-sub
+  wantSecondary = true;
+  obs.refresh();
+  assert.equal(obs.getStats().secondaryObserverCount, 1);
+  assert.equal(createdObservers.length, 2);
+  assert.equal(createdObservers[1].target, list1);
+  assert.deepEqual(dynGot[1], { src: "list1", ids: ["sec-init"] });
+  assert.equal(brokenGot.length, 1);
+
+  // list #1 动态新增：仅派发新增条目给 dyn-sub
+  createdObservers[1].emit([{ type: "childList", target: list1, addedNodes: [secDyn] }]);
+  assert.deepEqual(dynGot[2], { src: "list1", ids: ["sec-dyn"] });
+  assert.equal(brokenGot.length, 1);
+
+  // 3. true -> false + refresh：次级 observer 自动断开，主列表保持观察
+  wantSecondary = false;
+  obs.refresh();
+  assert.equal(createdObservers[1].disconnected, true);
+  assert.equal(obs.getStats().secondaryObserverCount, 0);
+  assert.equal(obs.getStats().observing, true);
+  assert.equal(createdObservers[0].disconnected, false);
+
+  // 4. 再次开启后若谓词翻回 false 但尚未 refresh，次级变更到达也会立即自断且 0 派发
+  wantSecondary = true;
+  obs.refresh();
+  assert.equal(obs.getStats().secondaryObserverCount, 1);
+  assert.equal(createdObservers.length, 3);
+  const countBeforeFlip = dynGot.length;
+  wantSecondary = false;
+  createdObservers[2].emit([{ type: "childList", target: list1, addedNodes: [secDyn] }]);
+  assert.equal(createdObservers[2].disconnected, true);
+  assert.equal(obs.getStats().secondaryObserverCount, 0);
+  assert.equal(dynGot.length, countBeforeFlip);
+
+  // 5. 全员退订后彻底清理 poller、主/次级 observer 与 listEl 缓存
+  wantSecondary = true;
+  obs.refresh();
+  assert.equal(obs.getStats().secondaryObserverCount, 1);
+  unsubDyn();
+  unsubBroken();
+  assert.equal(createdObservers[3].disconnected, true);
+  assert.equal(createdObservers[0].disconnected, true);
+  assert.equal(obs.getStats().secondaryObserverCount, 0);
+  assert.equal(obs.getStats().observing, false);
+  assert.equal(obs.getStats().polling, false);
+  assert.equal(obs.getListElement(), null);
+  assert.equal(clearedCount, 1);
+
   obs.destroy();
 });

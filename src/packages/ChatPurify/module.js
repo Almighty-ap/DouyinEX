@@ -27,6 +27,11 @@ function renderChatPurifyPanel(container, ctx = {}) {
       desc: "隐藏「点赞了直播间」「分享了直播间」「关注了主播」等系统提示行",
       key: "chatHideLikeShare",
     }),
+    ui.createSwitchRow({
+      label: "屏蔽加分 / 亲密度里程流水",
+      desc: "隐藏「为主播加了 XX分」「解锁新里程：总亲密度达 XXXX」等互动提示行",
+      key: "chatHideScoreIntimacy",
+    }),
     ui.createSelectRow({
       label: "隐藏行占位模式",
       desc: "高流速直播间切换为占位隐藏可保持行高，减少虚拟列表滚动抖动",
@@ -50,6 +55,7 @@ export default defineModule({
     chatExpandHeight: { type: "boolean", default: false },
     chatHideBottomEntryBar: { type: "boolean", default: false },
     chatHideLikeShare: { type: "boolean", default: false },
+    chatHideScoreIntimacy: { type: "boolean", default: false },
     chatSafeHideMode: {
       type: "enum",
       enum: [...SAFE_HIDE_MODES],

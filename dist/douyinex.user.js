@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DouyinEX-抖音直播间增强插件
 // @namespace    https://github.com/Almighty-ap/DouyinEX
-// @version      0.2.3
+// @version      0.2.4
 // @description  抖音直播间增强：直播流解析与PotPlayer/FFmpeg外置播放、自动偏好画质、网页/完全全屏与分级净化、画面比例滤镜/镜像旋转缩放、倍速回看与同步追帧、音量增强与EQ、截图录屏、纯音频线路、滚轮调音量、悬浮弹幕接管/样式/聚合/小尾巴/屏蔽、公屏净化与黑名单、收藏/历史/多预设循环发送、自动抢免费福袋、后台保活、禁下播跳房、自定义快捷键与配置备份
 // @author       DouyinEX
 // @license      MIT
@@ -10648,33 +10648,33 @@
   function getDefaultMutationObserver() {
     return typeof MutationObserver === "function" ? MutationObserver : null;
   }
-  function collectChatItemsFromNode(node, outSet, itemSelector = DEFAULT_CHAT_ITEM_SELECTOR) {
+  function collectEnclosingChatItem(node, outSet, itemSelector = DEFAULT_CHAT_ITEM_SELECTOR) {
     if (!node || !outSet) return;
-    if (isDomElement(node)) {
-      try {
-        if (typeof node.matches === "function" && node.matches(itemSelector)) {
-          outSet.add(node);
-        }
-      } catch {
+    const targetEl = isDomElement(node) ? node : isDomElement(node.parentElement) ? node.parentElement : isDomElement(node.parentNode) ? node.parentNode : null;
+    if (!targetEl) return;
+    try {
+      if (typeof targetEl.matches === "function" && targetEl.matches(itemSelector)) {
+        outSet.add(targetEl);
       }
-      try {
-        const ancestor = typeof node.closest === "function" ? node.closest(itemSelector) : null;
-        if (isDomElement(ancestor)) outSet.add(ancestor);
-      } catch {
-      }
-      try {
-        node.querySelectorAll?.(itemSelector).forEach((el2) => {
-          if (isDomElement(el2)) outSet.add(el2);
-        });
-      } catch {
-      }
-      return;
+    } catch {
     }
-    const parent = node.parentElement;
-    if (isDomElement(parent)) {
+    try {
+      const ancestor = typeof targetEl.closest === "function" ? targetEl.closest(itemSelector) : null;
+      if (isDomElement(ancestor)) outSet.add(ancestor);
+    } catch {
+    }
+  }
+  function collectChatItemsFromNode(node, outSet, itemSelector = DEFAULT_CHAT_ITEM_SELECTOR, { includeDescendants = true } = {}) {
+    if (!node || !outSet) return;
+    collectEnclosingChatItem(node, outSet, itemSelector);
+    if (includeDescendants && isDomElement(node)) {
       try {
-        const ancestor = typeof parent.closest === "function" ? parent.closest(itemSelector) : null;
-        if (isDomElement(ancestor)) outSet.add(ancestor);
+        const found = node.querySelectorAll?.(itemSelector);
+        if (found) {
+          for (let i = 0; i < found.length; i += 1) {
+            if (isDomElement(found[i])) outSet.add(found[i]);
+          }
+        }
       } catch {
       }
     }
@@ -10713,6 +10713,17 @@
         return false;
       }
     }
+    function safeIncludeSecondary(sub) {
+      if (!sub || sub.signal?.aborted) return false;
+      if (typeof sub.includeSecondaryLists === "function") {
+        try {
+          return !!sub.includeSecondaryLists();
+        } catch {
+          return false;
+        }
+      }
+      return !!sub.includeSecondaryLists;
+    }
     function countActiveSubscribers() {
       let count = 0;
       for (const sub of subscribers.values()) {
@@ -10723,7 +10734,7 @@
     function countActiveSecondarySubscribers() {
       let count = 0;
       for (const sub of subscribers.values()) {
-        if (sub.includeSecondaryLists && safeIsActive(sub)) count += 1;
+        if (safeIsActive(sub) && safeIncludeSecondary(sub)) count += 1;
       }
       return count;
     }
@@ -10783,7 +10794,7 @@
       batchCount += 1;
       for (const sub of Array.from(subscribers.values())) {
         if (!safeIsActive(sub) || typeof sub.onItems !== "function") continue;
-        if (secondaryOnly && !sub.includeSecondaryLists) continue;
+        if (secondaryOnly && !safeIncludeSecondary(sub)) continue;
         try {
           sub.onItems(touched, sourceList);
         } catch {
@@ -10806,13 +10817,13 @@
       for (const m of mutations || []) {
         if (!m) continue;
         if (m.type === "characterData") {
-          collectChatItemsFromNode(m.target, touched, itemSelector);
+          collectEnclosingChatItem(m.target, touched, itemSelector);
         } else if (m.type === "childList") {
           const added = m.addedNodes || [];
           for (let i = 0; i < added.length; i += 1) {
             collectChatItemsFromNode(added[i], touched, itemSelector);
           }
-          collectChatItemsFromNode(m.target, touched, itemSelector);
+          collectEnclosingChatItem(m.target, touched, itemSelector);
         }
       }
       dispatchItems(touched, sourceList, { secondaryOnly: isSecondary });
@@ -10930,6 +10941,7 @@
       if (!needPoll) {
         stopPoller();
         disconnectObserver();
+        disconnectAllSecondaryObservers();
         return;
       }
       if (pollTimer === null && pollMs > 0 && typeof setIntervalFn === "function") {
@@ -10962,13 +10974,16 @@
         }
         syncObserverAttachment();
         syncPoller();
+        if (subscribers.size === 0 && listListeners.size === 0) {
+          listEl = null;
+        }
       };
       const entry = {
         id,
         isActive: typeof sub.isActive === "function" ? sub.isActive : () => true,
         onItems: typeof sub.onItems === "function" ? sub.onItems : null,
         onListChange: typeof sub.onListChange === "function" ? sub.onListChange : null,
-        includeSecondaryLists: !!sub.includeSecondaryLists,
+        includeSecondaryLists: typeof sub.includeSecondaryLists === "function" ? sub.includeSecondaryLists : !!sub.includeSecondaryLists,
         signal: sub.signal || null,
         unsub
       };
@@ -10995,6 +11010,9 @@
         signal?.removeEventListener?.("abort", unsub);
         listListeners.delete(cb);
         syncPoller();
+        if (subscribers.size === 0 && listListeners.size === 0) {
+          listEl = null;
+        }
       };
       listListeners.add(cb);
       signal?.addEventListener?.("abort", unsub, { once: true });
@@ -11071,15 +11089,197 @@
   }
   function createRepeatFilter(windowMs = 1e4, max = 200) {
     const seen = /* @__PURE__ */ new Map();
-    return function isRepeat(text, now = Date.now()) {
+    const limit = Number.isFinite(max) && max > 0 ? Math.floor(max) : 200;
+    function isRepeat(text, now = Date.now()) {
+      const key = String(text == null ? "" : text).trim();
+      if (!key) return false;
       for (const [k, t] of seen) {
         if (now - t > windowMs) seen.delete(k);
       }
-      if (seen.size > max) seen.clear();
-      const hit = seen.has(text);
-      seen.set(text, now);
+      const hit = seen.has(key);
+      if (hit) seen.delete(key);
+      seen.set(key, now);
+      while (seen.size > limit) {
+        const oldest = seen.keys().next().value;
+        seen.delete(oldest);
+      }
       return hit;
+    }
+    isRepeat.reset = () => {
+      seen.clear();
     };
+    return isRepeat;
+  }
+  function hasWhitespacePrefixBefore(full, suffix) {
+    if (!full || !suffix || full.length <= suffix.length) return false;
+    if (!full.endsWith(suffix)) return false;
+    return /\s/.test(full[full.length - suffix.length - 1]);
+  }
+  function isCompletedOwnerLine(full, contentKey) {
+    if (!full || !contentKey || full === contentKey) return false;
+    const m = full.match(/^[^：:]+[：:]\s*(?:\0)?(.+)$/);
+    return !!m && m[1].trim() === contentKey;
+  }
+  function isSameMessageLine(prevKey, nextKey, contentKey = "") {
+    if (!prevKey || !nextKey) return false;
+    if (prevKey === nextKey) return true;
+    if (hasWhitespacePrefixBefore(nextKey, prevKey)) return true;
+    if (hasWhitespacePrefixBefore(prevKey, nextKey)) return true;
+    if (contentKey && prevKey === contentKey && isCompletedOwnerLine(nextKey, contentKey)) {
+      return true;
+    }
+    return false;
+  }
+  function createDomRepeatTracker({
+    windowMs = 1e4,
+    max = 400,
+    getOwnerKey = null,
+    getNow = () => Date.now()
+  } = {}) {
+    const seenLimit = Number.isFinite(max) && max > 0 ? Math.floor(max) : 400;
+    const msgIdLimit = seenLimit * 2;
+    const seen = /* @__PURE__ */ new Map();
+    const msgIdState = /* @__PURE__ */ new Map();
+    let itemState = /* @__PURE__ */ new WeakMap();
+    function rememberMsgId(msgId, blocked) {
+      if (!msgId || msgIdState.has(msgId)) return;
+      msgIdState.set(msgId, blocked);
+      while (msgIdState.size > msgIdLimit) {
+        msgIdState.delete(msgIdState.keys().next().value);
+      }
+    }
+    function recordDecision(item, canTrackEl, contentKey, lineKey, normMsgId, blocked) {
+      if (canTrackEl) {
+        itemState.set(item, {
+          content: contentKey,
+          ownerKey: lineKey,
+          msgId: normMsgId,
+          blocked
+        });
+      }
+      if (normMsgId) rememberMsgId(normMsgId, blocked);
+    }
+    function pruneSeen(now) {
+      for (const [k, entry] of seen) {
+        if (now - entry.ts > windowMs) seen.delete(k);
+      }
+      while (seen.size > seenLimit) {
+        seen.delete(seen.keys().next().value);
+      }
+    }
+    function isOwnerStillHolding(entry, currentItem, contentKey) {
+      const ownerEl = entry.ownerEl;
+      if (!ownerEl || ownerEl === currentItem) return false;
+      if (ownerEl.isConnected === false) return false;
+      if (typeof getOwnerKey !== "function") return true;
+      let liveKey = "";
+      try {
+        liveKey = String(getOwnerKey(ownerEl) ?? "").trim();
+      } catch {
+        return false;
+      }
+      if (!liveKey) return false;
+      return isSameMessageLine(entry.ownerKey, liveKey, contentKey);
+    }
+    function forgetItem(item) {
+      if (item && (typeof item === "object" || typeof item === "function")) {
+        itemState.delete(item);
+      }
+    }
+    function shouldBlock(item, { content, ownerKey, msgId = "", now = getNow() } = {}) {
+      const contentKey = String(content == null ? "" : content).trim();
+      const canTrackEl = !!item && (typeof item === "object" || typeof item === "function");
+      if (!contentKey) {
+        if (canTrackEl) itemState.delete(item);
+        return false;
+      }
+      const lineKey = String(ownerKey == null ? contentKey : ownerKey).trim() || contentKey;
+      const normMsgId = String(msgId == null ? "" : msgId).trim();
+      if (normMsgId && msgIdState.has(normMsgId)) {
+        const blocked = msgIdState.get(normMsgId);
+        if (!blocked) {
+          const entry2 = seen.get(contentKey);
+          if (entry2 && entry2.ownerMsgId === normMsgId) {
+            if (canTrackEl) entry2.ownerEl = item;
+            entry2.ownerKey = lineKey;
+          }
+        }
+        if (canTrackEl) {
+          itemState.set(item, {
+            content: contentKey,
+            ownerKey: lineKey,
+            msgId: normMsgId,
+            blocked
+          });
+        }
+        return blocked;
+      }
+      if (canTrackEl) {
+        const prev = itemState.get(item);
+        if (prev && prev.content === contentKey && !(prev.msgId && normMsgId && prev.msgId !== normMsgId) && isSameMessageLine(prev.ownerKey, lineKey, contentKey)) {
+          if (!prev.blocked) {
+            const entry2 = seen.get(contentKey);
+            if (entry2 && entry2.ownerEl === item) {
+              entry2.ownerKey = lineKey;
+              if (normMsgId && !entry2.ownerMsgId) entry2.ownerMsgId = normMsgId;
+            }
+          }
+          const effectiveMsgId = normMsgId || prev.msgId;
+          itemState.set(item, {
+            content: contentKey,
+            ownerKey: lineKey,
+            msgId: effectiveMsgId,
+            blocked: prev.blocked
+          });
+          if (normMsgId) rememberMsgId(normMsgId, prev.blocked);
+          return prev.blocked;
+        }
+      }
+      pruneSeen(now);
+      const entry = seen.get(contentKey);
+      if (!entry) {
+        seen.set(contentKey, {
+          ts: now,
+          ownerEl: canTrackEl ? item : null,
+          ownerKey: lineKey,
+          ownerMsgId: normMsgId
+        });
+        while (seen.size > seenLimit) {
+          seen.delete(seen.keys().next().value);
+        }
+        recordDecision(item, canTrackEl, contentKey, lineKey, normMsgId, false);
+        return false;
+      }
+      if (entry.ownerMsgId && normMsgId) {
+        if (entry.ownerMsgId === normMsgId) {
+          if (canTrackEl) entry.ownerEl = item;
+          entry.ownerKey = lineKey;
+          recordDecision(item, canTrackEl, contentKey, lineKey, normMsgId, false);
+          return false;
+        }
+        recordDecision(item, canTrackEl, contentKey, lineKey, normMsgId, true);
+        return true;
+      }
+      if (!isSameMessageLine(entry.ownerKey, lineKey, contentKey)) {
+        recordDecision(item, canTrackEl, contentKey, lineKey, normMsgId, true);
+        return true;
+      }
+      if (isOwnerStillHolding(entry, item, contentKey)) {
+        recordDecision(item, canTrackEl, contentKey, lineKey, normMsgId, true);
+        return true;
+      }
+      if (canTrackEl) entry.ownerEl = item;
+      entry.ownerKey = lineKey;
+      if (normMsgId && !entry.ownerMsgId) entry.ownerMsgId = normMsgId;
+      recordDecision(item, canTrackEl, contentKey, lineKey, normMsgId, false);
+      return false;
+    }
+    function reset() {
+      seen.clear();
+      msgIdState.clear();
+      itemState = /* @__PURE__ */ new WeakMap();
+    }
+    return { shouldBlock, forgetItem, reset };
   }
 
   // src/lib/chatFilterPro.js
@@ -11099,6 +11299,9 @@
   var LIKE_SUFFIX_RE = /(?:为主播点赞了|给主播点赞了|给主播点了赞|点赞了直播间|点赞了)$/;
   var SHARE_SUFFIX_RE = /(?:分享|推荐)了(?:直播间|本场直播|这场直播|直播)$/;
   var FOLLOW_SUFFIX_RE = /(?:关注了主播|关注了直播间|关注了TA|关注了ta)$/;
+  var SCORE_SUFFIX_RE = /(?:为|给)主播(?:增加|贡献|加)了\s*\d+(?:,\d{3})*(?:\.\d+)?\s*[万wW]?\s*分[！!。.\s]*$/;
+  var INTIMACY_MILESTONE_RE = /解锁新里程\s*[：:]\s*[^，,。！？!?]{0,24}亲密度[^，,。！？!?]{0,16}\d+(?:,\d{3})*(?:\.\d+)?\s*[万wW]?\s*[分级]?[！!。.\s]*$/;
+  var INTIMACY_GAIN_SUFFIX_RE = /(?:总)?亲密度\s*(?:达到|达|提升至|升至|涨至|突破|增加|加|\+)\s*\d+(?:,\d{3})*(?:\.\d+)?\s*[万wW]?\s*[分级]?[！!。.\s]*$/;
   function cleanInvisible(str) {
     return String(str == null ? "" : str).replace(INVISIBLE_CHARS_RE, "");
   }
@@ -11186,6 +11389,18 @@
   function isLikeShareFollowSpam(rawText, opts = {}) {
     return detectSystemSpamKind(rawText, opts) !== null;
   }
+  function detectScoreIntimacyKind(rawText, { hasChatContentNode = false } = {}) {
+    if (hasChatContentNode) return null;
+    const raw = normalizeChatText(rawText);
+    if (!raw) return null;
+    if (SCORE_SUFFIX_RE.test(raw)) return "score";
+    if (INTIMACY_MILESTONE_RE.test(raw)) return "intimacy";
+    if (INTIMACY_GAIN_SUFFIX_RE.test(raw)) return "intimacy";
+    return null;
+  }
+  function isScoreOrIntimacySpam(rawText, opts = {}) {
+    return detectScoreIntimacyKind(rawText, opts) !== null;
+  }
   function isEnterRowText(rawText, { hasChatContentNode = false } = {}) {
     if (hasChatContentNode) return false;
     const raw = normalizeChatText(rawText);
@@ -11209,6 +11424,7 @@
     if (!raw) return false;
     if (isEnterRowText(raw)) return false;
     if (isLikeShareFollowSpam(raw, { hasChatContentNode })) return false;
+    if (isScoreOrIntimacySpam(raw, { hasChatContentNode })) return false;
     if (isGiftRowText(raw, { hasChatContentNode })) return false;
     const content = extractMessageContent(raw);
     return content.length > 0;
@@ -11634,15 +11850,15 @@
 
 #RightBackgroundLayout .webcast-chatroom,
 #chatroom .webcast-chatroom,
-#RightBackgroundLayout .webcast-chatroom > :has(.webcast-chatroom___list):not(.webcast-chatroom___input-container),
-#chatroom .webcast-chatroom > :has(.webcast-chatroom___list):not(.webcast-chatroom___input-container) {
+#RightBackgroundLayout .webcast-chatroom :has(.webcast-chatroom___list):not(.webcast-chatroom___input-container):not(.webcast-chatroom___list),
+#chatroom .webcast-chatroom :has(.webcast-chatroom___list):not(.webcast-chatroom___input-container):not(.webcast-chatroom___list) {
   flex: 1 1 0% !important;
   min-height: 0 !important;
   max-height: none !important;
 }
 
-#RightBackgroundLayout .webcast-chatroom___list:first-of-type,
-#chatroom .webcast-chatroom___list:first-of-type {
+#RightBackgroundLayout .webcast-chatroom___list:not([data-dyex-bottom-entry="1"]):not(.webcast-chatroom___list ~ .webcast-chatroom___list),
+#chatroom .webcast-chatroom___list:not([data-dyex-bottom-entry="1"]):not(.webcast-chatroom___list ~ .webcast-chatroom___list) {
   flex: 1 1 0% !important;
   min-height: 0 !important;
   max-height: none !important;
@@ -11654,6 +11870,38 @@
 .webcast-chatroom___enter-done,
 .webcast-chatroom___list ~ .webcast-chatroom___list,
 .webcast-chatroom___list[data-dyex-bottom-entry="1"] {
+  display: none !important;
+}`;
+  }
+  function buildVirtualSafeCollapseCss(attrName, comment = "") {
+    const attr = String(attrName || "").trim();
+    if (!attr) return "";
+    const cleanComment = String(comment || "").replace(/\*\//g, "* /").trim();
+    const header = cleanComment ? `/* ${cleanComment} */
+` : "";
+    const gate = ':root:not([data-dyex-safe-hide="visibility"])';
+    return `${header}${gate} .webcast-chatroom___item[${attr}="1"] {
+  height: 1px !important;
+  min-height: 0 !important;
+  max-height: 1px !important;
+  box-sizing: border-box !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  border: 0 !important;
+  overflow: hidden !important;
+  line-height: 0 !important;
+  font-size: 0 !important;
+  opacity: 0 !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+  user-select: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+${gate} .webcast-chatroom___bottom-message .webcast-chatroom___item[${attr}="1"],
+${gate} .webcast-chatroom___item.webcast-chatroom___bottom_message[${attr}="1"],
+${gate} .webcast-chatroom___list ~ .webcast-chatroom___list .webcast-chatroom___item[${attr}="1"] {
   display: none !important;
 }`;
   }
@@ -11669,23 +11917,26 @@
 }`;
     }
     if (!includeSpamRule) return "";
-    return `/* F051: \u70B9\u8D5E/\u5206\u4EAB/\u5173\u6CE8\u6D41\u6C34\u6298\u53E0\u9690\u85CF\uFF08\u7EDD\u4E0D\u8C03\u7528 .remove()\uFF09 */
-:root:not([data-dyex-safe-hide="visibility"]) .webcast-chatroom___item[data-dyex-purify-spam="1"] {
-  display: none !important;
-}`;
+    return buildVirtualSafeCollapseCss(
+      "data-dyex-purify-spam",
+      "F051: \u70B9\u8D5E/\u5206\u4EAB/\u5173\u6CE8\u53CA\u52A0\u5206/\u4EB2\u5BC6\u5EA6\u6D41\u6C34\u865A\u62DF\u5217\u8868\u5B89\u5168\u6298\u53E0\u9690\u85CF\uFF08\u7EDD\u4E0D\u8C03\u7528 .remove()\uFF09"
+    );
   }
   function buildChatPurifyCss({
     chatStripBadges = false,
     chatExpandHeight = false,
     chatHideBottomEntryBar = false,
     chatHideLikeShare = false,
+    chatHideScoreIntimacy = false,
     chatSafeHideMode = "collapse"
   } = {}) {
     const parts = [];
     if (chatStripBadges) parts.push(buildStripBadgesCss());
     if (chatExpandHeight) parts.push(buildExpandChatHeightCss());
     if (chatHideBottomEntryBar) parts.push(buildHideBottomEntryBarCss());
-    const hideCss = buildSafeHideModeCss(chatSafeHideMode, { includeSpamRule: !!chatHideLikeShare });
+    const hideCss = buildSafeHideModeCss(chatSafeHideMode, {
+      includeSpamRule: !!(chatHideLikeShare || chatHideScoreIntimacy)
+    });
     if (hideCss) parts.push(hideCss);
     return parts.join("\n\n");
   }
@@ -11698,7 +11949,10 @@
   var BTN_ATTR = "data-dyex-btn";
   var HIDDEN_ATTR = "data-dyex-hidden";
   var SHIELD_STYLE_ID = "dyex-chat-shield-hide";
-  var SHIELD_HIDE_CSS = `:root:not([data-dyex-safe-hide="visibility"]) .webcast-chatroom___item[${HIDDEN_ATTR}="1"] { display: none !important; }`;
+  var SHIELD_HIDE_CSS = buildVirtualSafeCollapseCss(
+    HIDDEN_ATTR,
+    "\u516C\u5C4F\u5C4F\u853D\u865A\u62DF\u5217\u8868\u5B89\u5168\u6298\u53E0\u9690\u85CF\uFF08\u517C\u5BB9 ResizeObserver \u4E0E visibility \u5360\u4F4D\u6A21\u5F0F\uFF09"
+  );
   var ENTER_BANNER_ROOTS = ["#chatroom", "#RightBackgroundLayout"];
   var ENTER_BANNER_TOKENS = ["enter_honor_level", "webcast/enter_"];
   var ENTER_BANNER_GUARD = ':not(.webcast-chatroom):not(.webcast-chatroom *):not(:has([data-e2e="live-room-audience"])):not(:has(.webcast-chatroom)):not(:has(.webcast-chatroom___list)):not(:has(.webcast-chatroom___input-container))';
@@ -11752,6 +12006,226 @@
     const m = String(text || "").match(/^[^：:]{1,40}[：:]\s*(.+)$/);
     return m ? m[1] : String(text || "");
   }
+  var EMPTY_CONTENT_COLON_RE = /^[^：:]+[：:]\s*$/;
+  var LEAF_USER_COLON_RE = /^([^：:]{1,48})[：:]$/;
+  var LEAF_USER_LINE_RE = /^([^：:]{1,48})[：:]\s*(.+)$/;
+  var LINE_COLON_PREFIX_RE = /^([^：:]+[：:]\s*)(.*)$/;
+  var MSG_ID_ATTRS = ["data-msg-id", "data-message-id", "data-id"];
+  function isNodeElement(node) {
+    return !!node && typeof node === "object" && node.nodeType === 1;
+  }
+  function isBtnNode(node) {
+    if (!isNodeElement(node)) return false;
+    if (typeof node.hasAttribute === "function" && node.hasAttribute(BTN_ATTR)) return true;
+    if (typeof node.closest === "function") {
+      try {
+        if (node.closest(`[${BTN_ATTR}]`)) return true;
+      } catch {
+      }
+    }
+    return false;
+  }
+  function isInsideSubtree(ancestor, node) {
+    if (!ancestor || !node) return false;
+    if (ancestor === node) return true;
+    if (typeof ancestor.contains === "function") {
+      try {
+        return !!ancestor.contains(node);
+      } catch {
+      }
+    }
+    let cur = node.parentNode || node.parentElement;
+    for (let i = 0; i < 16 && cur; i += 1) {
+      if (cur === ancestor) return true;
+      cur = cur.parentNode || cur.parentElement;
+    }
+    return false;
+  }
+  function hasElementChildren(el2) {
+    if (!isNodeElement(el2)) return false;
+    if (el2.children && el2.children.length > 0) return true;
+    const kids = el2.childNodes;
+    if (kids && kids.length) {
+      for (let i = 0; i < kids.length; i += 1) {
+        if (isNodeElement(kids[i])) return true;
+      }
+    }
+    return false;
+  }
+  function readLeafText(el2) {
+    if (!isNodeElement(el2)) return "";
+    if (typeof el2.textContent === "string" && el2.textContent) {
+      return normalizeChatText(el2.textContent);
+    }
+    const kids = el2.childNodes;
+    if (!kids || !kids.length) return "";
+    let out = "";
+    for (let i = 0; i < kids.length; i += 1) {
+      if (kids[i]?.nodeType === 3) out += String(kids[i].nodeValue || "");
+    }
+    return normalizeChatText(out);
+  }
+  function findDomUsername(item, contentEl, content = "") {
+    if (!isNodeElement(item)) return "";
+    const leafSpans = [];
+    const collectFromTree = (node, depth) => {
+      if (!isNodeElement(node)) return;
+      if (depth > 0) {
+        if (contentEl && node === contentEl) return;
+        if (typeof node.hasAttribute === "function" && node.hasAttribute(BTN_ATTR)) return;
+        const tag = String(node.tagName || node.nodeName || "").toUpperCase();
+        if (tag === "SPAN" && !hasElementChildren(node)) {
+          leafSpans.push(node);
+          return;
+        }
+      }
+      const kids = node.childNodes;
+      if (kids && kids.length) {
+        for (let i = 0; i < kids.length; i += 1) {
+          collectFromTree(kids[i], depth + 1);
+        }
+      }
+    };
+    collectFromTree(item, 0);
+    if (leafSpans.length === 0 && typeof item.querySelectorAll === "function") {
+      try {
+        const spans = item.querySelectorAll("span") || [];
+        for (let i = 0; i < spans.length; i += 1) {
+          const span = spans[i];
+          if (!isNodeElement(span)) continue;
+          if (contentEl && isInsideSubtree(contentEl, span)) continue;
+          if (isBtnNode(span)) continue;
+          if (hasElementChildren(span)) continue;
+          leafSpans.push(span);
+        }
+      } catch {
+      }
+    }
+    for (let i = 0; i < leafSpans.length; i += 1) {
+      const t = readLeafText(leafSpans[i]);
+      const m = t.match(LEAF_USER_COLON_RE);
+      if (m) {
+        const name = normalizeChatText(m[1]);
+        if (name) return name;
+      }
+    }
+    if (content) {
+      for (let i = 0; i < leafSpans.length; i += 1) {
+        const t = readLeafText(leafSpans[i]);
+        const m = t.match(LEAF_USER_LINE_RE);
+        if (m && normalizeChatText(m[2]) === content) {
+          const name = normalizeChatText(m[1]);
+          if (name) return name;
+        }
+      }
+    }
+    return "";
+  }
+  function readSeparatedItemText(item) {
+    if (!isNodeElement(item)) return "";
+    const tokens = [];
+    let sawElementChild = false;
+    const walk = (node, depth) => {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        const v = normalizeChatText(node.nodeValue);
+        if (v) tokens.push(v);
+        return;
+      }
+      if (isNodeElement(node)) {
+        if (depth > 0 && typeof node.hasAttribute === "function" && node.hasAttribute(BTN_ATTR)) {
+          return;
+        }
+        if (depth > 0) sawElementChild = true;
+        const kids = node.childNodes;
+        if (kids && kids.length) {
+          for (let i = 0; i < kids.length; i += 1) {
+            walk(kids[i], depth + 1);
+          }
+        } else if (depth > 0 && typeof node.textContent === "string") {
+          const v = normalizeChatText(node.textContent);
+          if (v) tokens.push(v);
+        }
+      }
+    };
+    walk(item, 0);
+    if (!sawElementChild || tokens.length === 0) return "";
+    return normalizeChatText(tokens.join(" "));
+  }
+  function readContentNodeText(contentEl) {
+    if (!isNodeElement(contentEl)) return "";
+    const parts = [];
+    let visited = false;
+    const walk = (node) => {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        visited = true;
+        parts.push(String(node.nodeValue || ""));
+        return;
+      }
+      if (isNodeElement(node)) {
+        if (typeof node.hasAttribute === "function" && node.hasAttribute(BTN_ATTR)) return;
+        const tag = String(node.tagName || node.nodeName || "").toUpperCase();
+        if (tag === "IMG") {
+          const alt = typeof node.getAttribute === "function" ? node.getAttribute("alt") : node.alt;
+          if (alt) {
+            visited = true;
+            parts.push(String(alt));
+          }
+          return;
+        }
+        const children = node.childNodes;
+        if (children && children.length) {
+          for (let i = 0; i < children.length; i += 1) {
+            walk(children[i]);
+          }
+        } else if (typeof node.textContent === "string" && node.textContent) {
+          visited = true;
+          parts.push(node.textContent);
+        }
+      }
+    };
+    walk(contentEl);
+    return visited ? normalizeChatText(parts.join("")) : "";
+  }
+  function extractRepeatMeta(item, preRawText = null, preContentEl = void 0) {
+    const rawText = preRawText !== null && preRawText !== void 0 ? normalizeChatText(preRawText) : normalizeChatText(getItemText(item));
+    const contentEl = preContentEl !== void 0 ? preContentEl : isNodeElement(item) && typeof item.querySelector === "function" ? item.querySelector(CONTENT_EMOJI_SEL) : null;
+    let content = isNodeElement(contentEl) ? readContentNodeText(contentEl) : "";
+    if (!content) {
+      if (!rawText || EMPTY_CONTENT_COLON_RE.test(rawText)) {
+        content = "";
+      } else {
+        content = normalizeChatText(getContentOnly(rawText));
+      }
+    }
+    if (!content) {
+      return { rawText, content: "", ownerKey: "" };
+    }
+    const domUsername = findDomUsername(item, contentEl, content);
+    let ownerKey = "";
+    if (domUsername) {
+      ownerKey = `${domUsername}\uFF1A${content}`;
+    } else {
+      const baseLine = readSeparatedItemText(item) || rawText;
+      const m = baseLine && baseLine !== content ? baseLine.match(LINE_COLON_PREFIX_RE) : null;
+      if (m && (m[2].trim() === content || !content.startsWith(m[1].trim()))) {
+        const prefix = m[1].replace(/\s*[：:]\s*$/, "\uFF1A");
+        ownerKey = `${prefix}${content}`;
+      } else {
+        ownerKey = content;
+      }
+    }
+    return { rawText, content, ownerKey };
+  }
+  function getItemMsgId(item) {
+    if (!isElement(item) || typeof item.getAttribute !== "function") return "";
+    for (let i = 0; i < MSG_ID_ATTRS.length; i += 1) {
+      const val = item.getAttribute(MSG_ID_ATTRS[i]);
+      if (val && String(val).trim()) return String(val).trim();
+    }
+    return "";
+  }
   function isGiftMessage(item, preExtractedText = null, hasChatContentNode = null) {
     if (!isElement(item)) return false;
     const hasContent = hasChatContentNode !== null ? hasChatContentNode : !!item.querySelector?.(CONTENT_EMOJI_SEL);
@@ -11772,7 +12246,12 @@
     let rules = [];
     let rulesRaw = null;
     let rulesVersion = 1;
-    const isRepeat = createRepeatFilter(1e4);
+    let lastShieldRepeat = !!getS().shieldRepeat;
+    const repeatTracker = createDomRepeatTracker({
+      windowMs: 1e4,
+      getOwnerKey: (el2) => isElement(el2) ? extractRepeatMeta(el2).ownerKey : "",
+      getNow: typeof ctx.getNow === "function" ? ctx.getNow : () => Date.now()
+    });
     let itemCache = /* @__PURE__ */ new WeakMap();
     let appliedCss = "";
     function refreshRules() {
@@ -11782,10 +12261,13 @@
         rules = parseKeywords(raw);
       }
     }
-    function hasActiveShieldRules() {
+    function hasSecondaryShieldRules() {
       refreshRules();
       const s = getS();
-      return !!(rules.length > 0 || Number(s.shieldLevelBelow) > 0 || s.shieldEnter || s.shieldRepeat || s.simpleMode);
+      return !!(rules.length > 0 || Number(s.shieldLevelBelow) > 0 || s.shieldEnter || s.simpleMode);
+    }
+    function hasActiveShieldRules() {
+      return hasSecondaryShieldRules() || !!getS().shieldRepeat;
     }
     function syncStyle() {
       if (isAborted() || !doc.head) return;
@@ -11809,17 +12291,38 @@
       }
       itemCache = /* @__PURE__ */ new WeakMap();
     }
-    function shouldHide(item, { text, hasChatContentNode, isSecondary, levelSrc, settings }) {
-      if (item.matches?.(SYSTEM_MSG) || item.querySelector?.(SYSTEM_MSG)) return false;
-      if (settings.simpleMode && isGiftMessage(item, text, hasChatContentNode)) return true;
-      if (settings.shieldEnter && isEnterRowText(text, { hasChatContentNode })) return true;
+    function shouldHide(item, { text, repeatContent, ownerKey, msgId, hasChatContentNode, isSecondary, levelSrc, settings }) {
+      if (item.matches?.(SYSTEM_MSG) || item.querySelector?.(SYSTEM_MSG)) {
+        repeatTracker.forgetItem(item);
+        return false;
+      }
+      if (settings.simpleMode && isGiftMessage(item, text, hasChatContentNode)) {
+        repeatTracker.forgetItem(item);
+        return true;
+      }
+      if (settings.shieldEnter && isEnterRowText(text, { hasChatContentNode })) {
+        repeatTracker.forgetItem(item);
+        return true;
+      }
       if (Number(settings.shieldLevelBelow) > 0 && levelSrc) {
         const level = parseLevelFromSrc(levelSrc);
-        if (level !== null && level < Number(settings.shieldLevelBelow)) return true;
+        if (level !== null && level < Number(settings.shieldLevelBelow)) {
+          repeatTracker.forgetItem(item);
+          return true;
+        }
       }
       const content = getContentOnly(text);
-      if (rules.length && matchKeywords(content, rules)) return true;
-      if (settings.shieldRepeat && !isSecondary && isRepeat(content)) return true;
+      if (rules.length && matchKeywords(content, rules)) {
+        repeatTracker.forgetItem(item);
+        return true;
+      }
+      if (isSecondary) {
+        repeatTracker.forgetItem(item);
+        return false;
+      }
+      if (settings.shieldRepeat && repeatTracker.shouldBlock(item, { content: repeatContent, ownerKey, msgId })) {
+        return true;
+      }
       return false;
     }
     function evaluateItem(item, isSecondary = false) {
@@ -11830,16 +12333,35 @@
       }
       const s = getS();
       const rawText = normalizeChatText(getItemText(item));
-      const hasChatContentNode = typeof item.querySelector === "function" && !!item.querySelector(CONTENT_EMOJI_SEL);
+      const contentEl = typeof item.querySelector === "function" ? item.querySelector(CONTENT_EMOJI_SEL) : null;
+      const hasChatContentNode = !!contentEl;
+      let repeatContent = "";
+      let ownerKey = "";
+      let msgId = "";
+      if (s.shieldRepeat && !isSecondary) {
+        const meta = extractRepeatMeta(item, rawText, contentEl);
+        repeatContent = meta.content;
+        ownerKey = meta.ownerKey;
+        msgId = getItemMsgId(item);
+      }
       let levelSrc = "";
       if (Number(s.shieldLevelBelow) > 0 && typeof item.querySelector === "function") {
         const img = item.querySelector('img[src*="user_grade_level"]');
         levelSrc = img?.getAttribute?.("src") || "";
       }
-      const sig = `${rulesVersion}\0${isSecondary ? 1 : 0}\0${hasChatContentNode ? 1 : 0}\0${levelSrc}\0${rawText}`;
+      const sig = `${rulesVersion}\0${isSecondary ? 1 : 0}\0${hasChatContentNode ? 1 : 0}\0${levelSrc}\0${rawText}\0${repeatContent}\0${ownerKey}\0${msgId}`;
       if (itemCache.get(item) === sig) return;
       itemCache.set(item, sig);
-      if (shouldHide(item, { text: rawText, hasChatContentNode, isSecondary, levelSrc, settings: s })) {
+      if (shouldHide(item, {
+        text: rawText,
+        repeatContent,
+        ownerKey,
+        msgId,
+        hasChatContentNode,
+        isSecondary,
+        levelSrc,
+        settings: s
+      })) {
         if (item.getAttribute?.(HIDDEN_ATTR) !== "1") {
           item.setAttribute?.(HIDDEN_ATTR, "1");
         }
@@ -11880,7 +12402,7 @@
     const unsubObs = chatObs.subscribe({
       id: "chat-shield",
       signal,
-      includeSecondaryLists: true,
+      includeSecondaryLists: () => !isAborted() && hasSecondaryShieldRules(),
       isActive: () => !isAborted() && hasActiveShieldRules(),
       onItems(items, sourceList) {
         if (isAborted() || !hasActiveShieldRules()) return;
@@ -11899,6 +12421,11 @@
       if (isAborted()) return;
       rulesVersion += 1;
       refreshRules();
+      const nextShieldRepeat = !!getS().shieldRepeat;
+      if (nextShieldRepeat !== lastShieldRepeat) {
+        lastShieldRepeat = nextShieldRepeat;
+        repeatTracker.reset();
+      }
       syncStyle();
       chatObs.refresh();
       if (!hasActiveShieldRules()) {
@@ -11917,6 +12444,7 @@
       unsubObs?.();
       if (ownsObserver) chatObs.destroy();
       if (typeof ctx.onSettingChange !== "function") unsubSetting?.();
+      repeatTracker.reset();
       clearAllHiddenMarkers();
       if (appliedCss && doc.head) {
         styleSvc.removeStyle(doc.head, SHIELD_STYLE_ID);
@@ -12806,7 +13334,10 @@
   var HIDE_GRACE_MS = 160;
   var USER_SCROLL_GRACE_MS = 280;
   var ZERO_WIDTH4 = String.fromCharCode(8203);
-  var BLACKLIST_BASE_CSS = `:root:not([data-dyex-safe-hide="visibility"]) :where(.webcast-chatroom___item[${BLOCKED_ATTR}="1"]) { display: none !important; }`;
+  var BLACKLIST_BASE_CSS = buildVirtualSafeCollapseCss(
+    BLOCKED_ATTR,
+    "\u516C\u5C4F\u9ED1\u540D\u5355\u865A\u62DF\u5217\u8868\u5B89\u5168\u6298\u53E0\u9690\u85CF\uFF08\u53D7 data-dyex-safe-hide \u95E8\u63A7\uFF09"
+  );
   function notify3(ctx, message, type = "info") {
     const bus = ctx?.eventBus || eventBus;
     if (bus?.listenerCount?.("ui:toast") > 0) {
@@ -12921,7 +13452,7 @@
     }
     return false;
   }
-  function readContentNodeText(contentEl) {
+  function readContentNodeText2(contentEl) {
     if (!isElement(contentEl)) return "";
     let out = "";
     const walk = (node) => {
@@ -12942,7 +13473,7 @@
     walk(contentEl);
     return normalizeChatText(out);
   }
-  function findDomUsername(item, contentEl) {
+  function findDomUsername2(item, contentEl) {
     if (!isElement(item) || typeof item.querySelectorAll !== "function") return "";
     const spans = item.querySelectorAll("span");
     for (const span of spans) {
@@ -12974,9 +13505,9 @@
     const hasChatContentNode = isElement(contentEl);
     const rawText = normalizeChatText(item.textContent);
     const parsed = parseChatRowText(rawText);
-    const domUsername = findDomUsername(item, contentEl);
+    const domUsername = findDomUsername2(item, contentEl);
     const username = domUsername || parsed.username;
-    const domContent = hasChatContentNode ? readContentNodeText(contentEl) : "";
+    const domContent = hasChatContentNode ? readContentNodeText2(contentEl) : "";
     const content = domContent || (parsed.hasSeparator ? parsed.content : parsed.raw);
     let userId = "";
     if (username && recentUsersMap) {
@@ -12992,31 +13523,103 @@
       isSystemNode
     };
   }
+  function getComputedOverflowY(el2) {
+    if (!isElement(el2)) return "";
+    try {
+      return getComputedStyle(el2)?.overflowY || "";
+    } catch {
+      return "";
+    }
+  }
+  function hasScrollableOverflowStyle(el2) {
+    const oy = getComputedOverflowY(el2);
+    return oy === "auto" || oy === "scroll" || oy === "overlay";
+  }
+  function hasVerticalOverflow(el2) {
+    if (!isElement(el2)) return false;
+    return (el2.scrollHeight || 0) > (el2.clientHeight || 0) + 2;
+  }
   function isScrollableElement(el2) {
     if (!isElement(el2)) return false;
-    try {
-      const st = getComputedStyle(el2);
-      const oy = st?.overflowY || "";
-      if (oy === "auto" || oy === "scroll" || oy === "overlay") return true;
-    } catch {
+    const oy = getComputedOverflowY(el2);
+    if (oy === "auto" || oy === "scroll" || oy === "overlay") return true;
+    if (oy === "hidden" || oy === "clip" || oy === "visible") return false;
+    return hasVerticalOverflow(el2);
+  }
+  function collectShallowChildCandidates(listEl, excludeEl = null) {
+    const out = [];
+    if (!isElement(listEl) || !listEl.children) return out;
+    const maxPerLevel = 8;
+    const level1 = [];
+    for (let i = 0; i < listEl.children.length && level1.length < maxPerLevel; i++) {
+      const child = listEl.children[i];
+      if (!isElement(child) || child === excludeEl) continue;
+      if (typeof child.matches === "function" && child.matches(CHAT_ITEM_SEL)) continue;
+      level1.push(child);
+      out.push(child);
     }
-    return (el2.scrollHeight || 0) > (el2.clientHeight || 0) + 2;
+    for (const child of level1) {
+      if (!child.children) continue;
+      let added = 0;
+      for (let j = 0; j < child.children.length && added < maxPerLevel; j++) {
+        const grand = child.children[j];
+        if (!isElement(grand) || grand === excludeEl) continue;
+        if (typeof grand.matches === "function" && grand.matches(CHAT_ITEM_SEL)) continue;
+        out.push(grand);
+        added += 1;
+      }
+    }
+    return out;
   }
   function resolveChatListElement(doc) {
     if (!doc || typeof doc.querySelector !== "function") return null;
     return doc.querySelector(CHAT_LIST_SEL) || doc.getElementById?.("chatroom") || null;
   }
-  function resolveChatScroller(listEl) {
-    if (!isElement(listEl)) return null;
-    if (isScrollableElement(listEl)) return listEl;
+  function resolveChatScrollerInfo(listEl) {
+    if (!isElement(listEl)) return { el: null, confirmed: false };
+    if (isScrollableElement(listEl) && hasVerticalOverflow(listEl)) {
+      return { el: listEl, confirmed: true };
+    }
     const itemsEl = listEl.querySelector?.(CHAT_ITEMS_SEL);
-    if (isElement(itemsEl) && isScrollableElement(itemsEl)) return itemsEl;
+    if (isElement(itemsEl) && isScrollableElement(itemsEl) && hasVerticalOverflow(itemsEl)) {
+      return { el: itemsEl, confirmed: true };
+    }
+    const childCandidates = collectShallowChildCandidates(listEl, itemsEl);
+    for (const child of childCandidates) {
+      if (isScrollableElement(child) && hasVerticalOverflow(child)) {
+        return { el: child, confirmed: true };
+      }
+    }
+    if (hasScrollableOverflowStyle(listEl)) {
+      return { el: listEl, confirmed: false };
+    }
+    if (isElement(itemsEl) && hasScrollableOverflowStyle(itemsEl)) {
+      return { el: itemsEl, confirmed: false };
+    }
+    for (const child of childCandidates) {
+      if (hasScrollableOverflowStyle(child)) {
+        return { el: child, confirmed: false };
+      }
+    }
     let parent = listEl.parentElement;
+    let styleParent = null;
     for (let i = 0; i < 3 && isElement(parent); i++) {
-      if (isScrollableElement(parent)) return parent;
+      if (parent.tagName === "BODY" || parent.tagName === "HTML") break;
+      if (isScrollableElement(parent) && hasVerticalOverflow(parent)) {
+        return { el: parent, confirmed: true };
+      }
+      if (!styleParent && hasScrollableOverflowStyle(parent)) {
+        styleParent = parent;
+      }
       parent = parent.parentElement;
     }
-    return listEl;
+    if (styleParent) {
+      return { el: styleParent, confirmed: false };
+    }
+    return { el: listEl, confirmed: false };
+  }
+  function resolveChatScroller(listEl) {
+    return resolveChatScrollerInfo(listEl).el;
   }
   function mountChatOverlayBar(ctx = {}) {
     if (typeof document === "undefined") return () => {
@@ -13354,6 +13957,8 @@
       if (!backInChat) {
         pointerInChat = false;
         lockedScrollTop = null;
+        cancelPendingScrollRestore();
+        clearRestoringScrollFlag();
         scheduleHideBar();
       }
       updateScrollLockBadge();
@@ -13363,7 +13968,7 @@
       (e) => {
         if (isAborted()) return;
         const targetList = boundContainer && boundContainer.isConnected ? boundContainer : resolveChatListElement(document);
-        if (targetList && (!scrollerEl || !scrollerEl.isConnected)) {
+        if (targetList && (!scrollerEl || !scrollerEl.isConnected || !scrollerConfirmed)) {
           attachScroller(targetList);
         }
         const scroller = scrollerEl && scrollerEl.isConnected ? scrollerEl : resolveChatScroller(targetList);
@@ -13425,12 +14030,37 @@
       document.querySelectorAll(CHAT_ITEM_SEL).forEach(evaluateBlacklistItem);
     }
     let scrollerEl = null;
+    let scrollerConfirmed = false;
     let scrollerCleanup = null;
     let lockedScrollTop = null;
     let userScrolling = false;
     let userScrollTimer = null;
     let restoringScroll = false;
     let scrollRestoreRaf = null;
+    let restoringResetHandle = null;
+    let restoringResetUsesRaf = false;
+    function cancelPendingScrollRestore() {
+      if (scrollRestoreRaf !== null) {
+        if (typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(scrollRestoreRaf);
+        }
+        scrollRestoreRaf = null;
+      }
+    }
+    function clearRestoringScrollFlag() {
+      if (restoringResetHandle !== null) {
+        if (restoringResetUsesRaf) {
+          if (typeof cancelAnimationFrame === "function") {
+            cancelAnimationFrame(restoringResetHandle);
+          }
+        } else {
+          clearTimeout(restoringResetHandle);
+        }
+        restoringResetHandle = null;
+        restoringResetUsesRaf = false;
+      }
+      restoringScroll = false;
+    }
     function updateScrollLockBadge() {
       const active = !!getS().chatHoverScrollLock && (pointerInChat || pointerOnBar);
       if (!active || !boundContainer || !boundContainer.isConnected) {
@@ -13450,8 +14080,23 @@
       scrollLockBadge.style.top = `${Math.round(top)}px`;
       scrollLockBadge.classList.add("is-visible");
     }
+    function resetHoverScrollLock() {
+      pointerInChat = false;
+      pointerOnBar = false;
+      lockedScrollTop = null;
+      userScrolling = false;
+      if (userScrollTimer !== null) {
+        clearTimeout(userScrollTimer);
+        userScrollTimer = null;
+      }
+      cancelPendingScrollRestore();
+      clearRestoringScrollFlag();
+      updateScrollLockBadge();
+    }
     function markUserScrolling() {
       userScrolling = true;
+      cancelPendingScrollRestore();
+      clearRestoringScrollFlag();
       if (scrollerEl && scrollerEl.isConnected) {
         lockedScrollTop = scrollerEl.scrollTop;
       }
@@ -13468,25 +14113,33 @@
       scrollerCleanup?.();
       scrollerCleanup = null;
       scrollerEl = null;
+      scrollerConfirmed = false;
       lockedScrollTop = null;
+      userScrolling = false;
       if (userScrollTimer !== null) {
         clearTimeout(userScrollTimer);
         userScrollTimer = null;
       }
-      if (scrollRestoreRaf !== null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(scrollRestoreRaf);
-        scrollRestoreRaf = null;
-      }
+      cancelPendingScrollRestore();
+      clearRestoringScrollFlag();
     }
     function attachScroller(targetList) {
-      const nextScroller = resolveChatScroller(targetList);
-      if (nextScroller === scrollerEl && scrollerEl?.isConnected) return;
+      const resolved = resolveChatScrollerInfo(targetList);
+      const nextScroller = resolved.el;
+      if (nextScroller === scrollerEl && scrollerEl?.isConnected) {
+        scrollerConfirmed = resolved.confirmed;
+        return;
+      }
       detachScroller();
       if (!isElement(nextScroller)) return;
       scrollerEl = nextScroller;
+      scrollerConfirmed = resolved.confirmed;
       const ac = new AbortController();
       const onScroll = () => {
         if (isAborted()) return;
+        if (hasVerticalOverflow(scrollerEl)) {
+          scrollerConfirmed = true;
+        }
         if (activeItem) schedulePositionUpdate();
         if (!getS().chatHoverScrollLock || !pointerInChat && !pointerOnBar) {
           lockedScrollTop = scrollerEl.scrollTop;
@@ -13499,18 +14152,30 @@
         }
         if (scrollerEl.scrollTop > lockedScrollTop + 2) {
           const targetTop = lockedScrollTop;
-          if (scrollRestoreRaf !== null && typeof cancelAnimationFrame === "function") {
-            cancelAnimationFrame(scrollRestoreRaf);
-          }
+          cancelPendingScrollRestore();
           const restore = () => {
             scrollRestoreRaf = null;
             if (isAborted() || !scrollerEl || !scrollerEl.isConnected) return;
             if (!getS().chatHoverScrollLock || !pointerInChat && !pointerOnBar || userScrolling) return;
+            clearRestoringScrollFlag();
             restoringScroll = true;
             try {
               scrollerEl.scrollTop = targetTop;
-            } finally {
+            } catch {
               restoringScroll = false;
+              return;
+            }
+            const resetRestoring = () => {
+              restoringResetHandle = null;
+              restoringResetUsesRaf = false;
+              restoringScroll = false;
+            };
+            if (typeof requestAnimationFrame === "function") {
+              restoringResetUsesRaf = true;
+              restoringResetHandle = requestAnimationFrame(resetRestoring);
+            } else {
+              restoringResetUsesRaf = false;
+              restoringResetHandle = setTimeout(resetRestoring, 0);
             }
           };
           if (typeof requestAnimationFrame === "function") {
@@ -13538,6 +14203,7 @@
       containerAc = null;
       boundContainer = null;
       detachScroller();
+      resetHoverScrollLock();
     }
     function resolveAndBindContainer(preferredList = null) {
       if (isAborted()) return null;
@@ -13554,6 +14220,9 @@
         if (isAborted()) return;
         if (!pointerInChat) {
           pointerInChat = true;
+          if (!scrollerEl || !scrollerEl.isConnected || !scrollerConfirmed) {
+            attachScroller(boundContainer);
+          }
           if (scrollerEl && scrollerEl.isConnected) {
             lockedScrollTop = scrollerEl.scrollTop;
           }
@@ -13578,10 +14247,12 @@
         if (rel === host || isElement(rel) && shadowRoot.contains(rel)) return;
         pointerInChat = false;
         lockedScrollTop = null;
-        updateScrollLockBadge();
         if (!pointerOnBar) {
+          cancelPendingScrollRestore();
+          clearRestoringScrollFlag();
           scheduleHideBar();
         }
+        updateScrollLockBadge();
       };
       boundContainer.addEventListener("pointerover", onPointerOver, { signal: containerAc.signal });
       boundContainer.addEventListener("pointerleave", onPointerLeave, { signal: containerAc.signal });
@@ -13665,7 +14336,7 @@
       if (isAborted() || !activeItem || !bar.classList.contains("is-visible")) return;
       refreshButtonStates(getLiveActiveMeta());
     });
-    const unsubSetting = (ctx.onSettingChange || store.onSettingChange)((key) => {
+    const unsubSetting = (ctx.onSettingChange || store.onSettingChange)((key, value) => {
       if (isAborted()) return;
       if (key === "chatOverlayEnabled" && getS().chatOverlayEnabled === false) {
         hideBarNow();
@@ -13675,13 +14346,21 @@
           schedulePositionUpdate();
         }
       } else if (key === "chatHoverScrollLock") {
+        const enabled = value !== void 0 ? !!value : !!getS().chatHoverScrollLock;
+        if (!enabled) {
+          lockedScrollTop = null;
+          cancelPendingScrollRestore();
+          clearRestoringScrollFlag();
+        } else if ((pointerInChat || pointerOnBar) && scrollerEl && scrollerEl.isConnected) {
+          lockedScrollTop = scrollerEl.scrollTop;
+        }
         updateScrollLockBadge();
       }
     });
     const onFsChange = () => {
       syncHostParent();
       hideBarNow();
-      updateScrollLockBadge();
+      resetHoverScrollLock();
     };
     const unsubFs = playerSvc?.onFullscreenChange?.(onFsChange, { signal }) || (() => {
     });
@@ -13691,7 +14370,10 @@
     document.addEventListener(
       "visibilitychange",
       () => {
-        if (document.visibilityState === "hidden") hideBarNow();
+        if (document.visibilityState === "hidden") {
+          hideBarNow();
+          resetHoverScrollLock();
+        }
       },
       { signal: globalAc.signal }
     );
@@ -14104,8 +14786,12 @@
     "chatExpandHeight",
     "chatHideBottomEntryBar",
     "chatHideLikeShare",
+    "chatHideScoreIntimacy",
     "chatSafeHideMode"
   ]);
+  function hasActiveSpamFilter(s) {
+    return !!(s?.chatHideLikeShare || s?.chatHideScoreIntimacy);
+  }
   function mountChatPurify(ctx = {}) {
     const doc = ctx.doc || (typeof document !== "undefined" ? document : null);
     if (!doc) return () => {
@@ -14140,6 +14826,7 @@
         chatExpandHeight: !!s.chatExpandHeight,
         chatHideBottomEntryBar: !!s.chatHideBottomEntryBar,
         chatHideLikeShare: !!s.chatHideLikeShare,
+        chatHideScoreIntimacy: !!s.chatHideScoreIntimacy,
         chatSafeHideMode: safeMode
       });
       if (css) {
@@ -14176,27 +14863,29 @@
     }
     function evaluateItem(item) {
       if (isAborted() || !isElement(item)) return;
-      if (!getS().chatHideLikeShare) {
+      const s = getS();
+      const hideLike = !!s.chatHideLikeShare;
+      const hideScore = !!s.chatHideScoreIntimacy;
+      if (!hideLike && !hideScore) {
         if (item.hasAttribute(SPAM_ATTR)) item.removeAttribute(SPAM_ATTR);
         return;
       }
-      if (item.matches?.(CHAT_SYSTEM_SEL2) || item.querySelector?.(CHAT_SYSTEM_SEL2)) {
-        if (item.hasAttribute(SPAM_ATTR)) item.removeAttribute(SPAM_ATTR);
-        return;
-      }
+      const isSystemNode = !!(item.matches?.(CHAT_SYSTEM_SEL2) || item.querySelector?.(CHAT_SYSTEM_SEL2));
       const rawText = normalizeChatText(item.textContent);
       const hasChatContentNode = !!item.querySelector?.(CHAT_CONTENT_SEL2);
-      const sig = `${hasChatContentNode ? 1 : 0}\0${rawText}`;
+      const sig = `${hideLike ? 1 : 0}${hideScore ? 1 : 0}\0${isSystemNode ? 1 : 0}\0${hasChatContentNode ? 1 : 0}\0${rawText}`;
       if (itemCache.get(item) === sig) return;
       itemCache.set(item, sig);
-      if (isLikeShareFollowSpam(rawText, { hasChatContentNode })) {
+      const matchLike = hideLike && !isSystemNode && isLikeShareFollowSpam(rawText, { hasChatContentNode });
+      const matchScore = hideScore && isScoreOrIntimacySpam(rawText, { hasChatContentNode });
+      if (matchLike || matchScore) {
         item.setAttribute(SPAM_ATTR, "1");
       } else if (item.hasAttribute(SPAM_ATTR)) {
         item.removeAttribute(SPAM_ATTR);
       }
     }
     function scanList(targetList = null) {
-      if (isAborted() || !getS().chatHideLikeShare) return;
+      if (isAborted() || !hasActiveSpamFilter(getS())) return;
       const scope = targetList || doc;
       scope.querySelectorAll?.(CHAT_ITEM_SEL2).forEach(evaluateItem);
     }
@@ -14212,15 +14901,15 @@
     const unsubObs = chatObs.subscribe({
       id: "chat-purify",
       signal,
-      isActive: () => !isAborted() && !!getS().chatHideLikeShare,
+      isActive: () => !isAborted() && hasActiveSpamFilter(getS()),
       onItems(items) {
-        if (isAborted() || !getS().chatHideLikeShare) return;
+        if (isAborted() || !hasActiveSpamFilter(getS())) return;
         items.forEach(evaluateItem);
       },
       onListChange(listEl) {
         if (isAborted()) return;
         syncBottomEntryStrip();
-        if (listEl && getS().chatHideLikeShare) {
+        if (listEl && hasActiveSpamFilter(getS())) {
           scanList(listEl);
         }
       }
@@ -14230,7 +14919,7 @@
       applyStyles();
       syncBottomEntryStrip();
       chatObs.refresh();
-      if (!getS().chatHideLikeShare) {
+      if (!hasActiveSpamFilter(getS())) {
         clearAllSpamMarkers();
       } else {
         scanList(chatObs.getListElement?.() || doc);
@@ -14286,6 +14975,11 @@
         desc: "\u9690\u85CF\u300C\u70B9\u8D5E\u4E86\u76F4\u64AD\u95F4\u300D\u300C\u5206\u4EAB\u4E86\u76F4\u64AD\u95F4\u300D\u300C\u5173\u6CE8\u4E86\u4E3B\u64AD\u300D\u7B49\u7CFB\u7EDF\u63D0\u793A\u884C",
         key: "chatHideLikeShare"
       }),
+      ui.createSwitchRow({
+        label: "\u5C4F\u853D\u52A0\u5206 / \u4EB2\u5BC6\u5EA6\u91CC\u7A0B\u6D41\u6C34",
+        desc: "\u9690\u85CF\u300C\u4E3A\u4E3B\u64AD\u52A0\u4E86 XX\u5206\u300D\u300C\u89E3\u9501\u65B0\u91CC\u7A0B\uFF1A\u603B\u4EB2\u5BC6\u5EA6\u8FBE XXXX\u300D\u7B49\u4E92\u52A8\u63D0\u793A\u884C",
+        key: "chatHideScoreIntimacy"
+      }),
       ui.createSelectRow({
         label: "\u9690\u85CF\u884C\u5360\u4F4D\u6A21\u5F0F",
         desc: "\u9AD8\u6D41\u901F\u76F4\u64AD\u95F4\u5207\u6362\u4E3A\u5360\u4F4D\u9690\u85CF\u53EF\u4FDD\u6301\u884C\u9AD8\uFF0C\u51CF\u5C11\u865A\u62DF\u5217\u8868\u6EDA\u52A8\u6296\u52A8",
@@ -14308,6 +15002,7 @@
       chatExpandHeight: { type: "boolean", default: false },
       chatHideBottomEntryBar: { type: "boolean", default: false },
       chatHideLikeShare: { type: "boolean", default: false },
+      chatHideScoreIntimacy: { type: "boolean", default: false },
       chatSafeHideMode: {
         type: "enum",
         enum: [...SAFE_HIDE_MODES],
@@ -17238,7 +17933,7 @@ header [data-e2e*="unread" i],
   }
   function renderAboutSection(container, ctx) {
     const ui = ctx.ui;
-    const version = ctx.version || "0.2.3";
+    const version = ctx.version || "0.2.4";
     const activeModules = ctx.registry?.getActiveModules?.() || [];
     const preemptedModules = ctx.registry?.getPreemptedModules?.() || [];
     const currentRoute = ctx.router?.getCurrentRoute?.() || ctx.route || null;
@@ -31135,7 +31830,7 @@ header [data-e2e*="unread" i],
   }
 
   // src/main.js
-  var VERSION = true ? "0.2.3" : "0.2.3";
+  var VERSION = true ? "0.2.4" : "0.2.4";
   try {
     const initialHref = win?.location?.href || (typeof location !== "undefined" ? location.href : "");
     const earlyRoute = parseLiveRoute(initialHref);

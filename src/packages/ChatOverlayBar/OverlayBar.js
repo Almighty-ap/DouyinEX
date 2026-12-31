@@ -29,6 +29,7 @@ import {
   appendShieldKeyword,
   createCooldownGate,
   computeOverlayBarPosition,
+  buildVirtualSafeCollapseCss,
 } from "../../lib/chatFilterPro.js";
 import { toast } from "../../common/dom.js";
 
@@ -49,8 +50,11 @@ const HIDE_GRACE_MS = 160;
 const USER_SCROLL_GRACE_MS = 280;
 const ZERO_WIDTH = String.fromCharCode(0x200b);
 
-// 低优先级 :where() 默认折叠隐藏规则，受 data-dyex-safe-hide="visibility" 门控，不覆盖原生 flex 布局
-const BLACKLIST_BASE_CSS = `:root:not([data-dyex-safe-hide="visibility"]) :where(.webcast-chatroom___item[${BLOCKED_ATTR}="1"]) { display: none !important; }`;
+// 虚拟列表安全 1px 折叠隐藏规则（受 data-dyex-safe-hide="visibility" 门控，保留原生 display 排版）
+const BLACKLIST_BASE_CSS = buildVirtualSafeCollapseCss(
+  BLOCKED_ATTR,
+  "公屏黑名单虚拟列表安全折叠隐藏（受 data-dyex-safe-hide 门控）"
+);
 
 function notify(ctx, message, type = "info") {
   const bus = ctx?.eventBus || eventBus;
@@ -265,14 +269,57 @@ export function extractItemMeta(item, recentUsersMap = null) {
   };
 }
 
+function getComputedOverflowY(el) {
+  if (!isElement(el)) return "";
+  try {
+    return getComputedStyle(el)?.overflowY || "";
+  } catch {
+    return "";
+  }
+}
+
+function hasScrollableOverflowStyle(el) {
+  const oy = getComputedOverflowY(el);
+  return oy === "auto" || oy === "scroll" || oy === "overlay";
+}
+
+function hasVerticalOverflow(el) {
+  if (!isElement(el)) return false;
+  return (el.scrollHeight || 0) > (el.clientHeight || 0) + 2;
+}
+
 function isScrollableElement(el) {
   if (!isElement(el)) return false;
-  try {
-    const st = getComputedStyle(el);
-    const oy = st?.overflowY || "";
-    if (oy === "auto" || oy === "scroll" || oy === "overlay") return true;
-  } catch {}
-  return (el.scrollHeight || 0) > (el.clientHeight || 0) + 2;
+  const oy = getComputedOverflowY(el);
+  if (oy === "auto" || oy === "scroll" || oy === "overlay") return true;
+  if (oy === "hidden" || oy === "clip" || oy === "visible") return false;
+  return hasVerticalOverflow(el);
+}
+
+function collectShallowChildCandidates(listEl, excludeEl = null) {
+  const out = [];
+  if (!isElement(listEl) || !listEl.children) return out;
+  const maxPerLevel = 8;
+  const level1 = [];
+  for (let i = 0; i < listEl.children.length && level1.length < maxPerLevel; i++) {
+    const child = listEl.children[i];
+    if (!isElement(child) || child === excludeEl) continue;
+    if (typeof child.matches === "function" && child.matches(CHAT_ITEM_SEL)) continue;
+    level1.push(child);
+    out.push(child);
+  }
+  for (const child of level1) {
+    if (!child.children) continue;
+    let added = 0;
+    for (let j = 0; j < child.children.length && added < maxPerLevel; j++) {
+      const grand = child.children[j];
+      if (!isElement(grand) || grand === excludeEl) continue;
+      if (typeof grand.matches === "function" && grand.matches(CHAT_ITEM_SEL)) continue;
+      out.push(grand);
+      added += 1;
+    }
+  }
+  return out;
 }
 
 function resolveChatListElement(doc) {
@@ -280,17 +327,59 @@ function resolveChatListElement(doc) {
   return doc.querySelector(CHAT_LIST_SEL) || doc.getElementById?.("chatroom") || null;
 }
 
-function resolveChatScroller(listEl) {
-  if (!isElement(listEl)) return null;
-  if (isScrollableElement(listEl)) return listEl;
+function resolveChatScrollerInfo(listEl) {
+  if (!isElement(listEl)) return { el: null, confirmed: false };
+
+  // 1. 优先命中已产生实际纵向溢出的可滚容器：listEl 自身（真实抖音 .webcast-chatroom___list[0]）-> .webcast-chatroom___items -> 浅层子容器
+  if (isScrollableElement(listEl) && hasVerticalOverflow(listEl)) {
+    return { el: listEl, confirmed: true };
+  }
   const itemsEl = listEl.querySelector?.(CHAT_ITEMS_SEL);
-  if (isElement(itemsEl) && isScrollableElement(itemsEl)) return itemsEl;
+  if (isElement(itemsEl) && isScrollableElement(itemsEl) && hasVerticalOverflow(itemsEl)) {
+    return { el: itemsEl, confirmed: true };
+  }
+  const childCandidates = collectShallowChildCandidates(listEl, itemsEl);
+  for (const child of childCandidates) {
+    if (isScrollableElement(child) && hasVerticalOverflow(child)) {
+      return { el: child, confirmed: true };
+    }
+  }
+
+  // 2. 初始内容尚未溢出时，优先命中显式具备滚动样式的 listEl / .webcast-chatroom___items / 浅层子容器（标记 confirmed: false 便于溢出后复探）
+  if (hasScrollableOverflowStyle(listEl)) {
+    return { el: listEl, confirmed: false };
+  }
+  if (isElement(itemsEl) && hasScrollableOverflowStyle(itemsEl)) {
+    return { el: itemsEl, confirmed: false };
+  }
+  for (const child of childCandidates) {
+    if (hasScrollableOverflowStyle(child)) {
+      return { el: child, confirmed: false };
+    }
+  }
+
+  // 3. 向上回溯至多 3 层非 BODY/HTML 祖先容器
   let parent = listEl.parentElement;
+  let styleParent = null;
   for (let i = 0; i < 3 && isElement(parent); i++) {
-    if (isScrollableElement(parent)) return parent;
+    if (parent.tagName === "BODY" || parent.tagName === "HTML") break;
+    if (isScrollableElement(parent) && hasVerticalOverflow(parent)) {
+      return { el: parent, confirmed: true };
+    }
+    if (!styleParent && hasScrollableOverflowStyle(parent)) {
+      styleParent = parent;
+    }
     parent = parent.parentElement;
   }
-  return listEl;
+  if (styleParent) {
+    return { el: styleParent, confirmed: false };
+  }
+
+  return { el: listEl, confirmed: false };
+}
+
+function resolveChatScroller(listEl) {
+  return resolveChatScrollerInfo(listEl).el;
 }
 
 /** 挂载零侵入单实例 Shadow DOM 公屏悬浮操作条、用户黑名单过滤与实验性悬停锁滚 */
@@ -708,6 +797,8 @@ export function mountChatOverlayBar(ctx = {}) {
     if (!backInChat) {
       pointerInChat = false;
       lockedScrollTop = null;
+      cancelPendingScrollRestore();
+      clearRestoringScrollFlag();
       scheduleHideBar();
     }
     updateScrollLockBadge();
@@ -722,7 +813,7 @@ export function mountChatOverlayBar(ctx = {}) {
         boundContainer && boundContainer.isConnected
           ? boundContainer
           : resolveChatListElement(document);
-      if (targetList && (!scrollerEl || !scrollerEl.isConnected)) {
+      if (targetList && (!scrollerEl || !scrollerEl.isConnected || !scrollerConfirmed)) {
         attachScroller(targetList);
       }
       const scroller = scrollerEl && scrollerEl.isConnected ? scrollerEl : resolveChatScroller(targetList);
@@ -800,12 +891,39 @@ export function mountChatOverlayBar(ctx = {}) {
 
   // ==================== 实验性悬停锁滚（温和抑制自动滚底，不破坏 React 虚拟化） ====================
   let scrollerEl = null;
+  let scrollerConfirmed = false;
   let scrollerCleanup = null;
   let lockedScrollTop = null;
   let userScrolling = false;
   let userScrollTimer = null;
   let restoringScroll = false;
   let scrollRestoreRaf = null;
+  let restoringResetHandle = null;
+  let restoringResetUsesRaf = false;
+
+  function cancelPendingScrollRestore() {
+    if (scrollRestoreRaf !== null) {
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(scrollRestoreRaf);
+      }
+      scrollRestoreRaf = null;
+    }
+  }
+
+  function clearRestoringScrollFlag() {
+    if (restoringResetHandle !== null) {
+      if (restoringResetUsesRaf) {
+        if (typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(restoringResetHandle);
+        }
+      } else {
+        clearTimeout(restoringResetHandle);
+      }
+      restoringResetHandle = null;
+      restoringResetUsesRaf = false;
+    }
+    restoringScroll = false;
+  }
 
   function updateScrollLockBadge() {
     const active = !!getS().chatHoverScrollLock && (pointerInChat || pointerOnBar);
@@ -827,8 +945,24 @@ export function mountChatOverlayBar(ctx = {}) {
     scrollLockBadge.classList.add("is-visible");
   }
 
+  function resetHoverScrollLock() {
+    pointerInChat = false;
+    pointerOnBar = false;
+    lockedScrollTop = null;
+    userScrolling = false;
+    if (userScrollTimer !== null) {
+      clearTimeout(userScrollTimer);
+      userScrollTimer = null;
+    }
+    cancelPendingScrollRestore();
+    clearRestoringScrollFlag();
+    updateScrollLockBadge();
+  }
+
   function markUserScrolling() {
     userScrolling = true;
+    cancelPendingScrollRestore();
+    clearRestoringScrollFlag();
     if (scrollerEl && scrollerEl.isConnected) {
       lockedScrollTop = scrollerEl.scrollTop;
     }
@@ -846,27 +980,35 @@ export function mountChatOverlayBar(ctx = {}) {
     scrollerCleanup?.();
     scrollerCleanup = null;
     scrollerEl = null;
+    scrollerConfirmed = false;
     lockedScrollTop = null;
+    userScrolling = false;
     if (userScrollTimer !== null) {
       clearTimeout(userScrollTimer);
       userScrollTimer = null;
     }
-    if (scrollRestoreRaf !== null && typeof cancelAnimationFrame === "function") {
-      cancelAnimationFrame(scrollRestoreRaf);
-      scrollRestoreRaf = null;
-    }
+    cancelPendingScrollRestore();
+    clearRestoringScrollFlag();
   }
 
   function attachScroller(targetList) {
-    const nextScroller = resolveChatScroller(targetList);
-    if (nextScroller === scrollerEl && scrollerEl?.isConnected) return;
+    const resolved = resolveChatScrollerInfo(targetList);
+    const nextScroller = resolved.el;
+    if (nextScroller === scrollerEl && scrollerEl?.isConnected) {
+      scrollerConfirmed = resolved.confirmed;
+      return;
+    }
     detachScroller();
     if (!isElement(nextScroller)) return;
     scrollerEl = nextScroller;
+    scrollerConfirmed = resolved.confirmed;
 
     const ac = new AbortController();
     const onScroll = () => {
       if (isAborted()) return;
+      if (hasVerticalOverflow(scrollerEl)) {
+        scrollerConfirmed = true;
+      }
       if (activeItem) schedulePositionUpdate();
 
       if (!getS().chatHoverScrollLock || (!pointerInChat && !pointerOnBar)) {
@@ -881,18 +1023,30 @@ export function mountChatOverlayBar(ctx = {}) {
       // 仅在非用户滚动且列表被脚本强行拉向底部时温和复位，不干扰用户滚轮浏览
       if (scrollerEl.scrollTop > lockedScrollTop + 2) {
         const targetTop = lockedScrollTop;
-        if (scrollRestoreRaf !== null && typeof cancelAnimationFrame === "function") {
-          cancelAnimationFrame(scrollRestoreRaf);
-        }
+        cancelPendingScrollRestore();
         const restore = () => {
           scrollRestoreRaf = null;
           if (isAborted() || !scrollerEl || !scrollerEl.isConnected) return;
           if (!getS().chatHoverScrollLock || (!pointerInChat && !pointerOnBar) || userScrolling) return;
+          clearRestoringScrollFlag();
           restoringScroll = true;
           try {
             scrollerEl.scrollTop = targetTop;
-          } finally {
+          } catch {
             restoringScroll = false;
+            return;
+          }
+          const resetRestoring = () => {
+            restoringResetHandle = null;
+            restoringResetUsesRaf = false;
+            restoringScroll = false;
+          };
+          if (typeof requestAnimationFrame === "function") {
+            restoringResetUsesRaf = true;
+            restoringResetHandle = requestAnimationFrame(resetRestoring);
+          } else {
+            restoringResetUsesRaf = false;
+            restoringResetHandle = setTimeout(resetRestoring, 0);
           }
         };
         if (typeof requestAnimationFrame === "function") {
@@ -926,6 +1080,7 @@ export function mountChatOverlayBar(ctx = {}) {
     containerAc = null;
     boundContainer = null;
     detachScroller();
+    resetHoverScrollLock();
   }
 
   function resolveAndBindContainer(preferredList = null) {
@@ -947,6 +1102,9 @@ export function mountChatOverlayBar(ctx = {}) {
       if (isAborted()) return;
       if (!pointerInChat) {
         pointerInChat = true;
+        if (!scrollerEl || !scrollerEl.isConnected || !scrollerConfirmed) {
+          attachScroller(boundContainer);
+        }
         if (scrollerEl && scrollerEl.isConnected) {
           lockedScrollTop = scrollerEl.scrollTop;
         }
@@ -974,10 +1132,12 @@ export function mountChatOverlayBar(ctx = {}) {
       if (rel === host || (isElement(rel) && shadowRoot.contains(rel))) return;
       pointerInChat = false;
       lockedScrollTop = null;
-      updateScrollLockBadge();
       if (!pointerOnBar) {
+        cancelPendingScrollRestore();
+        clearRestoringScrollFlag();
         scheduleHideBar();
       }
+      updateScrollLockBadge();
     };
 
     boundContainer.addEventListener("pointerover", onPointerOver, { signal: containerAc.signal });
@@ -1076,7 +1236,7 @@ export function mountChatOverlayBar(ctx = {}) {
     refreshButtonStates(getLiveActiveMeta());
   });
 
-  const unsubSetting = (ctx.onSettingChange || store.onSettingChange)((key) => {
+  const unsubSetting = (ctx.onSettingChange || store.onSettingChange)((key, value) => {
     if (isAborted()) return;
     if (key === "chatOverlayEnabled" && getS().chatOverlayEnabled === false) {
       hideBarNow();
@@ -1086,6 +1246,14 @@ export function mountChatOverlayBar(ctx = {}) {
         schedulePositionUpdate();
       }
     } else if (key === "chatHoverScrollLock") {
+      const enabled = value !== undefined ? !!value : !!getS().chatHoverScrollLock;
+      if (!enabled) {
+        lockedScrollTop = null;
+        cancelPendingScrollRestore();
+        clearRestoringScrollFlag();
+      } else if ((pointerInChat || pointerOnBar) && scrollerEl && scrollerEl.isConnected) {
+        lockedScrollTop = scrollerEl.scrollTop;
+      }
       updateScrollLockBadge();
     }
   });
@@ -1093,7 +1261,7 @@ export function mountChatOverlayBar(ctx = {}) {
   const onFsChange = () => {
     syncHostParent();
     hideBarNow();
-    updateScrollLockBadge();
+    resetHoverScrollLock();
   };
   const unsubFs = playerSvc?.onFullscreenChange?.(onFsChange, { signal }) || (() => {});
 
@@ -1103,7 +1271,10 @@ export function mountChatOverlayBar(ctx = {}) {
   document.addEventListener(
     "visibilitychange",
     () => {
-      if (document.visibilityState === "hidden") hideBarNow();
+      if (document.visibilityState === "hidden") {
+        hideBarNow();
+        resetHoverScrollLock();
+      }
     },
     { signal: globalAc.signal }
   );

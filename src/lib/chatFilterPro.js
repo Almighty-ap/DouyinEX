@@ -1,7 +1,7 @@
 /**
  * 公屏增强与深度净化纯函数库（零 DOM / GM / CSS 依赖，纯 Node 可单测）：
  * - 用户名与消息正文解析（兼容中英文冒号、零宽字符与进场/点赞/分享/关注系统行）
- * - 点赞 / 分享 / 关注系统流水识别（F051）
+ * - 点赞 / 分享 / 关注系统流水识别（F051）与加分 / 亲密度里程流水识别
  * - 单房 + 全局双作用域用户黑名单 CRUD 与匹配（`dyex:blacklist`）
  * - 800ms `+1` 冷却门控
  * - 零侵入公屏悬浮操作条容器/视口双重钳位几何计算（F044）
@@ -28,6 +28,14 @@ const FOLLOW_EXACT_RE = /^关注了(?:主播|直播间|TA|ta)$/;
 const LIKE_SUFFIX_RE = /(?:为主播点赞了|给主播点赞了|给主播点了赞|点赞了直播间|点赞了)$/;
 const SHARE_SUFFIX_RE = /(?:分享|推荐)了(?:直播间|本场直播|这场直播|直播)$/;
 const FOLLOW_SUFFIX_RE = /(?:关注了主播|关注了直播间|关注了TA|关注了ta)$/;
+
+const SCORE_SUFFIX_RE =
+  /(?:为|给)主播(?:增加|贡献|加)了\s*\d+(?:,\d{3})*(?:\.\d+)?\s*[万wW]?\s*分[！!。.\s]*$/;
+
+const INTIMACY_MILESTONE_RE =
+  /解锁新里程\s*[：:]\s*[^，,。！？!?]{0,24}亲密度[^，,。！？!?]{0,16}\d+(?:,\d{3})*(?:\.\d+)?\s*[万wW]?\s*[分级]?[！!。.\s]*$/;
+const INTIMACY_GAIN_SUFFIX_RE =
+  /(?:总)?亲密度\s*(?:达到|达|提升至|升至|涨至|突破|增加|加|\+)\s*\d+(?:,\d{3})*(?:\.\d+)?\s*[万wW]?\s*[分级]?[！!。.\s]*$/;
 
 function cleanInvisible(str) {
   return String(str == null ? "" : str).replace(INVISIBLE_CHARS_RE, "");
@@ -154,6 +162,28 @@ export function isLikeShareFollowSpam(rawText, opts = {}) {
   return detectSystemSpamKind(rawText, opts) !== null;
 }
 
+/**
+ * 识别「加分 / 亲密度里程」互动系统流水：
+ * - 当 DOM 已确认含普通正文表情容器（`hasChatContentNode: true`）时严格返回 `null`，绝不误伤正常弹幕；
+ * - 直接对规范化文本匹配句尾锚定正则（不经 `COLON_SPLIT_RE` 早退，兼容含 `:`/`：` 的用户名）；
+ * - 覆盖「xxx 为主播加了 10分」「xxx解锁新里程：总亲密度达 5200」「xxx 亲密度 +10」等常见变体。
+ */
+export function detectScoreIntimacyKind(rawText, { hasChatContentNode = false } = {}) {
+  if (hasChatContentNode) return null;
+  const raw = normalizeChatText(rawText);
+  if (!raw) return null;
+
+  if (SCORE_SUFFIX_RE.test(raw)) return "score";
+  if (INTIMACY_MILESTONE_RE.test(raw)) return "intimacy";
+  if (INTIMACY_GAIN_SUFFIX_RE.test(raw)) return "intimacy";
+  return null;
+}
+
+/** 是否为加分 / 亲密度里程系统流水 */
+export function isScoreOrIntimacySpam(rawText, opts = {}) {
+  return detectScoreIntimacyKind(rawText, opts) !== null;
+}
+
 /** 是否为进场提示行（如「张三 来了」「张三 进入了直播间」「张三 加入了直播间」） */
 export function isEnterRowText(rawText, { hasChatContentNode = false } = {}) {
   if (hasChatContentNode) return false;
@@ -177,7 +207,7 @@ export function isGiftRowText(rawText, { hasChatContentNode = false } = {}) {
 
 /**
  * 判断一条公屏条目是否应弹出悬停快捷操作条：
- * 排除系统公告、空行、进场行、点赞/分享/关注流水与送礼行。
+ * 排除系统公告、空行、进场行、点赞/分享/关注流水、加分/亲密度里程流水与送礼行。
  */
 export function isOverlayActionableRow(
   rawText,
@@ -188,6 +218,7 @@ export function isOverlayActionableRow(
   if (!raw) return false;
   if (isEnterRowText(raw)) return false;
   if (isLikeShareFollowSpam(raw, { hasChatContentNode })) return false;
+  if (isScoreOrIntimacySpam(raw, { hasChatContentNode })) return false;
   if (isGiftRowText(raw, { hasChatContentNode })) return false;
   const content = extractMessageContent(raw);
   return content.length > 0;
@@ -773,15 +804,15 @@ export function buildExpandChatHeightCss() {
 
 #RightBackgroundLayout .webcast-chatroom,
 #chatroom .webcast-chatroom,
-#RightBackgroundLayout .webcast-chatroom > :has(.webcast-chatroom___list):not(.webcast-chatroom___input-container),
-#chatroom .webcast-chatroom > :has(.webcast-chatroom___list):not(.webcast-chatroom___input-container) {
+#RightBackgroundLayout .webcast-chatroom :has(.webcast-chatroom___list):not(.webcast-chatroom___input-container):not(.webcast-chatroom___list),
+#chatroom .webcast-chatroom :has(.webcast-chatroom___list):not(.webcast-chatroom___input-container):not(.webcast-chatroom___list) {
   flex: 1 1 0% !important;
   min-height: 0 !important;
   max-height: none !important;
 }
 
-#RightBackgroundLayout .webcast-chatroom___list:first-of-type,
-#chatroom .webcast-chatroom___list:first-of-type {
+#RightBackgroundLayout .webcast-chatroom___list:not([data-dyex-bottom-entry="1"]):not(.webcast-chatroom___list ~ .webcast-chatroom___list),
+#chatroom .webcast-chatroom___list:not([data-dyex-bottom-entry="1"]):not(.webcast-chatroom___list ~ .webcast-chatroom___list) {
   flex: 1 1 0% !important;
   min-height: 0 !important;
   max-height: none !important;
@@ -802,7 +833,49 @@ export function buildHideBottomEntryBarCss() {
 }
 
 /**
- * F051：安全隐藏模式 CSS（`"collapse"` 折叠隐藏 vs `"visibility"` 保留原生 display 与行高防虚拟列表滚动抖动）。
+ * 虚拟列表安全折叠隐藏 CSS（兼容抖音 `MessageVirtualList` 的 `ResizeObserver`）：
+ * - 对主列表 `.webcast-chatroom___item[${attrName}="1"]` 施加不可见 1px 折叠（绝不写 `display: none` 或 `display: block`），
+ *   使父槽 `div[data-index]` 维持 `offsetHeight === 1`（`> 0`），让 `ResizeObserver` 正常收敛行高并补渲染底部真实消息；
+ * - 对非虚拟化的底部独立进场飘条保留 `display: none !important` 以维持 0px 占位；
+ * - 全部规则统一受 `:root:not([data-dyex-safe-hide="visibility"])` 门控，不干扰 `visibility` 占位模式。
+ */
+export function buildVirtualSafeCollapseCss(attrName, comment = "") {
+  const attr = String(attrName || "").trim();
+  if (!attr) return "";
+  const cleanComment = String(comment || "")
+    .replace(/\*\//g, "* /")
+    .trim();
+  const header = cleanComment ? `/* ${cleanComment} */\n` : "";
+  const gate = ':root:not([data-dyex-safe-hide="visibility"])';
+
+  return `${header}${gate} .webcast-chatroom___item[${attr}="1"] {
+  height: 1px !important;
+  min-height: 0 !important;
+  max-height: 1px !important;
+  box-sizing: border-box !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  border: 0 !important;
+  overflow: hidden !important;
+  line-height: 0 !important;
+  font-size: 0 !important;
+  opacity: 0 !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+  user-select: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+${gate} .webcast-chatroom___bottom-message .webcast-chatroom___item[${attr}="1"],
+${gate} .webcast-chatroom___item.webcast-chatroom___bottom_message[${attr}="1"],
+${gate} .webcast-chatroom___list ~ .webcast-chatroom___list .webcast-chatroom___item[${attr}="1"] {
+  display: none !important;
+}`;
+}
+
+/**
+ * F051：安全隐藏模式 CSS（`"collapse"` 虚拟列表安全 1px 折叠 vs `"visibility"` 保留原生 display 与行高防虚拟列表滚动抖动）。
  * 折叠规则统一由 `:root:not([data-dyex-safe-hide="visibility"])` 门控，因此 `visibility` 模式下无需强写
  * `display: block !important`，完整保留 `.webcast-chatroom___item` 原生 flex/block 排版。
  */
@@ -818,10 +891,10 @@ export function buildSafeHideModeCss(mode = "collapse", { includeSpamRule = fals
 }`;
   }
   if (!includeSpamRule) return "";
-  return `/* F051: 点赞/分享/关注流水折叠隐藏（绝不调用 .remove()） */
-:root:not([data-dyex-safe-hide="visibility"]) .webcast-chatroom___item[data-dyex-purify-spam="1"] {
-  display: none !important;
-}`;
+  return buildVirtualSafeCollapseCss(
+    "data-dyex-purify-spam",
+    "F051: 点赞/分享/关注及加分/亲密度流水虚拟列表安全折叠隐藏（绝不调用 .remove()）"
+  );
 }
 
 /**
@@ -832,13 +905,16 @@ export function buildChatPurifyCss({
   chatExpandHeight = false,
   chatHideBottomEntryBar = false,
   chatHideLikeShare = false,
+  chatHideScoreIntimacy = false,
   chatSafeHideMode = "collapse",
 } = {}) {
   const parts = [];
   if (chatStripBadges) parts.push(buildStripBadgesCss());
   if (chatExpandHeight) parts.push(buildExpandChatHeightCss());
   if (chatHideBottomEntryBar) parts.push(buildHideBottomEntryBarCss());
-  const hideCss = buildSafeHideModeCss(chatSafeHideMode, { includeSpamRule: !!chatHideLikeShare });
+  const hideCss = buildSafeHideModeCss(chatSafeHideMode, {
+    includeSpamRule: !!(chatHideLikeShare || chatHideScoreIntimacy),
+  });
   if (hideCss) parts.push(hideCss);
   return parts.join("\n\n");
 }

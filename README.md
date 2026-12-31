@@ -7,7 +7,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Tampermonkey-✔-499C3B?style=for-the-badge&logo=tampermonkey&logoColor=white" />
-  <img src="https://img.shields.io/badge/version-0.2.3-fe2c55?style=for-the-badge" />
+  <img src="https://img.shields.io/badge/version-0.2.4-fe2c55?style=for-the-badge" />
   <img src="https://img.shields.io/badge/UserScript-ES2020-fe2c55?style=for-the-badge" />
   <img src="https://img.shields.io/badge/抖音直播-live.douyin.com_%7C_www.douyin.com-000000?style=for-the-badge&logo=tiktok&logoColor=white" />
   <img src="https://img.shields.io/badge/License-MIT-2ea44f?style=for-the-badge" />
@@ -211,6 +211,20 @@ node --test tests/core-registry.test.js
 ---
 
 ## 更新日志
+
+### v0.2.4（2027-01-01）
+
+- **修复**：
+  - **重复弹幕防抖防清屏**：新增 `createDomRepeatTracker`，按 10s 窗口固定记录唯一放行消息（支持 `msgId` 幂等与同节点渐进渲染/重扫快路径），结合叶级用户名 DOM 提取与正文表情 `alt` 识别，避免粉丝牌/徽章变动及 React 虚拟列表槽位复用导致已放行弹幕自我误杀或整屏清空。
+  - **公屏观察器收敛**：新增 `collectEnclosingChatItem`，仅向上归属变更节点所在条目，避免变更扩散重扫；次级飘条订阅改为按需动态启用。
+  - **高流速虚拟列表安全折叠**：新增 `buildVirtualSafeCollapseCss`，主列表隐藏行（屏蔽/黑名单/净化）改为不可见 `1px` 折叠（不写 `display: none`，保留原生 `display` 让 `ResizeObserver` 正常收敛行高并补渲染底部消息）；底部非虚拟化独立飘条保留 `display: none` 0px 折叠；统一受 `:root:not([data-dyex-safe-hide="visibility"])` 门控，不干扰占位隐藏模式。
+  - **公屏滚动容器探测加固**：`resolveChatScrollerInfo` 优先命中已产生纵向溢出的实际滚动容器（兼容初始未溢出后的复探与浅层子容器/祖先回溯），改善悬停锁滚与拉高公屏稳定性。
+- **新增**：
+  - **屏蔽加分 / 亲密度里程流水**：在「弹幕与公屏 → 公屏深度净化」新增独立开关（默认关闭，`chatHideScoreIntimacy`），识别「为主播加了 XX分」「解锁新里程：总亲密度达 XXXX」等互动提示行；当条目含普通正文表情容器时严格豁免，避免误杀正常讨论发言；悬浮操作条同步排除此类流水。
+- **已知说明 / 验证情况**：
+  - 单元测试：`node --test tests/*.test.js` 287/287 通过，`node --check dist/douyinex.user.js` 通过。
+  - 实机已验证：单开 10s 重复屏蔽连续观察无清屏无复用自隐、开关切换不清屏、高流速 `1px` 折叠与 `visibility` 占位模式对照、悬停锁滚/滚轮/移出/网页全屏/后台切回/关闭锁滚与快捷条、真实「为主播加了 XX分」屏蔽及普通含分发言无误杀、进场与非系统点赞分享屏蔽。
+  - 暂未覆盖/待后续观察：开启态下真实「解锁新里程：总亲密度达 XXXX」同节点可逆切换、`99+` 未读提示条、系统级完全全屏回归；退出全屏后的普通模式下偶见公屏顶部与右上角导航栏重叠，后续单独排查。
 
 ### v0.2.3（2026-12-31）
 

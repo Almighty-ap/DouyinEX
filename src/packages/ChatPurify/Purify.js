@@ -3,7 +3,7 @@
  * - F046 精简用户名前缀徽章（CSS，严格豁免正文表情 img）
  * - F047 隐藏右侧榜单/活动条并拉高公屏列表（CSS）
  * - F051 隐藏底部独立进场条（`.webcast-chatroom___bottom-message` / `chatLists[1]`）、
- *        屏蔽「点赞/分享/关注」系统流水（经共享 `ctx.chatObserver` 监听，虚拟列表复用安全）与
+ *        屏蔽「点赞/分享/关注」与「加分/亲密度里程」系统流水（经共享 `ctx.chatObserver` 监听，虚拟列表复用安全）与
  *        可选 `visibility: hidden` 占位隐藏防抖模式（通过 `document.documentElement.dataset.dyexSafeHide`
  *        协同门控所有折叠规则，绝不覆盖原生 flex 布局）。
  *
@@ -17,6 +17,7 @@ import { createChatObserver } from "../../core/chatObserver.js";
 import {
   normalizeChatText,
   isLikeShareFollowSpam,
+  isScoreOrIntimacySpam,
   buildChatPurifyCss,
 } from "../../lib/chatFilterPro.js";
 
@@ -35,8 +36,13 @@ const PURIFY_SETTING_KEYS = new Set([
   "chatExpandHeight",
   "chatHideBottomEntryBar",
   "chatHideLikeShare",
+  "chatHideScoreIntimacy",
   "chatSafeHideMode",
 ]);
+
+function hasActiveSpamFilter(s) {
+  return !!(s?.chatHideLikeShare || s?.chatHideScoreIntimacy);
+}
 
 /** 挂载公屏深度净化模块（绑定至 ctx.signal 与 ctx.onCleanup，切房零残留） */
 export function mountChatPurify(ctx = {}) {
@@ -79,6 +85,7 @@ export function mountChatPurify(ctx = {}) {
       chatExpandHeight: !!s.chatExpandHeight,
       chatHideBottomEntryBar: !!s.chatHideBottomEntryBar,
       chatHideLikeShare: !!s.chatHideLikeShare,
+      chatHideScoreIntimacy: !!s.chatHideScoreIntimacy,
       chatSafeHideMode: safeMode,
     });
     if (css) {
@@ -120,23 +127,28 @@ export function mountChatPurify(ctx = {}) {
 
   function evaluateItem(item) {
     if (isAborted() || !isElement(item)) return;
-    if (!getS().chatHideLikeShare) {
+    const s = getS();
+    const hideLike = !!s.chatHideLikeShare;
+    const hideScore = !!s.chatHideScoreIntimacy;
+    if (!hideLike && !hideScore) {
       if (item.hasAttribute(SPAM_ATTR)) item.removeAttribute(SPAM_ATTR);
       return;
     }
 
-    if (item.matches?.(CHAT_SYSTEM_SEL) || item.querySelector?.(CHAT_SYSTEM_SEL)) {
-      if (item.hasAttribute(SPAM_ATTR)) item.removeAttribute(SPAM_ATTR);
-      return;
-    }
-
+    const isSystemNode = !!(
+      item.matches?.(CHAT_SYSTEM_SEL) || item.querySelector?.(CHAT_SYSTEM_SEL)
+    );
     const rawText = normalizeChatText(item.textContent);
     const hasChatContentNode = !!item.querySelector?.(CHAT_CONTENT_SEL);
-    const sig = `${hasChatContentNode ? 1 : 0}\0${rawText}`;
+    const sig = `${hideLike ? 1 : 0}${hideScore ? 1 : 0}\0${isSystemNode ? 1 : 0}\0${hasChatContentNode ? 1 : 0}\0${rawText}`;
     if (itemCache.get(item) === sig) return;
     itemCache.set(item, sig);
 
-    if (isLikeShareFollowSpam(rawText, { hasChatContentNode })) {
+    const matchLike =
+      hideLike && !isSystemNode && isLikeShareFollowSpam(rawText, { hasChatContentNode });
+    const matchScore = hideScore && isScoreOrIntimacySpam(rawText, { hasChatContentNode });
+
+    if (matchLike || matchScore) {
       item.setAttribute(SPAM_ATTR, "1");
     } else if (item.hasAttribute(SPAM_ATTR)) {
       item.removeAttribute(SPAM_ATTR);
@@ -144,7 +156,7 @@ export function mountChatPurify(ctx = {}) {
   }
 
   function scanList(targetList = null) {
-    if (isAborted() || !getS().chatHideLikeShare) return;
+    if (isAborted() || !hasActiveSpamFilter(getS())) return;
     const scope = targetList || doc;
     scope.querySelectorAll?.(CHAT_ITEM_SEL).forEach(evaluateItem);
   }
@@ -166,15 +178,15 @@ export function mountChatPurify(ctx = {}) {
   const unsubObs = chatObs.subscribe({
     id: "chat-purify",
     signal,
-    isActive: () => !isAborted() && !!getS().chatHideLikeShare,
+    isActive: () => !isAborted() && hasActiveSpamFilter(getS()),
     onItems(items) {
-      if (isAborted() || !getS().chatHideLikeShare) return;
+      if (isAborted() || !hasActiveSpamFilter(getS())) return;
       items.forEach(evaluateItem);
     },
     onListChange(listEl) {
       if (isAborted()) return;
       syncBottomEntryStrip();
-      if (listEl && getS().chatHideLikeShare) {
+      if (listEl && hasActiveSpamFilter(getS())) {
         scanList(listEl);
       }
     },
@@ -185,7 +197,7 @@ export function mountChatPurify(ctx = {}) {
     applyStyles();
     syncBottomEntryStrip();
     chatObs.refresh();
-    if (!getS().chatHideLikeShare) {
+    if (!hasActiveSpamFilter(getS())) {
       clearAllSpamMarkers();
     } else {
       scanList(chatObs.getListElement?.() || doc);
