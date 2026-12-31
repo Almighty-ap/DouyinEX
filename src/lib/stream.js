@@ -201,7 +201,7 @@ function extractPrimaryStreamUrl(obj) {
  * 收集单个房间上下文对象的身份标识（区分显式 web_rid 与内部 room_id），
  * 仅检查当前房间字段，严禁遍历推荐/相关房间数组。
  */
-function collectPrimaryIds(obj) {
+export function collectRoomContextIds(obj) {
   const explicitWebRids = new Set();
   const allIds = new Set();
 
@@ -281,8 +281,8 @@ function buildBracePairs(text) {
   return pairs;
 }
 
-/** 当缺少 roomInfo/roomStore 外壳时，按 web_rid 所在最小封闭 JSON 对象精准定位 stream_url */
-function findStreamByWebRidContext(text, rid) {
+/** 当缺少 roomInfo/roomStore 外壳时，按 web_rid 所在最小封闭 JSON 对象精准定位流 */
+function findByWebRidContext(text, rid, extractFn) {
   const re = /"(?:web_rid|webRid|enter_room_id)"\s*:\s*"?([^",\s}]+)"?/g;
   const matchPositions = [];
   let m;
@@ -308,33 +308,23 @@ function findStreamByWebRidContext(text, rid) {
       } catch {
         continue;
       }
-      const ids = collectPrimaryIds(obj);
+      const ids = collectRoomContextIds(obj);
       if (!ids.allIds.has(rid)) continue;
-      const streams = extractPrimaryStreamUrl(obj);
-      if (streams) return streams;
+      const result = extractFn(obj, "paceF-fallback");
+      if (result) return result;
     }
   }
   return null;
 }
 
-/** 直接解析 `/webcast/room/web/enter/` JSON 响应对象（兼容 earlyHooks 缓存包装 `{ webRid, payload }`） */
-export function parseStreamsFromRoomEnter(input) {
-  if (!isPlainObject(input)) return null;
-  const payload = isPlainObject(input.payload) ? input.payload : input;
-  return extractPrimaryStreamUrl(payload);
-}
-
-export const extractStreamsFromRoomEnter = parseStreamsFromRoomEnter;
-
 /**
- * 上下文作用域流提取（FIX BUG-2）：
- * - 支持直接传入 `/webcast/room/web/enter/` JSON 对象或 earlyHooks 缓存条目；
- * - 传入 `__pace_f` 时优先匹配 `"roomInfo"` / `"roomStore"` 及当前 `webRid` 上下文，
- *   避免误抓尾部推荐直播间或旧房间残留流。
+ * 共享的单遍 `__pace_f` 作用域解析引擎（供 `stream.js` 与 `streamData.js` 复用，避免重复 `paceToText` 与 JSON 扫描）。
+ * `extractFromObject(obj, source)` 由调用方决定提取旧版 `{ flv, hls }` 或富结构 `StreamBundle`。
  */
-export function extractStreamFromPaceF(chunks, webRid = null) {
+export function resolveScopedPaceFStream(chunks, webRid, extractFromObject, { onDirectObject = null } = {}) {
+  if (typeof extractFromObject !== "function") return null;
   if (isPlainObject(chunks)) {
-    return parseStreamsFromRoomEnter(chunks);
+    return onDirectObject ? onDirectObject(chunks) : extractFromObject(chunks, "direct");
   }
 
   const text = paceToText(chunks);
@@ -348,21 +338,21 @@ export function extractStreamFromPaceF(chunks, webRid = null) {
     // 1. 优先命中匹配当前 webRid 的 roomInfo（最新优先）
     for (let i = roomInfos.length - 1; i >= 0; i--) {
       const { obj } = roomInfos[i];
-      if (!collectPrimaryIds(obj).allIds.has(rid)) continue;
-      const streams = extractPrimaryStreamUrl(obj);
-      if (streams) return streams;
+      if (!collectRoomContextIds(obj).allIds.has(rid)) continue;
+      const res = extractFromObject(obj, "paceF");
+      if (res) return res;
     }
 
     // 2. 其次命中匹配当前 webRid 的 roomStore（处理 webRid 位于 roomInfo 兄弟字段的情形）
     for (let i = roomStores.length - 1; i >= 0; i--) {
       const { obj } = roomStores[i];
-      if (!collectPrimaryIds(obj).allIds.has(rid)) continue;
-      const streams = extractPrimaryStreamUrl(obj);
-      if (streams) return streams;
+      if (!collectRoomContextIds(obj).allIds.has(rid)) continue;
+      const res = extractFromObject(obj, "paceF");
+      if (res) return res;
     }
 
     // 3. 无 roomInfo/roomStore 匹配时，按 web_rid 最小封闭对象定位
-    const byRid = findStreamByWebRidContext(text, rid);
+    const byRid = findByWebRidContext(text, rid, extractFromObject);
     if (byRid) return byRid;
 
     // 4. 若所有 roomInfo/roomStore 均未标注显式 web_rid（最小夹具兼容），安全回退；
@@ -370,12 +360,12 @@ export function extractStreamFromPaceF(chunks, webRid = null) {
     const fallbackContexts = [...roomInfos.slice().reverse(), ...roomStores.slice().reverse()];
     if (fallbackContexts.length > 0) {
       const hasExplicitRid = fallbackContexts.some(
-        ({ obj }) => collectPrimaryIds(obj).explicitWebRids.size > 0
+        ({ obj }) => collectRoomContextIds(obj).explicitWebRids.size > 0
       );
       if (hasExplicitRid) return null;
       for (const { obj } of fallbackContexts) {
-        const streams = extractPrimaryStreamUrl(obj);
-        if (streams) return streams;
+        const res = extractFromObject(obj, "paceF");
+        if (res) return res;
       }
       return null;
     }
@@ -387,22 +377,44 @@ export function extractStreamFromPaceF(chunks, webRid = null) {
   } else {
     // 未提供 webRid：优先取最新有效 roomInfo / roomStore，天然忽略尾部推荐/侧边栏房间流
     for (let i = roomInfos.length - 1; i >= 0; i--) {
-      const streams = extractPrimaryStreamUrl(roomInfos[i].obj);
-      if (streams) return streams;
+      const res = extractFromObject(roomInfos[i].obj, "paceF");
+      if (res) return res;
     }
     for (let i = roomStores.length - 1; i >= 0; i--) {
-      const streams = extractPrimaryStreamUrl(roomStores[i].obj);
-      if (streams) return streams;
+      const res = extractFromObject(roomStores[i].obj, "paceF");
+      if (res) return res;
     }
   }
 
   // 兜底：无 roomInfo/roomStore 外壳的极简文本，按顺序取首个有效 stream_url
   const allStreams = extractAllJsonObjects(text, "stream_url");
   for (const item of allStreams) {
-    const normalized = normalizeStreamUrl(item.obj);
-    if (normalized) return normalized;
+    const res = extractFromObject(item.obj, "paceF-fallback");
+    if (res) return res;
   }
   return null;
+}
+
+/** 直接解析 `/webcast/room/web/enter/` JSON 响应对象（兼容 earlyHooks 缓存包装 `{ webRid, payload }`） */
+export function parseStreamsFromRoomEnter(input) {
+  if (!isPlainObject(input)) return null;
+  const payload = isPlainObject(input.payload) ? input.payload : input;
+  return extractPrimaryStreamUrl(payload);
+}
+
+/**
+ * 上下文作用域流提取（FIX BUG-2）：
+ * - 支持直接传入 `/webcast/room/web/enter/` JSON 对象或 earlyHooks 缓存条目；
+ * - 传入 `__pace_f` 时优先匹配 `"roomInfo"` / `"roomStore"` 及当前 `webRid` 上下文，
+ *   避免误抓尾部推荐直播间或旧房间残留流。
+ */
+export function extractStreamFromPaceF(chunks, webRid = null) {
+  return resolveScopedPaceFStream(
+    chunks,
+    webRid,
+    (obj) => extractPrimaryStreamUrl(obj),
+    { onDirectObject: parseStreamsFromRoomEnter }
+  );
 }
 
 /** 向后兼容别名 */

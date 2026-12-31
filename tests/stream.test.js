@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import * as streamMod from "../src/lib/stream.js";
 import {
   extractJsonObject,
   extractStreamFromPaceF,
@@ -8,6 +9,8 @@ import {
   parseStreams,
   pickUrl,
   listQualities,
+  collectRoomContextIds,
+  resolveScopedPaceFStream,
 } from "../src/lib/stream.js";
 
 // 模拟 window.__pace_f：数据被拆成多段，且 stream_url 内含带括号的字符串
@@ -273,4 +276,24 @@ test("BUG-2: 直接解析 /webcast/room/web/enter/ JSON 响应及 earlyHooks 缓
   assert.equal(fromSdk.flv.FULL_HD1, "https://pull.example/sdk_origin.flv");
   assert.equal(fromSdk.flv.SD2, "https://pull.example/sdk_hd.flv");
   assert.equal(fromSdk.hls.FULL_HD1, "https://pull.example/sdk_origin.m3u8");
+});
+
+test("stream.js: 移除死导出 extractStreamsFromRoomEnter 并暴露共享单遍作用域解析引擎", () => {
+  assert.equal("extractStreamsFromRoomEnter" in streamMod, false);
+  assert.equal(typeof collectRoomContextIds, "function");
+  assert.equal(typeof resolveScopedPaceFStream, "function");
+
+  const ids = collectRoomContextIds({
+    roomInfo: { web_rid: "778899", room: { id_str: "990011" } },
+  });
+  assert.equal(ids.explicitWebRids.has("778899"), true);
+  assert.equal(ids.allIds.has("990011"), true);
+
+  let extractCalls = 0;
+  const res = resolveScopedPaceFStream(pace, null, (obj, source) => {
+    extractCalls += 1;
+    return { source, hasRoom: !!obj?.room };
+  });
+  assert.deepEqual(res, { source: "paceF", hasRoom: true });
+  assert.equal(extractCalls, 1);
 });

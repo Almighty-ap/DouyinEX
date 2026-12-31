@@ -4,6 +4,7 @@
  */
 
 export const HISTORY_MAX = 50;
+export const HISTORY_CAPACITY_MAX = 200;
 
 function capOf(max) {
   const n = Math.floor(Number(max));

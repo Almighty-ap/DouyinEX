@@ -1,8 +1,7 @@
 /**
- * DOM 辅助兼容层（委派核心样式与跨 realm 判定，纯 Node 安全）。
+ * DOM 辅助兼容层（委派跨 realm 判定，纯 Node 安全）。
  */
 
-import { applyStyle, removeStyle } from "../core/styles.js";
 import { isElement } from "../core/player.js";
 
 export { isElement };
@@ -22,11 +21,6 @@ export function sleep(ms, signal = null) {
   });
 }
 
-export function randomInt(min, max) {
-  if (max < min) [min, max] = [max, min];
-  return Math.floor(Math.random() * (max - min + 1)) + min;
-}
-
 /** 轮询等待选择器出现，超时或 signal 中止返回 null */
 export async function waitFor(selector, timeout = 15000, interval = 300, signal = null) {
   if (typeof document === "undefined" || signal?.aborted) return null;
@@ -38,16 +32,6 @@ export async function waitFor(selector, timeout = 15000, interval = 300, signal 
     await sleep(interval, signal);
   }
   return signal?.aborted ? null : document.querySelector(selector);
-}
-
-/** 注入/更新 Light DOM 样式（无 document.head 时静默跳过，兼容 document-start） */
-export function injectStyle(id, css) {
-  if (typeof document === "undefined" || !document.head) return null;
-  if (!css) {
-    removeStyle(document.head, id);
-    return null;
-  }
-  return applyStyle(document.head, id, css);
 }
 
 let toastTimer = null;

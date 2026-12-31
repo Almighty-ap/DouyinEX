@@ -167,12 +167,46 @@ function placeCaretAtEnd(el, doc) {
   selectEditorContents(el, doc, { collapseToEnd: true });
 }
 
+function isByteDanceEditorKit(editor) {
+  if (!editor) return false;
+  const isExplicitSlate =
+    typeof editor.getAttribute === "function" &&
+    editor.getAttribute("data-slate-editor") === "true";
+  if (isExplicitSlate) return false;
+
+  if (editor.classList?.contains?.("editor-kit-container")) return true;
+  if (typeof editor.matches === "function") {
+    try {
+      if (editor.matches(".editor-kit-container")) return true;
+    } catch {}
+  }
+  if (typeof editor.querySelector === "function") {
+    try {
+      if (editor.querySelector('.ace-line, [data-string="true"][data-leaf="true"]')) {
+        return true;
+      }
+    } catch {}
+  }
+  return false;
+}
+
+function hasEditorContent(el) {
+  if (!el) return false;
+  if (getEditorText(el).length > 0) return true;
+  try {
+    return typeof el.querySelector === "function" && !!el.querySelector("img");
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 将焦点可靠迁移到 Light DOM `[contenteditable="true"]` 编辑器：
  * 当由 Open Shadow DOM（如 `#dyex-panel-host`）按钮触发时，`document.activeElement` 为 Shadow 宿主，
- * 需先显式 blur Shadow DOM 内部聚焦节点与宿主，再聚焦 Light DOM 编辑器，并在必要时以 Range 辅助拉回焦点。
+ * 需先显式 blur Shadow DOM 内部聚焦节点与宿主，再聚焦 Light DOM 编辑器；
+ * 对 ByteDance EditorKit 禁用 Range.collapse(false) 以免污染内部光标偏移。
  */
-function focusEditor(el, doc) {
+function focusEditor(el, doc, { editorKit = isByteDanceEditorKit(el) } = {}) {
   if (!el || !doc) return false;
   const active = doc.activeElement;
   if (active && active !== el && !(typeof el.contains === "function" && el.contains(active))) {
@@ -194,7 +228,7 @@ function focusEditor(el, doc) {
     } catch {}
   }
   if (!editorFocused(el, doc)) {
-    selectEditorContents(el, doc, { collapseToEnd: true });
+    if (!editorKit) selectEditorContents(el, doc, { collapseToEnd: true });
     try {
       el.focus();
     } catch {}
@@ -252,10 +286,11 @@ function dispatchInputFallback(el, value, doc) {
 /**
  * 覆盖输入框内容（空文本即清空）。
  * 1. 先从 Shadow DOM（如 `#dyex-panel-host`）可靠迁出焦点并聚焦 Light DOM `[contenteditable="true"]`；
- * 2. 优先通过 `Range`/`Selection` 选中编辑器内全部现有内容（回退 `execCommand("selectAll")`），
- *    再走 `execCommand("insertText" / "delete")` 触发 Slate / EditorKit 内部输入管线；
- * 3. 若首次未完全覆写则显式 `selectAll + delete + insertText` 重试，必要时派发 `InputEvent` 兜底，
- *    并严格校验编辑器最终文本与目标一致。
+ * 2. 对 ByteDance EditorKit（`.editor-kit-container` / `.ace-line`）严格禁用 `Range.selectNodeContents`
+ *    与直接写 `el.textContent` 的 `dispatchInputFallback`，仅走 `execCommand("selectAll") + delete`
+ *    并确认确实清空后再 `insertText`（避免旧草稿拼接且绝不假报成功）；
+ * 3. 对标准 Slate 编辑器保持 `Range`/`Selection` 优先 → `selectAll` 重试 → `InputEvent` 兜底，
+ *    严格以 `matchesEditorText` 精确相等判定成功。
  */
 export function setEditorText(el, text, overrideDoc = null) {
   const target = resolveEditableTarget(el);
@@ -263,8 +298,9 @@ export function setEditorText(el, text, overrideDoc = null) {
   const doc = target.ownerDocument || getDoc(overrideDoc);
   if (!doc) return false;
   const value = text == null ? "" : String(text);
+  const editorKit = isByteDanceEditorKit(target);
 
-  if (!focusEditor(target, doc)) {
+  if (!focusEditor(target, doc, { editorKit })) {
     clearPageSelection(target, doc);
     return false;
   }
@@ -277,16 +313,20 @@ export function setEditorText(el, text, overrideDoc = null) {
 
   const tryExecReplace = (useExplicitSelectAll) => {
     if (!hasExec) return false;
-    if (!focusEditor(target, doc)) return false;
+    if (!focusEditor(target, doc, { editorKit })) return false;
 
     if (useExplicitSelectAll) {
       try {
         doc.execCommand("selectAll", false);
       } catch {}
-      if (value && getEditorText(target)) {
+      if (hasEditorContent(target)) {
         try {
           doc.execCommand("delete", false);
         } catch {}
+        // EditorKit 若未彻底清空旧草稿，严禁直接 insertText 导致两段文本拼接截断
+        if (editorKit && value && hasEditorContent(target)) {
+          return false;
+        }
       }
     } else {
       selectEditorContents(target, doc);
@@ -294,7 +334,9 @@ export function setEditorText(el, text, overrideDoc = null) {
 
     try {
       if (!value) {
-        doc.execCommand("delete", false);
+        if (!useExplicitSelectAll || hasEditorContent(target)) {
+          doc.execCommand("delete", false);
+        }
         return matchesEditorText(target, "");
       }
       const cmdOk = doc.execCommand("insertText", false, value);
@@ -304,14 +346,19 @@ export function setEditorText(el, text, overrideDoc = null) {
     }
   };
 
-  let ok = tryExecReplace(false);
-  if (!ok) ok = tryExecReplace(true);
-  if (!ok && focusEditor(target, doc)) {
-    ok = dispatchInputFallback(target, value, doc);
+  let ok = false;
+  if (editorKit) {
+    ok = tryExecReplace(true);
+  } else {
+    ok = tryExecReplace(false);
+    if (!ok) ok = tryExecReplace(true);
+    if (!ok && focusEditor(target, doc, { editorKit })) {
+      ok = dispatchInputFallback(target, value, doc);
+    }
   }
 
   if (ok) {
-    if (value) placeCaretAtEnd(target, doc);
+    if (value && !editorKit) placeCaretAtEnd(target, doc);
     return true;
   }
 
@@ -319,8 +366,22 @@ export function setEditorText(el, text, overrideDoc = null) {
   return false;
 }
 
+function tryClearEditorKit(el, doc) {
+  const target = resolveEditableTarget(el);
+  if (!target || !doc || typeof doc.execCommand !== "function") return false;
+  if (!hasEditorContent(target)) return true;
+  if (!focusEditor(target, doc, { editorKit: true })) return false;
+  try {
+    doc.execCommand("selectAll", false);
+    doc.execCommand("delete", false);
+  } catch {
+    return false;
+  }
+  return !hasEditorContent(target);
+}
+
 /**
- * 异步可靠写入：应对从 Open Shadow DOM 刚点击按钮后 Chromium 焦点迁移滞后一个微任务/帧的边界场景。
+ * 异步可靠写入：应对从 Open Shadow DOM 刚点击按钮后 Chromium 焦点迁移或 EditorKit 模型清理滞后一个微任务/帧的边界场景。
  */
 async function setEditorTextWithRetry(el, text, { doc = getDoc(), signal = null } = {}) {
   if (setEditorText(el, text, doc)) return true;
@@ -329,12 +390,28 @@ async function setEditorTextWithRetry(el, text, { doc = getDoc(), signal = null 
   await Promise.resolve();
   if (signal?.aborted) return false;
   const latest1 = el?.isConnected ? el : findChatInput(doc);
-  if (isChatInputReady(latest1) && setEditorText(latest1, text, doc)) return true;
+  if (isChatInputReady(latest1)) {
+    const resolvedDoc = latest1.ownerDocument || doc;
+    if (isByteDanceEditorKit(latest1) && text && hasEditorContent(latest1)) {
+      tryClearEditorKit(latest1, resolvedDoc);
+      await Promise.resolve();
+      if (signal?.aborted) return false;
+    }
+    if (setEditorText(latest1, text, doc)) return true;
+  }
 
   await sleep(16, signal);
   if (signal?.aborted) return false;
   const latest2 = el?.isConnected ? el : findChatInput(doc);
-  if (isChatInputReady(latest2) && setEditorText(latest2, text, doc)) return true;
+  if (isChatInputReady(latest2)) {
+    const resolvedDoc = latest2.ownerDocument || doc;
+    if (isByteDanceEditorKit(latest2) && text && hasEditorContent(latest2)) {
+      tryClearEditorKit(latest2, resolvedDoc);
+      await sleep(16, signal);
+      if (signal?.aborted) return false;
+    }
+    if (setEditorText(latest2, text, doc)) return true;
+  }
 
   return false;
 }

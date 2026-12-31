@@ -3,8 +3,9 @@
  * - F046 精简用户名前缀徽章（CSS，严格豁免正文表情 img）
  * - F047 隐藏右侧榜单/活动条并拉高公屏列表（CSS）
  * - F051 隐藏底部独立进场条（`.webcast-chatroom___bottom-message` / `chatLists[1]`）、
- *        屏蔽「点赞/分享/关注」系统流水（MutationObserver，虚拟列表复用安全）与
- *        可选 `visibility: hidden` 占位隐藏防抖模式。
+ *        屏蔽「点赞/分享/关注」系统流水（经共享 `ctx.chatObserver` 监听，虚拟列表复用安全）与
+ *        可选 `visibility: hidden` 占位隐藏防抖模式（通过 `document.documentElement.dataset.dyexSafeHide`
+ *        协同门控所有折叠规则，绝不覆盖原生 flex 布局）。
  *
  * 硬约束：严禁对任何 React 虚拟列表节点调用 `.remove()`；全局使用 `isElement`。
  */
@@ -12,6 +13,7 @@
 import { storage } from "../../core/storage.js";
 import * as coreStyles from "../../core/styles.js";
 import { isElement } from "../../core/player.js";
+import { createChatObserver } from "../../core/chatObserver.js";
 import {
   normalizeChatText,
   isLikeShareFollowSpam,
@@ -21,6 +23,7 @@ import {
 export const PURIFY_STYLE_ID = "dyex-chat-purify";
 export const SPAM_ATTR = "data-dyex-purify-spam";
 export const BOTTOM_ENTRY_ATTR = "data-dyex-bottom-entry";
+export const SAFE_HIDE_ROOT_ATTR = "data-dyex-safe-hide";
 
 const CHAT_LIST_SEL = ".webcast-chatroom___list";
 const CHAT_ITEM_SEL = ".webcast-chatroom___item";
@@ -35,52 +38,53 @@ const PURIFY_SETTING_KEYS = new Set([
   "chatSafeHideMode",
 ]);
 
-function collectItemsFromNode(node, outSet) {
-  if (!node) return;
-  if (isElement(node)) {
-    if (node.matches(CHAT_ITEM_SEL)) outSet.add(node);
-    const ancestor = typeof node.closest === "function" ? node.closest(CHAT_ITEM_SEL) : null;
-    if (ancestor) outSet.add(ancestor);
-    node.querySelectorAll?.(CHAT_ITEM_SEL).forEach((el) => outSet.add(el));
-    return;
-  }
-  const parent = node.parentElement;
-  if (isElement(parent)) {
-    const ancestor = typeof parent.closest === "function" ? parent.closest(CHAT_ITEM_SEL) : null;
-    if (ancestor) outSet.add(ancestor);
-  }
-}
-
 /** 挂载公屏深度净化模块（绑定至 ctx.signal 与 ctx.onCleanup，切房零残留） */
 export function mountChatPurify(ctx = {}) {
-  if (typeof document === "undefined") return () => {};
+  const doc = ctx.doc || (typeof document !== "undefined" ? document : null);
+  if (!doc) return () => {};
 
   const store = ctx.storage || storage;
   const styleSvc = ctx.styles || coreStyles;
   const signal = ctx.signal || null;
 
-  const getS = () => (typeof ctx.getSettings === "function" ? ctx.getSettings() : store.getSettings());
+  const getS = () =>
+    typeof ctx.getSettings === "function" ? ctx.getSettings() : store.getSettings();
   let disposed = false;
   const isAborted = () => !!signal?.aborted || disposed;
 
-  let listEl = null;
-  let observer = null;
-  let itemCache = new WeakMap(); // Element -> last checked text
+  let itemCache = new WeakMap(); // Element -> last checked text signature
+
+  function syncSafeHideRootAttr(mode) {
+    const rootEl = doc.documentElement;
+    if (!rootEl) return;
+    if (mode === "visibility") {
+      if (rootEl.dataset) rootEl.dataset.dyexSafeHide = "visibility";
+      else rootEl.setAttribute?.(SAFE_HIDE_ROOT_ATTR, "visibility");
+    } else if (rootEl.dataset && "dyexSafeHide" in rootEl.dataset) {
+      delete rootEl.dataset.dyexSafeHide;
+    } else {
+      rootEl.removeAttribute?.(SAFE_HIDE_ROOT_ATTR);
+    }
+  }
 
   function applyStyles() {
-    if (isAborted() || !document.head) return;
+    if (isAborted()) return;
     const s = getS();
+    const safeMode = s.chatSafeHideMode === "visibility" ? "visibility" : "collapse";
+    syncSafeHideRootAttr(safeMode);
+
+    if (!doc.head) return;
     const css = buildChatPurifyCss({
       chatStripBadges: !!s.chatStripBadges,
       chatExpandHeight: !!s.chatExpandHeight,
       chatHideBottomEntryBar: !!s.chatHideBottomEntryBar,
       chatHideLikeShare: !!s.chatHideLikeShare,
-      chatSafeHideMode: s.chatSafeHideMode === "visibility" ? "visibility" : "collapse",
+      chatSafeHideMode: safeMode,
     });
     if (css) {
-      styleSvc.applyStyle(document.head, PURIFY_STYLE_ID, css);
+      styleSvc.applyStyle(doc.head, PURIFY_STYLE_ID, css);
     } else {
-      styleSvc.removeStyle(document.head, PURIFY_STYLE_ID);
+      styleSvc.removeStyle(doc.head, PURIFY_STYLE_ID);
     }
   }
 
@@ -88,7 +92,7 @@ export function mountChatPurify(ctx = {}) {
   function syncBottomEntryStrip() {
     if (isAborted()) return;
     const hideBottom = !!getS().chatHideBottomEntryBar;
-    const lists = document.querySelectorAll(CHAT_LIST_SEL);
+    const lists = doc.querySelectorAll?.(CHAT_LIST_SEL) || [];
     lists.forEach((el, idx) => {
       if (!isElement(el)) return;
       if (hideBottom && idx >= 1) {
@@ -102,32 +106,32 @@ export function mountChatPurify(ctx = {}) {
   }
 
   function clearAllSpamMarkers() {
-    document.querySelectorAll(`[${SPAM_ATTR}]`).forEach((el) => {
+    doc.querySelectorAll?.(`[${SPAM_ATTR}]`).forEach((el) => {
       el.removeAttribute(SPAM_ATTR);
     });
     itemCache = new WeakMap();
   }
 
   function clearAllBottomMarkers() {
-    document.querySelectorAll(`[${BOTTOM_ENTRY_ATTR}]`).forEach((el) => {
+    doc.querySelectorAll?.(`[${BOTTOM_ENTRY_ATTR}]`).forEach((el) => {
       el.removeAttribute(BOTTOM_ENTRY_ATTR);
     });
   }
 
   function evaluateItem(item) {
-    if (!isElement(item)) return;
+    if (isAborted() || !isElement(item)) return;
     if (!getS().chatHideLikeShare) {
       if (item.hasAttribute(SPAM_ATTR)) item.removeAttribute(SPAM_ATTR);
       return;
     }
 
-    if (item.matches(CHAT_SYSTEM_SEL) || item.querySelector(CHAT_SYSTEM_SEL)) {
+    if (item.matches?.(CHAT_SYSTEM_SEL) || item.querySelector?.(CHAT_SYSTEM_SEL)) {
       if (item.hasAttribute(SPAM_ATTR)) item.removeAttribute(SPAM_ATTR);
       return;
     }
 
     const rawText = normalizeChatText(item.textContent);
-    const hasChatContentNode = !!item.querySelector(CHAT_CONTENT_SEL);
+    const hasChatContentNode = !!item.querySelector?.(CHAT_CONTENT_SEL);
     const sig = `${hasChatContentNode ? 1 : 0}\0${rawText}`;
     if (itemCache.get(item) === sig) return;
     itemCache.set(item, sig);
@@ -139,75 +143,56 @@ export function mountChatPurify(ctx = {}) {
     }
   }
 
-  function disconnectObserver() {
-    observer?.disconnect();
-    observer = null;
-    listEl = null;
+  function scanList(targetList = null) {
+    if (isAborted() || !getS().chatHideLikeShare) return;
+    const scope = targetList || doc;
+    scope.querySelectorAll?.(CHAT_ITEM_SEL).forEach(evaluateItem);
   }
 
-  function syncObserverAndScan() {
-    if (isAborted()) return;
-    syncBottomEntryStrip();
+  const ownsObserver = !ctx.chatObserver;
+  const chatObs =
+    ctx.chatObserver ||
+    createChatObserver({
+      doc,
+      MutationObserverCtor: ctx.MutationObserverCtor,
+      setIntervalFn:
+        typeof ctx.setInterval === "function" ? ctx.setInterval : (fn, ms) => setInterval(fn, ms),
+      clearIntervalFn:
+        typeof ctx.clearInterval === "function" ? ctx.clearInterval : (id) => clearInterval(id),
+      listSelector: CHAT_LIST_SEL,
+      itemSelector: CHAT_ITEM_SEL,
+    });
 
-    if (!getS().chatHideLikeShare) {
-      disconnectObserver();
-      clearAllSpamMarkers();
-      return;
-    }
-
-    const found = document.querySelector(CHAT_LIST_SEL);
-    if (!isElement(found)) {
-      disconnectObserver();
-      return;
-    }
-
-    if (found === listEl && found.isConnected && observer) {
-      return;
-    }
-
-    disconnectObserver();
-    listEl = found;
-    listEl.querySelectorAll(CHAT_ITEM_SEL).forEach(evaluateItem);
-
-    if (typeof MutationObserver === "function") {
-      observer = new MutationObserver((mutations) => {
-        if (isAborted() || !getS().chatHideLikeShare) return;
-        const touched = new Set();
-        for (const m of mutations) {
-          if (m.type === "characterData") {
-            collectItemsFromNode(m.target, touched);
-          } else if (m.type === "childList") {
-            for (const n of m.addedNodes) collectItemsFromNode(n, touched);
-            collectItemsFromNode(m.target, touched);
-          }
-        }
-        touched.forEach(evaluateItem);
-      });
-      observer.observe(listEl, {
-        childList: true,
-        subtree: true,
-        characterData: true,
-      });
-    }
-  }
+  const unsubObs = chatObs.subscribe({
+    id: "chat-purify",
+    signal,
+    isActive: () => !isAborted() && !!getS().chatHideLikeShare,
+    onItems(items) {
+      if (isAborted() || !getS().chatHideLikeShare) return;
+      items.forEach(evaluateItem);
+    },
+    onListChange(listEl) {
+      if (isAborted()) return;
+      syncBottomEntryStrip();
+      if (listEl && getS().chatHideLikeShare) {
+        scanList(listEl);
+      }
+    },
+  });
 
   function syncAll() {
     if (isAborted()) return;
     applyStyles();
-    syncObserverAndScan();
+    syncBottomEntryStrip();
+    chatObs.refresh();
+    if (!getS().chatHideLikeShare) {
+      clearAllSpamMarkers();
+    } else {
+      scanList(chatObs.getListElement?.() || doc);
+    }
   }
 
   syncAll();
-
-  const registerInterval =
-    typeof ctx.setInterval === "function" ? ctx.setInterval : (fn, ms) => setInterval(fn, ms);
-  const pollTimer = registerInterval(() => {
-    if (isAborted()) return;
-    const s = getS();
-    if (s.chatHideBottomEntryBar || s.chatHideLikeShare) {
-      syncObserverAndScan();
-    }
-  }, 1500);
 
   const unsubSetting = (ctx.onSettingChange || store.onSettingChange)((key) => {
     if (!isAborted() && PURIFY_SETTING_KEYS.has(key)) {
@@ -219,13 +204,14 @@ export function mountChatPurify(ctx = {}) {
     if (disposed) return;
     disposed = true;
     signal?.removeEventListener?.("abort", dispose);
-    if (typeof ctx.setInterval !== "function") clearInterval(pollTimer);
+    unsubObs?.();
+    if (ownsObserver) chatObs.destroy();
     if (typeof ctx.onSettingChange !== "function") unsubSetting?.();
-    disconnectObserver();
+    syncSafeHideRootAttr("collapse");
     clearAllSpamMarkers();
     clearAllBottomMarkers();
-    if (document.head) {
-      styleSvc.removeStyle(document.head, PURIFY_STYLE_ID);
+    if (doc.head) {
+      styleSvc.removeStyle(doc.head, PURIFY_STYLE_ID);
     }
   };
 

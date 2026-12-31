@@ -673,3 +673,21 @@ test("loopPresets: 缺陷 #7 回归 — rate_limited / draft_active 软跳过不
   assert.ok(opts2.every((x) => x.opts.minGapMs === 1000));
   runner2.dispose();
 });
+
+test("loopPresets: 通道瞬时失败（all_tiers_failed）绝不提前消耗 loopBucket，下轮 1000ms 重试不误触 3s 限频", async () => {
+  let clock = 80000;
+  let attempt = 0;
+  const sender = createChatSender({ doc: null, now: () => clock });
+  sender.registerSenderTier(10, "flaky", async () => {
+    attempt += 1;
+    return attempt >= 2;
+  });
+
+  const first = await sender.sendChatDetailed("第一句", { source: "loop", minGapMs: 1000 });
+  assert.equal(first.ok, false);
+  assert.equal(first.reason, "all_tiers_failed");
+
+  // 立即重试（即使 clock 未推进）也不得报 rate_limited
+  const second = await sender.sendChatDetailed("第一句", { source: "loop", minGapMs: 1000 });
+  assert.equal(second.ok, true);
+});

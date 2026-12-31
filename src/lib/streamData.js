@@ -5,11 +5,7 @@
  * 仅只读复用 `src/lib/stream.js` 的 SSR 回退能力。
  */
 
-import {
-  extractAllJsonObjects,
-  extractStreamFromPaceF,
-  paceToText,
-} from "./stream.js";
+import { resolveScopedPaceFStream } from "./stream.js";
 
 export const STREAM_QUALITY_ORDER = Object.freeze([
   "origin",
@@ -618,111 +614,20 @@ export function convertLegacyStreamsToBundle(legacyStreams, meta = {}) {
   );
 }
 
-function collectScopedIds(obj) {
-  const explicitWebRids = new Set();
-  const allIds = new Set();
-  const add = (set, v) => {
-    const s = normalizeWebRid(v);
-    if (s) {
-      set.add(s);
-      allIds.add(s);
-    }
-  };
-  const containers = [
-    obj,
-    obj?.roomInfo,
-    obj?.room,
-    obj?.roomInfo?.room,
-    obj?.data,
-    Array.isArray(obj?.data?.data) ? obj.data.data[0] : null,
-  ];
-  for (const node of containers) {
-    if (!isPlainObject(node)) continue;
-    add(explicitWebRids, node.web_rid);
-    add(explicitWebRids, node.webRid);
-    add(explicitWebRids, node.unique_id);
-    add(allIds, node.enter_room_id);
-    add(allIds, node.roomId);
-    add(allIds, node.room_id);
-    add(allIds, node.id_str);
-  }
-  const owners = [
-    obj?.anchor,
-    obj?.owner,
-    obj?.user,
-    obj?.roomInfo?.anchor,
-    obj?.roomInfo?.owner,
-    obj?.room?.owner,
-    obj?.roomInfo?.room?.owner,
-  ];
-  for (const owner of owners) {
-    if (!isPlainObject(owner)) continue;
-    add(explicitWebRids, owner.web_rid);
-    add(explicitWebRids, owner.webRid);
-    add(explicitWebRids, owner.unique_id);
-  }
-  return { explicitWebRids, allIds };
-}
-
 /**
- * 从页面 SSR `window.__pace_f` 深度提取流（含 `live_core_sdk_data` 双线/VCodec/ao），
- * 并在无富结构时无缝回退到 `src/lib/stream.js` 的 `extractStreamFromPaceF`。
+ * 从页面 SSR `window.__pace_f` 单遍深度提取流（复用 `stream.js` 的作用域解析引擎，
+ * 提取 `live_core_sdk_data` 双线/VCodec/ao 及传统 `flv_pull_url`/`hls_pull_url_map`，零重复扫描）。
  */
 export function extractRichStreamFromPaceF(chunks, webRid = null) {
-  if (isPlainObject(chunks)) {
-    return parseRoomEnterStreamData(chunks, { webRid });
-  }
-
-  const text = paceToText(chunks);
-  if (!text) return null;
-
   const rid = normalizeWebRid(webRid);
-  const roomInfos = extractAllJsonObjects(text, "roomInfo");
-  const roomStores = extractAllJsonObjects(text, "roomStore");
-
-  if (rid) {
-    // 1. 优先匹配当前 webRid 的 roomInfo（最新优先）
-    for (let i = roomInfos.length - 1; i >= 0; i--) {
-      const { obj } = roomInfos[i];
-      if (!collectScopedIds(obj).allIds.has(rid)) continue;
-      const bundle = parseRoomEnterStreamData(obj, { source: "paceF", webRid: rid });
-      if (bundle) return bundle;
+  return resolveScopedPaceFStream(
+    chunks,
+    rid,
+    (obj, source) => parseRoomEnterStreamData(obj, { source, webRid: rid }),
+    {
+      onDirectObject: (directObj) => parseRoomEnterStreamData(directObj, { webRid: rid }),
     }
-
-    // 2. 其次匹配当前 webRid 的 roomStore
-    for (let i = roomStores.length - 1; i >= 0; i--) {
-      const { obj } = roomStores[i];
-      if (!collectScopedIds(obj).allIds.has(rid)) continue;
-      const bundle = parseRoomEnterStreamData(obj, { source: "paceF", webRid: rid });
-      if (bundle) return bundle;
-    }
-
-    // 3. 若存在未标显式 web_rid 的 roomInfo/roomStore，可安全回退；若存在冲突显式 web_rid，直接拒返防串房
-    const contexts = [...roomInfos.slice().reverse(), ...roomStores.slice().reverse()];
-    if (contexts.length > 0) {
-      const hasExplicitRid = contexts.some(
-        ({ obj }) => collectScopedIds(obj).explicitWebRids.size > 0
-      );
-      if (hasExplicitRid) return null;
-      for (const { obj } of contexts) {
-        const bundle = parseRoomEnterStreamData(obj, { source: "paceF", webRid: rid });
-        if (bundle) return bundle;
-      }
-    }
-  } else {
-    for (let i = roomInfos.length - 1; i >= 0; i--) {
-      const bundle = parseRoomEnterStreamData(roomInfos[i].obj, { source: "paceF" });
-      if (bundle) return bundle;
-    }
-    for (let i = roomStores.length - 1; i >= 0; i--) {
-      const bundle = parseRoomEnterStreamData(roomStores[i].obj, { source: "paceF" });
-      if (bundle) return bundle;
-    }
-  }
-
-  // 无缝回退至 src/lib/stream.js 的上下文作用域提取（BUG-2 安全）
-  const legacy = extractStreamFromPaceF(chunks, rid);
-  return convertLegacyStreamsToBundle(legacy, { source: "paceF-fallback", webRid: rid });
+  );
 }
 
 /**
@@ -920,6 +825,102 @@ export function detectPlayerSwitchMethods(proxy) {
 export function detectPlayerSwitchMethod(proxy) {
   const list = detectPlayerSwitchMethods(proxy);
   return list.length > 0 ? list[0] : null;
+}
+
+function normalizeUrlOriginPath(url) {
+  const clean = sanitizeStreamUrl(url);
+  if (!clean) return "";
+  try {
+    const parsed = new URL(clean);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return clean.split(/[?#]/)[0];
+  }
+}
+
+function isUrlMatchingAudioOnly(currentUrl, beforeUrl, targetUrl) {
+  const cur = sanitizeStreamUrl(currentUrl);
+  if (!cur) return false;
+  const tgt = sanitizeStreamUrl(targetUrl);
+  const prev = sanitizeStreamUrl(beforeUrl);
+
+  if (tgt && cur === tgt) return true;
+  if (tgt && normalizeUrlOriginPath(cur) === normalizeUrlOriginPath(tgt)) return true;
+  if (cur !== prev && /(?:^|[/_.-])ao(?:[._/?&#-]|$)/i.test(cur)) return true;
+  return false;
+}
+
+/**
+ * 校验 Tier 1 代理切流是否真实生效为纯音频 `ao`（零 DOM 依赖，纯 Node 可测）：
+ * 1. 先检查媒体健康度（出现 `error` 或 `readyState < 2` 判定失败）；
+ * 2. 必须命中至少一项正向证据：
+ *    - `proxy-url-ao`：播放器当前 URL 已切换为目标 `ao` 流；
+ *    - `video-dimensions-zero`：`videoWidth/videoHeight` 归零且切换前有画面（或媒体已就绪）；
+ *    - `video-tracks-dropped`：活跃视频轨从 `>0` 降为 `0`；
+ *    - `video-frames-stopped`：播放时间推进（>= 0.4s）且未暂停，但 `decodedFrames` 停止增长。
+ */
+export function verifyAudioOnlySwitch(before = {}, after = {}, targetUrl = "") {
+  const b = isPlainObject(before) ? before : {};
+  const a = isPlainObject(after) ? after : {};
+
+  if (a.error) {
+    return { verified: false, healthy: false, reason: "media-error", signals: [] };
+  }
+
+  const hasReadyState = a.readyState !== null && a.readyState !== undefined && Number.isFinite(Number(a.readyState));
+  if (hasReadyState && Number(a.readyState) < 2) {
+    return { verified: false, healthy: false, reason: "not-ready", signals: [] };
+  }
+
+  const signals = [];
+
+  if (isUrlMatchingAudioOnly(a.proxyUrl, b.proxyUrl, targetUrl)) {
+    signals.push("proxy-url-ao");
+  }
+
+  const beforeHasDims = (Number(b.videoWidth) || 0) > 0 || (Number(b.videoHeight) || 0) > 0;
+  const afterZeroDims =
+    a.videoWidth !== null &&
+    a.videoWidth !== undefined &&
+    Number(a.videoWidth) === 0 &&
+    (a.videoHeight === null || a.videoHeight === undefined || Number(a.videoHeight) === 0);
+  if (afterZeroDims && (beforeHasDims || (hasReadyState && Number(a.readyState) >= 2))) {
+    signals.push("video-dimensions-zero");
+  }
+
+  const beforeTracks =
+    b.videoTrackCount !== null && b.videoTrackCount !== undefined ? Number(b.videoTrackCount) : NaN;
+  const afterTracks =
+    a.videoTrackCount !== null && a.videoTrackCount !== undefined ? Number(a.videoTrackCount) : NaN;
+  if (Number.isFinite(beforeTracks) && beforeTracks > 0 && Number.isFinite(afterTracks) && afterTracks === 0) {
+    signals.push("video-tracks-dropped");
+  }
+
+  const beforeFrames =
+    b.decodedFrames !== null && b.decodedFrames !== undefined ? Number(b.decodedFrames) : NaN;
+  const afterFrames =
+    a.decodedFrames !== null && a.decodedFrames !== undefined ? Number(a.decodedFrames) : NaN;
+  const beforeTime =
+    b.currentTime !== null && b.currentTime !== undefined ? Number(b.currentTime) : NaN;
+  const afterTime =
+    a.currentTime !== null && a.currentTime !== undefined ? Number(a.currentTime) : NaN;
+  if (
+    !a.paused &&
+    Number.isFinite(beforeFrames) &&
+    Number.isFinite(afterFrames) &&
+    afterFrames <= beforeFrames &&
+    Number.isFinite(beforeTime) &&
+    Number.isFinite(afterTime) &&
+    afterTime - beforeTime >= 0.4
+  ) {
+    signals.push("video-frames-stopped");
+  }
+
+  if (signals.length === 0) {
+    return { verified: false, healthy: true, reason: "unverified-no-change", signals: [] };
+  }
+
+  return { verified: true, healthy: true, reason: "verified", signals };
 }
 
 /** 生成 Windows 主推外置播放器 PotPlayer 协议链接 `potplayer://<url>` */

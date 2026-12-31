@@ -509,7 +509,8 @@ export function mountHotkeySettings(ctx) {
   // 切房后部分房间级模块可能动态注册快捷键，延迟一拍补齐已保存的改键覆盖
   ctx.eventBus?.on?.(
     EVENTS.ROUTE_CHANGE,
-    () => {
+    ({ route } = {}) => {
+      if (route && !route.isRoom) return;
       ctx.setTimeout(() => {
         if (!signal.aborted) applyHotkeyOverrides(ctx, ctx.getSettings().hotkeyOverrides);
       }, 200);
@@ -552,6 +553,20 @@ export function renderHotkeySettingsPanel(container, ctx) {
     cancelRecording({ rerender: false });
   });
 
+  const writeSettingsBatch = (patch) => {
+    if (typeof ctx.setSettings === "function") {
+      ctx.setSettings(patch);
+      return;
+    }
+    if (typeof ctx.storage?.setSettings === "function") {
+      ctx.storage.setSettings(patch);
+      return;
+    }
+    for (const [k, v] of Object.entries(patch)) {
+      ctx.setSetting(k, v);
+    }
+  };
+
   const saveOverride = (item, newCombo) => {
     const current = normalizeHotkeyOverrides(ctx.getSettings().hotkeyOverrides);
     const next = { ...current };
@@ -563,11 +578,15 @@ export function renderHotkeySettingsPanel(container, ctx) {
       next[item.id] = norm;
     }
 
-    // 先写 settingKey，确保同步触发 onSettingChange("hotkeyOverrides") -> applyHotkeyOverrides 时读到最新值
+    // 先写 settingKey 再写 hotkeyOverrides，合并为单次原子批量持久化
     if (item.settingKey) {
-      ctx.setSetting(item.settingKey, norm);
+      writeSettingsBatch({
+        [item.settingKey]: norm,
+        hotkeyOverrides: next,
+      });
+    } else {
+      ctx.setSetting("hotkeyOverrides", next);
     }
-    ctx.setSetting("hotkeyOverrides", next);
     callRebind(ctx, item.id, norm);
     return norm;
   };
@@ -664,11 +683,13 @@ export function renderHotkeySettingsPanel(container, ctx) {
     onClick: () => {
       cancelRecording({ rerender: false });
       const items = collectAllActiveHotkeys(ctx);
-      // 先重置各模块 settingKey，再清空 hotkeyOverrides，避免同步监听器读到旧 settingKey
+      // 原子批量重置全部 settingKey 与 hotkeyOverrides，避免 N 次全量写入
+      const patch = {};
       for (const item of items) {
-        if (item.settingKey) ctx.setSetting(item.settingKey, item.defaultKey);
+        if (item.settingKey) patch[item.settingKey] = item.defaultKey;
       }
-      ctx.setSetting("hotkeyOverrides", {});
+      patch.hotkeyOverrides = {};
+      writeSettingsBatch(patch);
       for (const item of items) {
         callRebind(ctx, item.id, item.defaultKey);
       }

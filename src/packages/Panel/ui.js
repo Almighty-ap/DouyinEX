@@ -245,6 +245,7 @@ export function createSliderRow(opts = {}) {
     formatValue,
     disabled = false,
     livePersist = false,
+    livePersistDebounceMs = 150,
     onInput,
     onChange,
   } = opts;
@@ -284,21 +285,68 @@ export function createSliderRow(opts = {}) {
       Number.isFinite(lo) && Number.isFinite(hi) && span > 0
         ? Math.min(100, Math.max(0, ((Number(v) - lo) / span) * 100))
         : 0;
-    input.style.setProperty("--dyex-slider-pct", `${pct}%`);
+    input.style?.setProperty?.("--dyex-slider-pct", `${pct}%`);
   };
   syncFill(initial);
+
+  let persistTimer = null;
+  let hasPendingPersist = false;
+  let pendingPersistVal = initial;
+
+  const scheduleTimer = (fn, ms) =>
+    typeof opts.ctx?.setTimeout === "function" ? opts.ctx.setTimeout(fn, ms) : setTimeout(fn, ms);
+  const cancelTimer = (id) => {
+    if (id === null || id === undefined) return;
+    if (typeof opts.ctx?.clearTimeout === "function") opts.ctx.clearTimeout(id);
+    else clearTimeout(id);
+  };
+
+  const flushLivePersist = () => {
+    if (persistTimer !== null) {
+      cancelTimer(persistTimer);
+      persistTimer = null;
+    }
+    if (!hasPendingPersist) return;
+    hasPendingPersist = false;
+    if (binding) {
+      binding.setVal(pendingPersistVal);
+    }
+  };
+
+  if (livePersist && binding) {
+    if (typeof opts.ctx?.onCleanup === "function") {
+      opts.ctx.onCleanup(flushLivePersist);
+    } else if (opts.ctx?.signal && typeof opts.ctx.signal.addEventListener === "function") {
+      opts.ctx.signal.addEventListener("abort", flushLivePersist, { once: true });
+    }
+  }
 
   input.addEventListener("input", () => {
     const n = Number(input.value);
     valEl.textContent = fmt(n);
     syncFill(n);
     if (livePersist && binding) {
-      binding.setVal(n);
+      pendingPersistVal = n;
+      hasPendingPersist = true;
+      if (livePersistDebounceMs > 0) {
+        if (persistTimer !== null) cancelTimer(persistTimer);
+        persistTimer = scheduleTimer(() => {
+          persistTimer = null;
+          flushLivePersist();
+        }, livePersistDebounceMs);
+      } else {
+        flushLivePersist();
+      }
     }
     onInput?.(n, input);
   });
 
   input.addEventListener("change", () => {
+    if (persistTimer !== null) {
+      cancelTimer(persistTimer);
+      persistTimer = null;
+    }
+    hasPendingPersist = false;
     const n = Number(input.value);
     const saved = binding ? Number(binding.setVal(n)) : n;
     input.value = String(saved);

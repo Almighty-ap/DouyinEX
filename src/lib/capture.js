@@ -14,6 +14,16 @@
 export const RECORD_MIN_SECONDS = 10;
 export const RECORD_MAX_SECONDS = 300;
 export const RECORD_DEFAULT_SECONDS = 60;
+export const RECORD_MAX_BYTES_DEFAULT = 200 * 1024 * 1024;
+export const RECORD_AUDIO_BITRATE_DEFAULT = 128_000;
+export const RECORD_VIDEO_BITRATE_TIERS = Object.freeze({
+  sd720: 3_000_000,
+  hd1080: 5_000_000,
+  uhd: 8_000_000,
+});
+export const RECORD_FPS_MIN = 24;
+export const RECORD_FPS_MAX = 60;
+export const RECORD_FPS_DEFAULT = 30;
 
 export const CAPTURE_FORMATS = Object.freeze({
   png: Object.freeze({
@@ -226,6 +236,83 @@ export function selectRecordingMimeType(
   return "";
 }
 
+/**
+ * 根据分辨率与目标参数计算 `MediaRecorder` 构造选项（限制码率防止 1080p60/4K 录制内存暴涨 OOM）：
+ * - <= 720p: 3 Mbps
+ * - 1080p: 5 Mbps
+ * - > 1080p: 8 Mbps
+ * - 含音轨: `audioBitsPerSecond = 128_000`
+ */
+export function computeRecordingOptions({
+  mimeType = "",
+  width = 0,
+  height = 0,
+  fps = RECORD_FPS_DEFAULT,
+  videoBitsPerSecond = null,
+  audioBitsPerSecond = null,
+  hasAudio = true,
+} = {}) {
+  const w = Math.max(0, Math.round(Number(width) || 0));
+  const h = Math.max(0, Math.round(Number(height) || 0));
+
+  let videoBps = Number(videoBitsPerSecond);
+  if (!Number.isFinite(videoBps) || videoBps <= 0) {
+    if (w <= 0 || h <= 0) {
+      videoBps = RECORD_VIDEO_BITRATE_TIERS.hd1080;
+    } else {
+      const shortSide = Math.min(w, h);
+      const longSide = Math.max(w, h);
+      if (shortSide <= 720 && longSide <= 1280) {
+        videoBps = RECORD_VIDEO_BITRATE_TIERS.sd720;
+      } else if (shortSide <= 1080 && longSide <= 1920) {
+        videoBps = RECORD_VIDEO_BITRATE_TIERS.hd1080;
+      } else {
+        videoBps = RECORD_VIDEO_BITRATE_TIERS.uhd;
+      }
+    }
+  } else {
+    videoBps = Math.round(videoBps);
+  }
+
+  const opts = {
+    videoBitsPerSecond: videoBps,
+  };
+
+  if (typeof mimeType === "string" && mimeType.trim()) {
+    opts.mimeType = mimeType.trim();
+  }
+
+  if (hasAudio) {
+    const rawAudioBps = Number(audioBitsPerSecond);
+    opts.audioBitsPerSecond =
+      Number.isFinite(rawAudioBps) && rawAudioBps > 0
+        ? Math.round(rawAudioBps)
+        : RECORD_AUDIO_BITRATE_DEFAULT;
+  }
+
+  // 保留 fps 归一化以便上层诊断（不作为非标准属性传入 MediaRecorder）
+  void fps;
+  return opts;
+}
+
+/** 从源视频轨读取帧率并安全钳位至 [24, 60]（缺失或非法时回退 fallbackFps） */
+export function resolveTargetRecordingFps(videoTrack = null, fallbackFps = RECORD_FPS_DEFAULT) {
+  let raw = NaN;
+  try {
+    raw = Number(videoTrack?.getSettings?.()?.frameRate);
+  } catch {
+    raw = NaN;
+  }
+  if (Number.isFinite(raw) && raw > 0) {
+    return Math.min(RECORD_FPS_MAX, Math.max(RECORD_FPS_MIN, Math.round(raw)));
+  }
+  const fb = Number(fallbackFps);
+  if (Number.isFinite(fb) && fb > 0) {
+    return Math.min(RECORD_FPS_MAX, Math.max(RECORD_FPS_MIN, Math.round(fb)));
+  }
+  return RECORD_FPS_DEFAULT;
+}
+
 export const SURFACE_MODE_LABELS = Object.freeze({
   mediastream: "WebCodecs 实时流 (MediaStream)",
   mse: "MSE 视频",
@@ -334,22 +421,36 @@ export function resolveSurfaceInfo(surface) {
 }
 
 /**
- * 判定采样像素缓冲区（RGBA 扁平数组）是否为空白/纯黑未保留的 WebGL 帧。
+ * 分类采样像素缓冲区（RGBA 扁平数组）：
+ * - `"transparent-blank"`: 全透明（`alpha === 0`）或空缓冲（WebGL 未保留绘图缓冲清屏的典型特征）
+ * - `"opaque-black"`: 存在不透明像素但所有可见像素均为近纯黑（`R,G,B <= 2`，常见于暗场/黑场画面）
+ * - `"content"`: 含正常有效画面像素
  */
-export function isPixelSampleBlank(rgbaData, { treatOpaqueBlackAsBlank = true } = {}) {
+export function classifyPixelSample(rgbaData) {
   if (!rgbaData || typeof rgbaData.length !== "number" || rgbaData.length < 4) {
-    return true;
+    return "transparent-blank";
   }
   const len = rgbaData.length - (rgbaData.length % 4);
+  let hasOpaquePixel = false;
   for (let i = 0; i < len; i += 4) {
     const a = rgbaData[i + 3];
     if (a === 0) continue;
-    if (!treatOpaqueBlackAsBlank) return false;
+    hasOpaquePixel = true;
     if (rgbaData[i] > 2 || rgbaData[i + 1] > 2 || rgbaData[i + 2] > 2) {
-      return false;
+      return "content";
     }
   }
-  return true;
+  return hasOpaquePixel ? "opaque-black" : "transparent-blank";
+}
+
+/**
+ * 判定采样像素缓冲区（RGBA 扁平数组）是否为空白/纯黑未保留的 WebGL 帧。
+ */
+export function isPixelSampleBlank(rgbaData, { treatOpaqueBlackAsBlank = true } = {}) {
+  const kind = classifyPixelSample(rgbaData);
+  if (kind === "transparent-blank") return true;
+  if (kind === "opaque-black") return Boolean(treatOpaqueBlackAsBlank);
+  return false;
 }
 
 /**
@@ -651,16 +752,18 @@ function trySafeCloneTrack(orig, protectedTracks) {
 /**
  * 离屏 2D `<canvas>` 逐帧绘制兜底捕获：
  * 当 `video.srcObject` 的轨道不支持 `.clone()`、抛出异常或返回同 ID 别名时，
- * 通过 `requestVideoFrameCallback`（或 33ms `setInterval`）将 `<video>` 帧绘制到离屏画布，
- * 再调用 `offscreenCanvas.captureStream(fps)`，完全不触碰原始 `video.srcObject`。
+ * 通过 `requestVideoFrameCallback`（或 `setInterval`）将 `<video>` 帧绘制到离屏画布，
+ * 优先在支持 `CanvasCaptureMediaStreamTrack.requestFrame()` 时走按帧推送模式 `captureStream(0)`
+ * 以降低帧率拍频丢帧与音画漂移，并在视频分辨率变更时同步画布尺寸，完全不触碰原始 `video.srcObject`。
  */
 export function createOffscreenVideoCanvasCapture(
   videoEl,
   {
-    fps = 30,
+    fps = RECORD_FPS_DEFAULT,
     createCanvas = null,
     setIntervalFn = setInterval,
     clearIntervalFn = clearInterval,
+    preferPushMode = null,
   } = {}
 ) {
   if (!videoEl || typeof videoEl !== "object") return null;
@@ -707,43 +810,98 @@ export function createOffscreenVideoCanvasCapture(
     return null;
   }
 
-  const safeFps = Number.isFinite(Number(fps)) && Number(fps) > 0 ? Number(fps) : 30;
+  const safeFps =
+    Number.isFinite(Number(fps)) && Number(fps) > 0
+      ? Math.min(RECORD_FPS_MAX, Math.max(RECORD_FPS_MIN, Math.round(Number(fps))))
+      : RECORD_FPS_DEFAULT;
   const intervalMs = Math.max(16, Math.round(1000 / safeFps));
+  const minFrameIntervalMs = Math.max(12, Math.floor(1000 / safeFps) - 1);
+
+  const hasRvfc = typeof videoEl.requestVideoFrameCallback === "function";
+  const envHasRequestFrame =
+    typeof CanvasCaptureMediaStreamTrack === "function" &&
+    typeof CanvasCaptureMediaStreamTrack.prototype?.requestFrame === "function";
+  const wantPushMode =
+    hasRvfc &&
+    typeof canvas.captureStream === "function" &&
+    (preferPushMode === true || (preferPushMode === null && envHasRequestFrame));
 
   let stream = null;
-  try {
-    stream =
-      typeof canvas.captureStream === "function"
-        ? canvas.captureStream(safeFps)
-        : canvas.mozCaptureStream(safeFps);
-  } catch {
-    return null;
+  let pushTrack = null;
+  let tracks = [];
+  let videoTracks = [];
+
+  if (wantPushMode) {
+    try {
+      const candidateStream = canvas.captureStream(0);
+      const candidateTracks = extractStreamTracks(candidateStream);
+      const candidateVideos = candidateTracks.filter((t) => isLiveTrack(t) && t.kind === "video");
+      if (candidateVideos.length > 0 && typeof candidateVideos[0].requestFrame === "function") {
+        stream = candidateStream;
+        tracks = candidateTracks;
+        videoTracks = candidateVideos;
+        pushTrack = candidateVideos[0];
+        try {
+          pushTrack.requestFrame();
+        } catch {}
+      } else {
+        stopOwnedTracksSafely(candidateTracks);
+      }
+    } catch {}
   }
 
-  const tracks = extractStreamTracks(stream);
-  const videoTracks = tracks.filter((t) => isLiveTrack(t) && t.kind === "video");
-  if (videoTracks.length === 0) {
-    stopOwnedTracksSafely(tracks);
-    return null;
+  if (!stream) {
+    try {
+      stream =
+        typeof canvas.captureStream === "function"
+          ? canvas.captureStream(safeFps)
+          : canvas.mozCaptureStream(safeFps);
+    } catch {
+      return null;
+    }
+    tracks = extractStreamTracks(stream);
+    videoTracks = tracks.filter((t) => isLiveTrack(t) && t.kind === "video");
+    if (videoTracks.length === 0) {
+      stopOwnedTracksSafely(tracks);
+      return null;
+    }
   }
 
   let stopped = false;
   let rvfcId = null;
   let intervalId = null;
+  let lastRvfcTs = null;
 
   const drawFrame = () => {
     if (stopped) return;
     try {
+      const nextW = Math.max(0, Math.round(Number(videoEl.videoWidth) || Number(videoEl.width) || 0));
+      const nextH = Math.max(0, Math.round(Number(videoEl.videoHeight) || Number(videoEl.height) || 0));
+      if (nextW > 0 && nextH > 0 && (nextW !== canvas.width || nextH !== canvas.height)) {
+        canvas.width = nextW;
+        canvas.height = nextH;
+      }
       ctx2d.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+      if (pushTrack && typeof pushTrack.requestFrame === "function") {
+        pushTrack.requestFrame();
+      }
     } catch {}
   };
 
   const scheduleRvfc = () => {
     if (stopped) return;
     try {
-      rvfcId = videoEl.requestVideoFrameCallback(() => {
+      rvfcId = videoEl.requestVideoFrameCallback((now) => {
         rvfcId = null;
         if (stopped) return;
+        const ts = Number(now);
+        if (Number.isFinite(ts)) {
+          if (lastRvfcTs !== null && ts - lastRvfcTs < minFrameIntervalMs) {
+            scheduleRvfc();
+            return;
+          }
+          lastRvfcTs = ts;
+        }
         drawFrame();
         scheduleRvfc();
       });
@@ -755,7 +913,7 @@ export function createOffscreenVideoCanvasCapture(
     }
   };
 
-  if (typeof videoEl.requestVideoFrameCallback === "function") {
+  if (hasRvfc) {
     scheduleRvfc();
   } else {
     intervalId = setIntervalFn(drawFrame, intervalMs);
@@ -783,6 +941,8 @@ export function createOffscreenVideoCanvasCapture(
     stream,
     tracks,
     videoTracks,
+    pushMode: Boolean(pushTrack),
+    fps: safeFps,
     cleanup,
   };
 }
@@ -802,10 +962,11 @@ export function acquireSafeRecordingTracks({
   video = null,
   isCanvas = false,
   enhancedAudioTracks = [],
-  fps = 30,
+  fps = RECORD_FPS_DEFAULT,
   createCanvas = null,
   setIntervalFn = setInterval,
   clearIntervalFn = clearInterval,
+  preferPushMode = null,
 } = {}) {
   const noop = () => {};
   const protectedTracks = collectProtectedTracks({ element, video, enhancedAudioTracks });
@@ -879,11 +1040,13 @@ export function acquireSafeRecordingTracks({
     }
 
     // 1b. 视频轨 clone 失败或返回同 ID 别名 -> 离屏 2D 画布兜底
+    const effectiveFps = resolveTargetRecordingFps(liveSrcVideo[0], fps);
     const fallback = createOffscreenVideoCanvasCapture(element, {
-      fps,
+      fps: effectiveFps,
       createCanvas,
       setIntervalFn,
       clearIntervalFn,
+      preferPushMode,
     });
     if (fallback && fallback.videoTracks.length > 0) {
       const surfaceTracks = [...fallback.videoTracks, ...clonedAudioTracks, ...unclonedAudioTracks];
@@ -900,6 +1063,8 @@ export function acquireSafeRecordingTracks({
         ownedTracks,
         sourceVideoTrack: liveSrcVideo[0],
         protectedTracks,
+        fps: fallback.fps,
+        pushMode: fallback.pushMode,
         cleanup: fallback.cleanup,
       };
     }
@@ -989,7 +1154,7 @@ export function acquireSafeRecordingTracks({
  * 规划录制用音视频轨道合并方案（零耦合兼容 F031 `AudioBoost`）：
  * - 视频轨来自播放表面 `captureStream()`
  * - 若存在活跃的增强音频流轨道（`ctx.player.getEnhancedAudioStream(video)`），优先采用并取代原生音轨，防止 Web Audio 接管后录出无声或双重回声
- * - 若表面为 `wasm-canvas` 且无任何可用音轨，标记 `warnNoAudio: true` 供 UI 明确提示
+ * - 若无任何可用音轨（包括 `wasm-canvas` 或未暴露音轨的 WebCodecs `MediaStream`），标记 `warnNoAudio: true` 供 UI 明确提示
  */
 export function planRecordingTracks({
   surfaceMode = "video",
@@ -1030,7 +1195,7 @@ export function planRecordingTracks({
   }
 
   const hasAudio = audioTracks.length > 0;
-  const warnNoAudio = isCanvas && !hasAudio;
+  const warnNoAudio = !hasAudio;
 
   return {
     ok: true,

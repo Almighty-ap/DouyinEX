@@ -7,6 +7,8 @@ import { defineModule } from "../../core/registry.js";
 import { mountPanel } from "./Panel.js";
 
 const handleMenuToggle = (services) => {
+  services?.ensureHotkeysRegistered?.();
+  services?.lifecycle?.ensureModuleMounted?.("panel");
   services?.eventBus?.emit?.("panel:toggle");
 };
 

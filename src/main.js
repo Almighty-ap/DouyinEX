@@ -1,5 +1,5 @@
 /**
- * DouyinEX v0.2.0 双阶段引导入口（唯一允许静态导入 `virtual:dyex-modules` 的文件）：
+ * DouyinEX v0.2.3 双阶段引导入口（唯一允许静态导入 `virtual:dyex-modules` 的文件）：
  * - Stage 1（`@run-at document-start`，同步极轻层 < 2ms，严禁访问 `document.head` / `document.body`）
  * - Stage 2（`DOMContentLoaded` 或已就绪后）：聚合注册表、启动路由与生命周期、接入快捷键与油猴菜单
  */
@@ -17,22 +17,21 @@ import { hotkey } from "./core/hotkey.js";
 import { player } from "./core/player.js";
 import { chatSender } from "./core/chatSender.js";
 import { danmakuBridge } from "./core/danmakuBridge.js";
+import { chatObserver } from "./core/chatObserver.js";
 
-const VERSION = typeof __DYEX_VERSION__ !== "undefined" ? __DYEX_VERSION__ : "0.2.0";
+const VERSION = typeof __DYEX_VERSION__ !== "undefined" ? __DYEX_VERSION__ : "0.2.3";
 
 // ==================== Stage 1: document-start (<2ms, ZERO DOM head/body access) ====================
-earlyHooks.installEarlyHooks();
-
 try {
   const initialHref =
     win?.location?.href ||
     (typeof location !== "undefined" ? location.href : "");
   const earlyRoute = parseLiveRoute(initialHref);
   if (isLiveActiveRoute(earlyRoute)) {
-    const earlySettings = storage.getSettings();
-    if (earlySettings.keepalive) earlyHooks.enableKeepalive();
-    if (earlySettings.blockP2P) earlyHooks.enableBlockP2P();
-    if (earlySettings.preserveDrawingBuffer !== false) {
+    earlyHooks.installEarlyHooks();
+    if (storage.peekFlag("keepalive", false)) earlyHooks.enableKeepalive();
+    if (storage.peekFlag("blockP2P", false)) earlyHooks.enableBlockP2P();
+    if (storage.peekFlag("preserveDrawingBuffer", true) !== false) {
       earlyHooks.enablePreserveDrawingBuffer();
     }
   }
@@ -49,6 +48,7 @@ function syncEarlyLiveHooks(route) {
     return;
   }
   try {
+    earlyHooks.installEarlyHooks();
     const s = storage.getSettings();
     if (s.keepalive) earlyHooks.enableKeepalive();
     else earlyHooks.disableKeepalive();
@@ -125,45 +125,37 @@ function bootStage2() {
     player,
     chatSender,
     danmakuBridge,
+    chatObserver,
   };
 
-  // 注册活跃模块声明的全局快捷键
-  for (const hk of registry.getHotkeys()) {
-    const savedCombo = hk.settingKey ? storage.getSettings()[hk.settingKey] : undefined;
-    hotkey.register({
-      id: hk.id,
-      combo: savedCombo !== undefined ? savedCombo : hk.defaultKey || hk.combo || "",
-      defaultKey: hk.defaultKey || hk.combo || "",
-      label: hk.label,
-      description: hk.description,
-      allowInInput: hk.allowInInput,
-      allowUnfocused: hk.allowUnfocused,
-      preventDefault: hk.preventDefault,
-      stopPropagation: hk.stopPropagation,
-      handler: (e, info) => {
-        const fn = hk.handler || hk.onTrigger;
-        if (typeof fn === "function") fn(services, e, info);
-      },
-    });
-  }
-
-  // 注册油猴菜单命令（同时兼容 onClick 与 action 字段）
-  if (typeof GM_registerMenuCommand === "function") {
-    for (const item of registry.getMenuItems()) {
-      const handler =
-        typeof item.onClick === "function"
-          ? item.onClick
-          : typeof item.action === "function"
-            ? item.action
-            : null;
-      if (!handler) continue;
-      try {
-        GM_registerMenuCommand(item.label || item.id, () => handler(services));
-      } catch {}
+  // 懒注册活跃模块声明的全局快捷键（避免非直播 www.douyin.com 页面提前触发 storage.load()）
+  let hotkeysRegistered = false;
+  function ensureHotkeysRegistered() {
+    if (hotkeysRegistered) return;
+    hotkeysRegistered = true;
+    const settings = storage.getSettings();
+    for (const hk of registry.getHotkeys()) {
+      const savedCombo = hk.settingKey ? settings[hk.settingKey] : undefined;
+      hotkey.register({
+        id: hk.id,
+        combo: savedCombo !== undefined ? savedCombo : hk.defaultKey || hk.combo || "",
+        defaultKey: hk.defaultKey || hk.combo || "",
+        label: hk.label,
+        description: hk.description,
+        allowInInput: hk.allowInInput,
+        allowUnfocused: hk.allowUnfocused,
+        preventDefault: hk.preventDefault,
+        stopPropagation: hk.stopPropagation,
+        handler: (e, info) => {
+          const fn = hk.handler || hk.onTrigger;
+          if (typeof fn === "function") fn(services, e, info);
+        },
+      });
     }
   }
+  services.ensureHotkeysRegistered = ensureHotkeysRegistered;
 
-  // 按路由动态管理直播基础设施：非直播 www.douyin.com 页面零劫持、零热键拦截、零轮询
+  // 按路由动态管理直播基础设施：非直播 www.douyin.com 页面零劫持、零热键拦截、零轮询、零模块挂载
   let imController = null;
   let stopFsMonitor = null;
   let hasHandledInitialRoute = false;
@@ -176,6 +168,7 @@ function bootStage2() {
     syncEarlyLiveHooks(route);
 
     if (liveActive) {
+      ensureHotkeysRegistered();
       if (!stopFsMonitor) {
         stopFsMonitor = player.startFullscreenMonitor({ eventBus });
       }
@@ -210,6 +203,23 @@ function bootStage2() {
     services,
   });
   services.lifecycle = lifecycle;
+
+  // 注册油猴菜单命令（在 lifecycle 就绪后注册，支持非直播主站页点击菜单按需懒挂载设置面板）
+  if (typeof GM_registerMenuCommand === "function") {
+    for (const item of registry.getMenuItems()) {
+      const handler =
+        typeof item.onClick === "function"
+          ? item.onClick
+          : typeof item.action === "function"
+            ? item.action
+            : null;
+      if (!handler) continue;
+      try {
+        GM_registerMenuCommand(item.label || item.id, () => handler(services));
+      } catch {}
+    }
+  }
+
   lifecycle.start();
 }
 

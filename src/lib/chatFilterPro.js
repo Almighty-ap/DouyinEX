@@ -22,11 +22,11 @@ const GIFT_PHRASE_RE = /^(?:送出了|赠送了|送给|打赏了)\b|^(?:送出�
 const GIFT_INLINE_RE = /\s+(?:送出了|赠送了|送给|打赏了)\s*/;
 
 const LIKE_EXACT_RE = /^(?:为主播|给主播)?(?:点赞了(?:直播间)?|点了赞)$/;
-const SHARE_EXACT_RE = /^分享了(?:直播间|本场直播|这场直播)$/;
+const SHARE_EXACT_RE = /^(?:分享|推荐)了(?:直播间|本场直播|这场直播|直播)$/;
 const FOLLOW_EXACT_RE = /^关注了(?:主播|直播间|TA|ta)$/;
 
 const LIKE_SUFFIX_RE = /(?:为主播点赞了|给主播点赞了|给主播点了赞|点赞了直播间|点赞了)$/;
-const SHARE_SUFFIX_RE = /(?:分享了直播间|分享了本场直播|分享了这场直播)$/;
+const SHARE_SUFFIX_RE = /(?:分享|推荐)了(?:直播间|本场直播|这场直播|直播)$/;
 const FOLLOW_SUFFIX_RE = /(?:关注了主播|关注了直播间|关注了TA|关注了ta)$/;
 
 function cleanInvisible(str) {
@@ -154,8 +154,9 @@ export function isLikeShareFollowSpam(rawText, opts = {}) {
   return detectSystemSpamKind(rawText, opts) !== null;
 }
 
-/** 是否为进场提示行（如「张三 来了」「张三 进入了直播间」） */
-export function isEnterRowText(rawText) {
+/** 是否为进场提示行（如「张三 来了」「张三 进入了直播间」「张三 加入了直播间」） */
+export function isEnterRowText(rawText, { hasChatContentNode = false } = {}) {
+  if (hasChatContentNode) return false;
   const raw = normalizeChatText(rawText);
   if (!raw) return false;
   if (COLON_SPLIT_RE.test(raw)) return false;
@@ -774,16 +775,15 @@ export function buildExpandChatHeightCss() {
 #chatroom .webcast-chatroom,
 #RightBackgroundLayout .webcast-chatroom > :has(.webcast-chatroom___list):not(.webcast-chatroom___input-container),
 #chatroom .webcast-chatroom > :has(.webcast-chatroom___list):not(.webcast-chatroom___input-container) {
-  flex: 1 1 auto !important;
-  height: auto !important;
+  flex: 1 1 0% !important;
   min-height: 0 !important;
   max-height: none !important;
 }
 
 #RightBackgroundLayout .webcast-chatroom___list:first-of-type,
 #chatroom .webcast-chatroom___list:first-of-type {
-  flex: 1 1 0 !important;
-  min-height: 120px !important;
+  flex: 1 1 0% !important;
+  min-height: 0 !important;
   max-height: none !important;
 }`;
 }
@@ -802,15 +802,16 @@ export function buildHideBottomEntryBarCss() {
 }
 
 /**
- * F051：安全隐藏模式 CSS（`"collapse"` 折叠隐藏 vs `"visibility"` 保留行高防虚拟列表滚动抖动）。
+ * F051：安全隐藏模式 CSS（`"collapse"` 折叠隐藏 vs `"visibility"` 保留原生 display 与行高防虚拟列表滚动抖动）。
+ * 折叠规则统一由 `:root:not([data-dyex-safe-hide="visibility"])` 门控，因此 `visibility` 模式下无需强写
+ * `display: block !important`，完整保留 `.webcast-chatroom___item` 原生 flex/block 排版。
  */
 export function buildSafeHideModeCss(mode = "collapse", { includeSpamRule = false } = {}) {
   if (mode === "visibility") {
-    return `/* F051: 虚拟列表安全占位隐藏（保留行高防滚动抖动，绝不调用 .remove()） */
+    return `/* F051: 虚拟列表安全占位隐藏（保留原生 display 与行高防滚动抖动，绝不调用 .remove()） */
 .webcast-chatroom___item[data-dyex-purify-spam="1"],
 .webcast-chatroom___item[data-dyex-blocked="1"],
 .webcast-chatroom___item[data-dyex-hidden="1"] {
-  display: block !important;
   visibility: hidden !important;
   pointer-events: none !important;
   user-select: none !important;
@@ -818,7 +819,7 @@ export function buildSafeHideModeCss(mode = "collapse", { includeSpamRule = fals
   }
   if (!includeSpamRule) return "";
   return `/* F051: 点赞/分享/关注流水折叠隐藏（绝不调用 .remove()） */
-.webcast-chatroom___item[data-dyex-purify-spam="1"] {
+:root:not([data-dyex-safe-hide="visibility"]) .webcast-chatroom___item[data-dyex-purify-spam="1"] {
   display: none !important;
 }`;
 }

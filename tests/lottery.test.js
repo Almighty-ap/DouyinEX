@@ -9,12 +9,13 @@ import {
   parseLotteryResultText,
 } from "../src/lib/lottery.js";
 import {
-  buildSimpleModeCss,
+  buildCleanPurifyCss,
   isLotteryShortTouchNode,
   syncShortTouchVisibility,
-} from "../src/packages/Player/cleanMode.js";
+} from "../src/lib/hotkeyConfig.js";
 import {
   SELECTORS,
+  computeJitteredClickPoint,
   findLotteryEntry,
   findParticipationDialog,
   findResultDialog,
@@ -23,6 +24,7 @@ import {
   findModalActionButton,
   findDialogCloseButton,
   findResultDismissButton,
+  mountLottery,
 } from "../src/packages/Lottery/Lottery.js";
 
 // ==================== 轻量纯 Node Mock DOM（仅用于单元测试，零外部依赖） ====================
@@ -291,15 +293,15 @@ test("parseLotteryResultText 识别中奖与未中奖文案", () => {
 
 // ==================== BUG-1 简洁模式 × 自动抢福袋联动测试 ====================
 
-test("BUG-1: buildSimpleModeCss 仅在 autoLottery 关闭时整块隐藏 #ShortTouchLayout", () => {
-  const onlySimple = buildSimpleModeCss({ simpleMode: true, autoLottery: false });
+test("BUG-1: buildCleanPurifyCss 仅在 autoLottery 关闭时整块隐藏 #ShortTouchLayout", () => {
+  const onlySimple = buildCleanPurifyCss({ simpleMode: true, autoLottery: false });
   assert.ok(onlySimple.includes("#ShortTouchLayout"));
 
-  const withLottery = buildSimpleModeCss({ simpleMode: true, autoLottery: true });
+  const withLottery = buildCleanPurifyCss({ simpleMode: true, autoLottery: true });
   assert.ok(withLottery.includes("#GiftTrayLayout"));
   assert.equal(withLottery.includes("#ShortTouchLayout"), false);
 
-  assert.equal(buildSimpleModeCss({ simpleMode: false, autoLottery: true }), "");
+  assert.equal(buildCleanPurifyCss({ simpleMode: false, autoLottery: true }), "");
 });
 
 test("BUG-1: simpleMode + autoLottery 同开时仅隐藏非福袋短触卡片，福袋保持可见并可被扫描", () => {
@@ -461,4 +463,138 @@ test("语义选择器在零哈希类名 DOM 中区分开奖结果弹窗与参与
   assert.equal(findParticipationDialog({ doc }), null);
   assert.equal(findResultDialog({ doc }), lostDialog);
   assert.equal(findResultDismissButton(lostDialog), knowBtn);
+});
+
+test("Strategy 2 收紧：排除 PK/红包/任务/宝箱/非福袋文案倒计时卡片，保留纯倒计时与含福袋文案", () => {
+  const pkCard = createEl("div", { role: "button" }, [
+    createEl("svg"),
+    createEl("span", { text: "PK倒计时 03:20" }),
+  ]);
+  const redPacketCard = createEl("div", { role: "button" }, [
+    createEl("img"),
+    createEl("span", { text: "红包雨 01:10" }),
+  ]);
+  const labeledPromoCard = createEl("div", { role: "button" }, [
+    createEl("svg"),
+    createEl("span", { text: "集赞活动 02:30" }),
+  ]);
+  const onlyNoiseDoc = createDoc([
+    createEl("div", { id: "ShortTouchLayout" }, [pkCard, redPacketCard, labeledPromoCard]),
+  ]);
+  assert.equal(findLotteryEntry({ doc: onlyNoiseDoc }), null);
+
+  // 点击坐标抖动严格落在包围盒 [25%, 75%] 内区，不锁死 50% 几何中心
+  const rect = { left: 100, top: 200, width: 80, height: 40 };
+  const pMin = computeJitteredClickPoint(rect, () => 0);
+  const pMax = computeJitteredClickPoint(rect, () => 1);
+  assert.deepEqual(pMin, { clientX: 120, clientY: 210 });
+  assert.deepEqual(pMax, { clientX: 160, clientY: 230 });
+});
+
+test("mountLottery: 抖动递归 setTimeout 轮询、误点无弹窗立即退避防死循环、草稿冲突 10s 短重试", async () => {
+  let clock = 100000;
+  let clicks = 0;
+  const scheduledDelays = [];
+  let nextTimerId = 1;
+  const activeTimers = new Map();
+
+  const fakeCard = createEl("div", { role: "button", class: "ambiguous-card" }, [
+    createEl("svg"),
+    createEl("span", { text: "01:40" }),
+  ]);
+  fakeCard.click = () => {
+    clicks += 1;
+  };
+  fakeCard.dispatchEvent = () => true;
+
+  const layout = createEl("div", { id: "ShortTouchLayout" }, [fakeCard]);
+  const doc = createDoc([layout]);
+
+  let api = null;
+  const ac = new AbortController();
+  const stop = mountLottery({
+    doc,
+    signal: ac.signal,
+    getSettings: () => ({ autoLottery: true, autoLotteryFollow: false }),
+    onSettingChange: () => () => {},
+    rng: () => 0.5, // 2600 + 0.5*(4800-2600) = 3700ms
+    now: () => clock,
+    dialogTimeoutMs: 500,
+    sleepFn: async (ms) => {
+      clock += ms;
+    },
+    setTimeout: (fn, ms) => {
+      const id = nextTimerId++;
+      scheduledDelays.push(ms);
+      activeTimers.set(id, fn);
+      return id;
+    },
+    clearTimeout: (id) => {
+      activeTimers.delete(id);
+    },
+    _exposeTestApi: (exposed) => {
+      api = exposed;
+    },
+  });
+
+  // 1. 首次挂载按 [2600, 4800]ms 抖动调度（非固定 3000ms setInterval）
+  assert.equal(scheduledDelays.length, 1);
+  assert.ok(scheduledDelays[0] >= 2600 && scheduledDelays[0] <= 4800);
+  assert.equal(scheduledDelays[0], 3700);
+
+  // 2. 点击 Strategy 2 卡片后未弹出福袋弹窗 -> 立即进入 >= 120s 退避，绝不每 3s 死循环重点击
+  await api.runTick();
+  assert.equal(clicks, 1);
+  assert.equal(api.isEntryBackedOff(fakeCard, "semantic-structure"), true);
+
+  // 20s 后再次 tick：即使全局 15s 冷却已过，该错误元素仍在 >= 120s 退避中，不会被再次点击
+  clock += 20000;
+  await api.runTick();
+  assert.equal(clicks, 1);
+
+  stop();
+  ac.abort();
+
+  // 3. 评论口令因 draft_active 跳过时仅按 10s 短重试，不锁整轮倒计时（180s）
+  let clock2 = 200000;
+  const closeBtn = createEl("button", { "aria-label": "关闭弹窗", text: "×" });
+  closeBtn.click = () => {};
+  closeBtn.dispatchEvent = () => true;
+  const modal = createEl("div", { role: "dialog", "aria-modal": "true" }, [
+    closeBtn,
+    createEl("div", { text: "直播间福袋 倒计时 03:00" }),
+    createEl("div", { text: "参与条件" }),
+    createEl("div", {}, [
+      createEl("span", { text: "发送评论：好运来" }),
+      createEl("span", { text: "未达成" }),
+    ]),
+  ]);
+  const doc2 = createDoc([modal]);
+  let api2 = null;
+  const ac2 = new AbortController();
+  const stop2 = mountLottery({
+    doc: doc2,
+    signal: ac2.signal,
+    getSettings: () => ({ autoLottery: true, autoLotteryFollow: false }),
+    onSettingChange: () => () => {},
+    chatSender: {
+      sendChatDetailed: async () => ({ ok: false, reason: "draft_active" }),
+      sendChat: async () => false,
+    },
+    rng: () => 0.25,
+    now: () => clock2,
+    sleepFn: async (ms) => {
+      clock2 += ms;
+    },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    _exposeTestApi: (exposed) => {
+      api2 = exposed;
+    },
+  });
+
+  await api2.runTick();
+  assert.equal(api2.getCooldownUntil() - clock2, 10000, "draft_active 应按 10s 短重试而非锁整轮 180s");
+  stop2();
+  ac2.abort();
 });

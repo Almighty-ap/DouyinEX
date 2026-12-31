@@ -18,10 +18,15 @@ import {
 export const COMBO_STYLE_ID = "dyex-danmaku-combo";
 
 export const COMBO_CSS = `
-/* F049 悬浮弹幕重复聚合（×N）角标与热度缩放样式（Light DOM） */
+/* F049 悬浮弹幕重复聚合（×N）角标与 GPU 合成层缩放样式（Light DOM） */
 #dyex-dm-layer .dyex-dm-item.dyex-combo-active {
-  transition: font-size 0.22s ease-out;
   z-index: 1;
+}
+
+#dyex-dm-layer .dyex-dm-item.dyex-combo-active > .dyex-dm-text {
+  transform-origin: left center;
+  transition: transform 0.22s ease-out;
+  will-change: transform;
 }
 
 #dyex-dm-layer .dyex-combo-badge {
@@ -74,20 +79,30 @@ function isTargetAlive(target) {
   const state = target.anim?.playState;
   if (state === "finished" || state === "idle") return false;
 
-  // 若弹幕主体已经飘离画面左侧边缘，则视为过期，允许重新发射可见新弹幕
-  try {
-    if (
-      isElement(target.layer) &&
-      typeof target.el.getBoundingClientRect === "function" &&
-      typeof target.layer.getBoundingClientRect === "function"
-    ) {
-      const ir = target.el.getBoundingClientRect();
-      const lr = target.layer.getBoundingClientRect();
-      if (lr.width > 0 && ir.width > 0 && ir.right <= lr.left + 16) {
-        return false;
-      }
+  // 纯数学估算弹幕右缘位置（零 getBoundingClientRect() 强制回流）
+  const cw = Number(target.cw);
+  const width = Number(target.width);
+  const duration = Number(target.duration);
+  const currentTime = target.anim?.currentTime;
+  if (
+    Number.isFinite(cw) &&
+    cw > 0 &&
+    Number.isFinite(width) &&
+    width > 0 &&
+    Number.isFinite(duration) &&
+    duration > 0 &&
+    typeof currentTime === "number" &&
+    Number.isFinite(currentTime)
+  ) {
+    const progress = currentTime / duration;
+    if (progress >= 1) return false;
+    if (progress > 0) {
+      const currentLeft = cw - (cw + width) * progress;
+      const scale = Number(target.el.dataset?.dyexComboScale) || 1;
+      const currentRight = currentLeft + width * scale;
+      if (currentRight <= 16) return false;
     }
-  } catch {}
+  }
 
   return true;
 }
@@ -138,11 +153,23 @@ function updateTargetInPlace(target, merged, popAnims) {
     target.badgeEl = badge;
   }
 
+  const baseFont =
+    Number.isFinite(Number(target.baseFontSize)) && Number(target.baseFontSize) > 0
+      ? Number(target.baseFontSize)
+      : parseFloat(el.style?.fontSize) || 20;
+  const scale = Math.max(1, Number((merged.fontSize / baseFont).toFixed(4)));
+
   badge.textContent = merged.badge;
   badge.dataset.heat = String(merged.heat);
   el.classList.add("dyex-combo-active");
   el.dataset.dyexComboCount = String(merged.count);
-  el.style.fontSize = `${merged.fontSize}px`;
+  el.dataset.dyexComboFontSize = String(merged.fontSize);
+  el.dataset.dyexComboScale = String(scale);
+  // 缩放施加在内层 .dyex-dm-text（bodyEl），保留外层 .dyex-dm-item 的 WAAPI translateX 且避免触发主线程回流
+  if (host.style) {
+    host.style.transformOrigin = "left center";
+    host.style.transform = scale > 1 ? `scale(${scale})` : "";
+  }
   triggerPopAnimation(badge, popAnims);
   return true;
 }
@@ -187,7 +214,19 @@ export function mountDanmakuCombo(ctx = {}) {
 
   const popAnims = new WeakMap();
   const animUnsubs = new WeakMap();
+  const pendingByKey = new Map(); // key -> { token, count, createdAt }
+  const PENDING_TTL_MS = 3000;
+  let pendingSeq = 0;
+  let lastNormalize = getS().dmComboNormalize !== false;
   let styleApplied = false;
+
+  function prunePending(now = Date.now()) {
+    for (const [k, entry] of pendingByKey) {
+      if (now - entry.createdAt > PENDING_TTL_MS) {
+        pendingByKey.delete(k);
+      }
+    }
+  }
 
   const tracker = createComboTracker({
     windowSec: getS().dmComboWindowSec ?? COMBO_WINDOW_DEFAULT_SEC,
@@ -220,16 +259,48 @@ export function mountDanmakuCombo(ctx = {}) {
     }
   }
 
+  const registerInterval =
+    typeof ctx.setInterval === "function" ? ctx.setInterval : (fn, ms) => setInterval(fn, ms);
+  const clearInt =
+    typeof ctx.clearInterval === "function" ? ctx.clearInterval : (id) => clearInterval(id);
+  let sweepId = null;
+
+  function startSweep() {
+    if (isAborted() || sweepId !== null) return;
+    sweepId = registerInterval(() => {
+      if (!isAborted()) {
+        tracker.purge();
+        prunePending();
+      }
+    }, 5000);
+  }
+
+  function stopSweep() {
+    if (sweepId !== null) {
+      clearInt(sweepId);
+      sweepId = null;
+    }
+  }
+
   function syncFromSettings() {
     const s = getS();
+    const nextNormalize = s.dmComboNormalize !== false;
+    if (nextNormalize !== lastNormalize) {
+      lastNormalize = nextNormalize;
+      pendingByKey.clear();
+    }
     tracker.configure({
       windowSec: s.dmComboWindowSec ?? COMBO_WINDOW_DEFAULT_SEC,
       maxScaleFont: s.dmComboMaxScaleFont ?? COMBO_MAX_FONT_DEFAULT,
-      normalize: s.dmComboNormalize !== false,
+      normalize: nextNormalize,
     });
     const active = !!s.dmComboEnabled;
     syncStyle(active);
-    if (!active) {
+    if (active) {
+      startSweep();
+    } else {
+      stopSweep();
+      pendingByKey.clear();
       tracker.clear("disabled");
     }
   }
@@ -237,7 +308,7 @@ export function mountDanmakuCombo(ctx = {}) {
   syncFromSettings();
 
   const unsubPre = bridge.registerPreprocessor(
-    (item) => {
+    (item, api = {}) => {
       if (isAborted()) return;
       const s = getS();
       if (!s.dmComboEnabled) return;
@@ -253,6 +324,27 @@ export function mountDanmakuCombo(ctx = {}) {
       }
 
       if (res.key) {
+        if (api?.batched) {
+          const now = Date.now();
+          const pending = pendingByKey.get(res.key);
+          if (pending && now - pending.createdAt <= PENDING_TTL_MS) {
+            pending.count += 1;
+            return { action: "consume" };
+          }
+          if (pending) pendingByKey.delete(res.key);
+          const pendingKey = res.key;
+          const token = ++pendingSeq;
+          pendingByKey.set(pendingKey, { token, count: 1, createdAt: now });
+          return {
+            ...item,
+            _dyexComboKey: pendingKey,
+            _dyexComboPendingToken: token,
+            _dyexOnBatchDrop: () => {
+              const cur = pendingByKey.get(pendingKey);
+              if (cur && cur.token === token) pendingByKey.delete(pendingKey);
+            },
+          };
+        }
         return { ...item, _dyexComboKey: res.key };
       }
     },
@@ -266,24 +358,51 @@ export function mountDanmakuCombo(ctx = {}) {
       if (!s.dmComboEnabled) return;
       if (!item || item.isGift || !item.text) return;
 
-      const key = item._dyexComboKey || tracker.getKey(item.text);
-      if (!key) return;
+      const rawKey = item._dyexComboKey || tracker.getKey(item.text);
+      if (!rawKey) return;
+
+      let key = rawKey;
+      let pendingCount = 1;
+      const pendingToken = item._dyexComboPendingToken;
+      if (pendingToken !== undefined) {
+        const pending = pendingByKey.get(rawKey);
+        if (pending && pending.token === pendingToken) {
+          pendingCount = pending.count;
+          pendingByKey.delete(rawKey);
+        } else {
+          key = tracker.getKey(item.text);
+          if (!key) return;
+        }
+      }
 
       const bodyEl =
         (isElement(api.bodyEl) && api.bodyEl) || el.querySelector?.(".dyex-dm-text") || el;
+      const baseFontSize =
+        Number.isFinite(Number(api.style?.fontSize))
+          ? Number(api.style.fontSize)
+          : parseFloat(el.style?.fontSize) || 20;
       const target = {
         el,
         bodyEl,
         layer: api.layer || el.parentElement || null,
         anim: api.anim || null,
         badgeEl: null,
+        baseFontSize,
+        cw: Number.isFinite(Number(api.cw)) ? Number(api.cw) : null,
+        width: Number.isFinite(Number(api.width)) ? Number(api.width) : null,
+        duration: Number.isFinite(Number(api.duration)) ? Number(api.duration) : null,
       };
-      const baseFontSize =
-        Number.isFinite(Number(api.style?.fontSize))
-          ? Number(api.style.fontSize)
-          : parseFloat(el.style?.fontSize) || 20;
 
       tracker.register(item.text, target, { baseFontSize, key });
+      if (pendingCount > 1) {
+        let merged = null;
+        for (let i = 1; i < pendingCount; i += 1) {
+          merged = tracker.tryMerge(item.text, { key });
+        }
+        if (merged?.merged) {
+          updateTargetInPlace(target, merged, popAnims);
+        }
+      }
 
       const unbind = bindAnimationCleanup(api.anim, () => {
         animUnsubs.delete(el);
@@ -293,12 +412,6 @@ export function mountDanmakuCombo(ctx = {}) {
     },
     { id: "danmaku-combo", priority: 20, signal }
   );
-
-  const registerInterval =
-    typeof ctx.setInterval === "function" ? ctx.setInterval : (fn, ms) => setInterval(fn, ms);
-  const sweepId = registerInterval(() => {
-    if (!isAborted()) tracker.purge();
-  }, 5000);
 
   const unsubSetting = (ctx.onSettingChange || store.onSettingChange)((key, value) => {
     if (isAborted()) return;
@@ -310,6 +423,7 @@ export function mountDanmakuCombo(ctx = {}) {
     ) {
       syncFromSettings();
     } else if (key === "danmakuTakeover" && !value) {
+      pendingByKey.clear();
       tracker.clear("takeover-off");
     }
   });
@@ -318,10 +432,11 @@ export function mountDanmakuCombo(ctx = {}) {
   const dispose = () => {
     if (cleaned) return;
     cleaned = true;
-    if (typeof ctx.setInterval !== "function") clearInterval(sweepId);
+    stopSweep();
     if (typeof ctx.onSettingChange !== "function") unsubSetting?.();
     unsubPre?.();
     unsubPost?.();
+    pendingByKey.clear();
     tracker.clear("dispose");
     syncStyle(false);
   };

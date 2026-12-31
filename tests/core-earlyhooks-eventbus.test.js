@@ -310,3 +310,63 @@ test("eventBus SPA 切房复用同一 __MESSAGE_INSTANCE__ 单例时自动刷新
   fire({ msg_id: "r2-1", text: "room2-msg" });
   assert.deepEqual(chats, ["room1-msg", "room2-msg"]);
 });
+
+test("v0.2.3 回归：installEarlyHooks 不急切劫持 WebSocket，且补丁赋值失败时不死锁重试并回滚 XHR", () => {
+  const { win } = createMockWindow();
+  const origWS = win.WebSocket;
+  const hooks = createEarlyHooks(win);
+
+  hooks.installEarlyHooks();
+  // 未订阅 onWebSocketMessage 前，WebSocket 必须保持原生未劫持
+  assert.equal(win.WebSocket, origWS);
+
+  // 显式调用 onWebSocketMessage 时才懒劫持 WebSocket
+  const offWs = hooks.onWebSocketMessage(() => {});
+  assert.notEqual(win.WebSocket, origWS);
+  offWs();
+
+  // 1. fetch 首次只读赋值失败后不得置 fetchPatched=true，解除只读后重试应成功
+  const { win: winFetchFail } = createMockWindow();
+  const realFetch = winFetchFail.fetch;
+  let allowFetchWrite = false;
+  let fetchVal = realFetch;
+  Object.defineProperty(winFetchFail, "fetch", {
+    configurable: true,
+    get: () => fetchVal,
+    set: (v) => {
+      if (!allowFetchWrite) throw new TypeError("readonly fetch");
+      fetchVal = v;
+    },
+  });
+  const hooksFetch = createEarlyHooks(winFetchFail);
+  hooksFetch.onFetchResponse("/test", () => {});
+  assert.equal(winFetchFail.fetch, realFetch);
+  allowFetchWrite = true;
+  hooksFetch.onFetchResponse("/test2", () => {});
+  assert.notEqual(winFetchFail.fetch, realFetch);
+
+  // 2. XHR proto.send 失败时必须回滚 proto.open，且解除限制后可重试成功
+  const { win: winXhrFail } = createMockWindow();
+  const xhrProto = winXhrFail.XMLHttpRequest.prototype;
+  const origOpen = xhrProto.open;
+  const origSend = xhrProto.send;
+  let allowSendWrite = false;
+  let sendVal = origSend;
+  Object.defineProperty(xhrProto, "send", {
+    configurable: true,
+    get: () => sendVal,
+    set: (v) => {
+      if (!allowSendWrite) throw new TypeError("readonly send");
+      sendVal = v;
+    },
+  });
+  const hooksXhr = createEarlyHooks(winXhrFail);
+  hooksXhr.onXhrResponse("/test", () => {});
+  assert.equal(xhrProto.open, origOpen, "send 赋值失败必须回滚 proto.open");
+  assert.equal(xhrProto.send, origSend);
+
+  allowSendWrite = true;
+  hooksXhr.onXhrResponse("/test2", () => {});
+  assert.notEqual(xhrProto.open, origOpen);
+  assert.notEqual(xhrProto.send, origSend);
+});

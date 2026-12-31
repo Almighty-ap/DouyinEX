@@ -154,6 +154,16 @@ export function createChatSender({
   const resultListeners = new Set();
   let historyRecorder = null;
   let seq = 0;
+  let sendQueueTail = Promise.resolve();
+
+  function enqueueSend(task) {
+    const next = sendQueueTail.then(task, task);
+    sendQueueTail = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
 
   let manualBucket =
     rateLimiter || createTokenBucket({ capacity: 6, refillIntervalMs: 600, minGapMs: 0, now });
@@ -292,113 +302,117 @@ export function createChatSender({
 
     const isAuto = isAutomatedSource(automated, source);
     const shouldRespectDraft = respectDraft !== undefined ? !!respectDraft : isAuto;
-    const d = resolveDoc();
 
-    // 草稿礼让守卫：自动场控/礼让模式下绝不打断或覆盖用户正在输入的内容
-    if (shouldRespectDraft && isInputFocusedOrHasDraft(d)) {
-      const res = { ok: false, text: initialText, tier: null, reason: "draft_active", source };
-      notifyResult(res);
-      return res;
-    }
+    return enqueueSend(async () => {
+      const d = resolveDoc();
 
-    // 自动发送严禁在后台强行展开被折叠的评论区
-    const effectiveAllowExpand = isAuto ? false : !!allowExpand;
-    const collapsed = isChatCollapsed(d);
-    if (isAuto && collapsed && !effectiveAllowExpand) {
-      const res = { ok: false, text: initialText, tier: null, reason: "chat_collapsed", source };
-      notifyResult(res);
-      return res;
-    }
-
-    // beforeSend 钩子（如 DanmakuTail 小尾巴）
-    let text = initialText;
-    if (!bypassHooks) {
-      const hookCtx = {
-        source,
-        record: !!record,
-        allowExpand: effectiveAllowExpand,
-        automated: isAuto,
-        meta,
-      };
-      for (const hook of getSortedHooks()) {
-        try {
-          const out = await hook.fn(text, hookCtx);
-          if (typeof out === "string") {
-            text = out.trim();
-          } else if (out && typeof out === "object") {
-            if (out.cancel) {
-              const res = {
-                ok: false,
-                text,
-                tier: null,
-                reason: out.reason || "cancelled",
-                source,
-              };
-              notifyResult(res);
-              return res;
-            }
-            if (typeof out.text === "string") {
-              text = out.text.trim();
-            }
-          }
-        } catch {}
+      // 获取串行锁后再校验草稿礼让守卫：绝不打断或覆盖用户正在输入的内容
+      if (shouldRespectDraft && isInputFocusedOrHasDraft(d)) {
+        const res = { ok: false, text: initialText, tier: null, reason: "draft_active", source };
+        notifyResult(res);
+        return res;
       }
-    }
 
-    if (!text) {
-      const res = { ok: false, text: "", tier: null, reason: "empty_after_hooks", source };
-      notifyResult(res);
-      return res;
-    }
+      // 自动发送严禁在后台强行展开被折叠的评论区
+      const effectiveAllowExpand = isAuto ? false : !!allowExpand;
+      const collapsed = isChatCollapsed(d);
+      if (isAuto && collapsed && !effectiveAllowExpand) {
+        const res = { ok: false, text: initialText, tier: null, reason: "chat_collapsed", source };
+        notifyResult(res);
+        return res;
+      }
 
-    // 共享令牌桶速率限制（loop 使用独立令牌桶并支持 >= 1000ms 的显式 minGapMs，默认 3000ms）
-    if (respectRateLimit) {
-      const { bucket, gapMs } = resolveRateLimit(isAuto, source, minGapMs);
-      if (!bucket.tryConsume(gapMs)) {
+      // beforeSend 钩子（如 DanmakuTail 小尾巴）
+      let text = initialText;
+      if (!bypassHooks) {
+        const hookCtx = {
+          source,
+          record: !!record,
+          allowExpand: effectiveAllowExpand,
+          automated: isAuto,
+          meta,
+        };
+        for (const hook of getSortedHooks()) {
+          try {
+            const out = await hook.fn(text, hookCtx);
+            if (typeof out === "string") {
+              text = out.trim();
+            } else if (out && typeof out === "object") {
+              if (out.cancel) {
+                const res = {
+                  ok: false,
+                  text,
+                  tier: null,
+                  reason: out.reason || "cancelled",
+                  source,
+                };
+                notifyResult(res);
+                return res;
+              }
+              if (typeof out.text === "string") {
+                text = out.text.trim();
+              }
+            }
+          } catch {}
+        }
+      }
+
+      if (!text) {
+        const res = { ok: false, text: "", tier: null, reason: "empty_after_hooks", source };
+        notifyResult(res);
+        return res;
+      }
+
+      // 获取锁后仅检查令牌桶配额（不提前扣减）：仅在发送真实成功后才消耗令牌，避免失败误锁 3s
+      const rateLimitInfo = respectRateLimit ? resolveRateLimit(isAuto, source, minGapMs) : null;
+      if (rateLimitInfo && !rateLimitInfo.bucket.canConsume(rateLimitInfo.gapMs)) {
         const res = { ok: false, text, tier: null, reason: "rate_limited", source };
         notifyResult(res);
         return res;
       }
-    }
 
-    const activeTiers = getSortedTiers();
-    if (!activeTiers.length) {
-      const res = { ok: false, text, tier: null, reason: "no_tier", source };
+      const activeTiers = getSortedTiers();
+      if (!activeTiers.length) {
+        const res = { ok: false, text, tier: null, reason: "no_tier", source };
+        notifyResult(res);
+        return res;
+      }
+
+      const sendCtx = {
+        text,
+        originalText: initialText,
+        record: !!record,
+        source,
+        allowExpand: effectiveAllowExpand,
+        automated: isAuto,
+        collapsed,
+        doc: d,
+        meta,
+      };
+
+      for (const tier of activeTiers) {
+        try {
+          const ok = await tier.fn(text, sendCtx);
+          if (ok) {
+            if (rateLimitInfo) {
+              rateLimitInfo.bucket.tryConsume(rateLimitInfo.gapMs);
+            }
+            if (record && typeof historyRecorder === "function") {
+              try {
+                historyRecorder(text, sendCtx);
+              } catch {}
+            }
+            const res = { ok: true, text, tier: tier.name, reason: null, source };
+            notifyResult(res);
+            return res;
+          }
+        } catch {}
+      }
+
+      const res = { ok: false, text, tier: null, reason: "all_tiers_failed", source };
       notifyResult(res);
       return res;
-    }
-
-    const sendCtx = {
-      text,
-      originalText: initialText,
-      record: !!record,
-      source,
-      allowExpand: effectiveAllowExpand,
-      automated: isAuto,
-      collapsed,
-      doc: d,
-      meta,
-    };
-
-    for (const tier of activeTiers) {
-      try {
-        const ok = await tier.fn(text, sendCtx);
-        if (ok) {
-          if (record && typeof historyRecorder === "function") {
-            try {
-              historyRecorder(text, sendCtx);
-            } catch {}
-          }
-          const res = { ok: true, text, tier: tier.name, reason: null, source };
-          notifyResult(res);
-          return res;
-        }
-      } catch {}
-    }
-
-    const res = { ok: false, text, tier: null, reason: "all_tiers_failed", source };
-    notifyResult(res);
-    return res;
+    });
   }
 
   async function sendChat(text, opts = {}) {

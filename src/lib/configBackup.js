@@ -36,8 +36,6 @@ const SHARD_TO_SETTING_FIELD = Object.freeze({
   "dyex:history": "chatHistory",
 });
 
-export const DEFAULT_KEEP_SHARDS = Object.freeze(["dyex:favorites", "dyex:history"]);
-
 function isPlainObject(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);

@@ -5,6 +5,7 @@ import {
   isSendButtonDisabled,
   readEditorRichText,
 } from "../ChatSendPro/tiers.js";
+import { setEditorText } from "../Chat/send.js";
 
 /**
  * F041 弹幕小尾巴发送前钩子与手动输入框拦截器（纯 Node 可测）：
@@ -23,6 +24,8 @@ function resolveDoc(overrideDoc) {
   return typeof document !== "undefined" ? document : null;
 }
 
+const BYPASS_NATIVE_TTL_MS = 15000;
+
 /** 创建可独立单测的手动输入框小尾巴拦截器 */
 export function createManualTailInterceptor({
   doc = resolveDoc(),
@@ -30,14 +33,27 @@ export function createManualTailInterceptor({
   getSettings = () => ({}),
   chatSender = null,
   onError = () => {},
+  now = () => Date.now(),
 } = {}) {
   let composing = false;
   let reentrant = false;
   let disposed = false;
+  let bypassNextNative = null; // { text, expiresAt }
 
   const isDead = () => disposed || !!signal?.aborted;
 
-  async function dispatchTailedSend(tailedText) {
+  function restoreRawDraft(editor, rawText, tailedText) {
+    if (isDead() || !rawText) return false;
+    const target = editor && editor.isConnected !== false ? editor : findProChatEditor(doc);
+    if (!target) return false;
+    const current = readEditorRichText(target);
+    if (current === rawText) return true;
+    // 仅当输入框停留在小尾巴文本或已被回滚清空时恢复原稿，绝不覆盖用户新输入的草稿
+    if (current !== "" && current !== tailedText) return false;
+    return setEditorText(target, rawText, doc);
+  }
+
+  async function dispatchTailedSend(tailedText, rawText, editor) {
     if (!chatSender || typeof chatSender.sendChat !== "function") return false;
     reentrant = true;
     try {
@@ -47,13 +63,20 @@ export function createManualTailInterceptor({
         automated: false,
         allowExpand: false,
         respectDraft: false,
+        meta: { skipTail: true },
       });
       if (!ok) {
-        onError("小尾巴发送失败，请确认已登录且聊天输入框可用");
+        restoreRawDraft(editor, rawText, tailedText);
+        bypassNextNative = { text: rawText, expiresAt: now() + BYPASS_NATIVE_TTL_MS };
+        onError("小尾巴发送失败，再按回车将原样发送");
+      } else {
+        bypassNextNative = null;
       }
       return ok;
     } catch {
-      onError("小尾巴发送失败，请重试");
+      restoreRawDraft(editor, rawText, tailedText);
+      bypassNextNative = { text: rawText, expiresAt: now() + BYPASS_NATIVE_TTL_MS };
+      onError("小尾巴发送失败，再按回车将原样发送");
       return false;
     } finally {
       reentrant = false;
@@ -61,12 +84,29 @@ export function createManualTailInterceptor({
   }
 
   function tryIntercept(editor, e) {
+    if (!chatSender || typeof chatSender.sendChat !== "function") return false;
+    if (
+      typeof chatSender.getSenderTiers === "function" &&
+      chatSender.getSenderTiers().length === 0
+    ) {
+      return false;
+    }
+
     const s = getSettings() || {};
     const hookCtx = { source: "manual", automated: false };
     if (!shouldApplyTail(s, hookCtx)) return false;
 
     const rawText = readEditorRichText(editor);
     if (!rawText) return false;
+
+    // 一次性失败放行：若上一次小尾巴发送失败且正文未变，放行本次 Enter/点击走抖音原生发送
+    if (bypassNextNative) {
+      const bp = bypassNextNative;
+      bypassNextNative = null;
+      if (now() <= bp.expiresAt && bp.text === rawText) {
+        return false;
+      }
+    }
 
     const tailed = applyDanmakuTail(rawText, s, hookCtx);
     if (!tailed || tailed === rawText) return false;
@@ -75,7 +115,7 @@ export function createManualTailInterceptor({
     e.stopPropagation?.();
     e.stopImmediatePropagation?.();
 
-    dispatchTailedSend(tailed);
+    dispatchTailedSend(tailed, rawText, editor);
     return true;
   }
 
@@ -136,6 +176,7 @@ export function createManualTailInterceptor({
     disposed = true;
     composing = false;
     reentrant = false;
+    bypassNextNative = null;
     if (doc && typeof doc.removeEventListener === "function") {
       doc.removeEventListener("compositionstart", onCompositionStart, true);
       doc.removeEventListener("compositionend", onCompositionEnd, true);

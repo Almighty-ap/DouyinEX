@@ -6,6 +6,9 @@
  * - 区分持久应用级模块（`persist: true`）与房间级模块，防止异步挂载竞态
  */
 
+import { isLiveActiveRoute } from "./router.js";
+import { error as logError } from "./log.js";
+
 export const ROOM_READY_SELECTORS = Object.freeze([
   '[data-e2e="living-container"]',
   "#_douyin_live_scroll_container_",
@@ -105,22 +108,38 @@ function createAbortableWaitFor(doc, signal) {
   };
 }
 
-function invokeCleanup(disposer, ctx, mod) {
+function invokeDisposer(disposer, ctx, entry) {
+  if (!disposer) return;
   try {
     if (typeof disposer === "function") {
+      if (entry?.disposedFns?.has(disposer)) return;
+      entry?.disposedFns?.add(disposer);
       disposer(ctx);
-    } else if (disposer && typeof disposer.dispose === "function") {
+    } else if (typeof disposer.dispose === "function") {
+      if (entry?.disposedFns?.has(disposer)) return;
+      entry?.disposedFns?.add(disposer);
       disposer.dispose(ctx);
     }
-  } catch {}
-  if (typeof mod?.unmount === "function") {
+  } catch (err) {
+    logError("lifecycle", `disposer failed (${entry?.mod?.id || "unknown"})`, err);
+  }
+}
+
+function invokeModuleUnmount(mod, ctx, entry) {
+  if (!mod || entry?.unmounted) return;
+  if (entry) entry.unmounted = true;
+  if (typeof mod.unmount === "function") {
     try {
       mod.unmount(ctx);
-    } catch {}
-  } else if (typeof mod?.dispose === "function") {
+    } catch (err) {
+      logError("lifecycle", `unmount failed (${mod.id})`, err);
+    }
+  } else if (typeof mod.dispose === "function") {
     try {
       mod.dispose(ctx);
-    } catch {}
+    } catch (err) {
+      logError("lifecycle", `dispose failed (${mod.id})`, err);
+    }
   }
 }
 
@@ -149,6 +168,8 @@ export function createLifecycle({
   function buildContext(mod, route, epoch, controller) {
     const signal = controller.signal;
     const cleanups = [];
+    const activeTimeouts = new Set();
+    const activeIntervals = new Set();
     const storageSvc = services.storage;
 
     const registerCleanup = (fn) => {
@@ -156,33 +177,56 @@ export function createLifecycle({
       if (signal.aborted) {
         try {
           fn();
-        } catch {}
+        } catch (err) {
+          logError("lifecycle", `late cleanup failed (${mod.id})`, err);
+        }
         return;
       }
       cleanups.push(fn);
     };
 
+    registerCleanup(() => {
+      for (const id of activeTimeouts) clearTimeout(id);
+      activeTimeouts.clear();
+      for (const id of activeIntervals) clearInterval(id);
+      activeIntervals.clear();
+    });
+
     const managedSetInterval = (fn, ms) => {
       if (signal.aborted) return null;
       const id = setInterval(() => {
         if (signal.aborted) {
+          activeIntervals.delete(id);
           clearInterval(id);
           return;
         }
         fn();
       }, ms);
-      registerCleanup(() => clearInterval(id));
+      activeIntervals.add(id);
       return id;
+    };
+
+    const managedClearInterval = (id) => {
+      if (id === null || id === undefined) return;
+      activeIntervals.delete(id);
+      clearInterval(id);
     };
 
     const managedSetTimeout = (fn, ms) => {
       if (signal.aborted) return null;
       const id = setTimeout(() => {
+        activeTimeouts.delete(id);
         if (signal.aborted) return;
         fn();
       }, ms);
-      registerCleanup(() => clearTimeout(id));
+      activeTimeouts.add(id);
       return id;
+    };
+
+    const managedClearTimeout = (id) => {
+      if (id === null || id === undefined) return;
+      activeTimeouts.delete(id);
+      clearTimeout(id);
     };
 
     const onSettingChange = (fn) => {
@@ -203,31 +247,51 @@ export function createLifecycle({
       signal,
       getSettings: () => storageSvc?.getSettings?.() || {},
       setSetting: (k, v) => storageSvc?.setSetting?.(k, v),
+      setSettings: (patch) => storageSvc?.setSettings?.(patch),
       onSettingChange,
       onCleanup: registerCleanup,
       waitFor: createAbortableWaitFor(doc, signal),
       setInterval: managedSetInterval,
+      clearInterval: managedClearInterval,
       setTimeout: managedSetTimeout,
+      clearTimeout: managedClearTimeout,
     };
 
     return { ctx, cleanups };
   }
 
-  function runCleanupEntry(entry) {
+  function drainCleanups(entry) {
     if (!entry) return;
     while (entry.cleanups.length) {
       const fn = entry.cleanups.pop();
+      if (entry.disposedFns.has(fn)) continue;
+      entry.disposedFns.add(fn);
       try {
         fn();
-      } catch {}
+      } catch (err) {
+        logError("lifecycle", `cleanup failed (${entry.mod?.id || "unknown"})`, err);
+      }
     }
-    invokeCleanup(entry.disposer, entry.ctx, entry.mod);
+  }
+
+  function runCleanupEntry(entry) {
+    if (!entry) return;
+    drainCleanups(entry);
+    invokeDisposer(entry.disposer, entry.ctx, entry);
+    invokeModuleUnmount(entry.mod, entry.ctx, entry);
   }
 
   function mountSingle(mod, targetMap, route, epoch, controller) {
     if (targetMap.has(mod.id)) return;
     const { ctx, cleanups } = buildContext(mod, route, epoch, controller);
-    const entry = { mod, ctx, disposer: null, cleanups };
+    const entry = {
+      mod,
+      ctx,
+      disposer: null,
+      cleanups,
+      unmounted: false,
+      disposedFns: new Set(),
+    };
     targetMap.set(mod.id, entry);
 
     if (typeof mod.mount !== "function") return;
@@ -237,16 +301,29 @@ export function createLifecycle({
         ret
           .then((resolved) => {
             if (controller.signal.aborted || targetMap.get(mod.id) !== entry) {
-              invokeCleanup(resolved, ctx, mod);
+              invokeDisposer(resolved, ctx, entry);
+              invokeModuleUnmount(mod, ctx, entry);
             } else {
               entry.disposer = resolved;
             }
           })
-          .catch(() => {});
+          .catch((err) => {
+            logError("lifecycle", `async mount failed (${mod.id})`, err);
+            drainCleanups(entry);
+            if (targetMap.get(mod.id) === entry) {
+              targetMap.delete(mod.id);
+            }
+          });
       } else {
         entry.disposer = ret;
       }
-    } catch {}
+    } catch (err) {
+      logError("lifecycle", `mount failed (${mod.id})`, err);
+      drainCleanups(entry);
+      if (targetMap.get(mod.id) === entry) {
+        targetMap.delete(mod.id);
+      }
+    }
   }
 
   function disposeRouteModules() {
@@ -273,6 +350,9 @@ export function createLifecycle({
     services.eventBus?.emit?.("routeChange", { route, roomEpoch: epoch });
 
     if (!registry) return;
+    // 非直播主站页（www.douyin.com 普通页面）零模块挂载、零 DOM/监听注入
+    if (!isLiveActiveRoute(route)) return;
+
     const candidates = registry.getActiveModules(route.type);
 
     // 1. 持久应用级模块立即挂载（跨切房保持常驻）
@@ -345,10 +425,30 @@ export function createLifecycle({
     appMounted.clear();
   }
 
+  /** 按需强制挂载指定持久应用级模块（如非直播主站页点击油猴菜单打开面板） */
+  function ensureModuleMounted(moduleId) {
+    if (!registry || !moduleId) return false;
+    if (appMounted.has(moduleId) || routeMounted.has(moduleId)) return true;
+    const mod = registry.getModule?.(moduleId);
+    if (!mod || !registry.isActive?.(moduleId)) return false;
+    if (!appController) appController = new AbortController();
+    const curRoute = router?.getCurrentRoute?.() || {
+      type: "non-room",
+      isRoom: false,
+      webRid: null,
+      key: "non-room:www",
+    };
+    const targetMap = mod.persist ? appMounted : routeMounted;
+    const ctrl = mod.persist ? appController : routeController || (routeController = new AbortController());
+    mountSingle(mod, targetMap, curRoute, roomEpoch || 1, ctrl);
+    return targetMap.has(moduleId);
+  }
+
   return {
     start,
     stop,
     applyRoute,
+    ensureModuleMounted,
     getRoomEpoch: () => roomEpoch,
     getMountedModuleIds: () => [
       ...Array.from(appMounted.keys()),

@@ -1,9 +1,12 @@
 /**
- * 页面类型守卫与三层 SPA 路由监听总线：
- * 1. `window.onurlchange`（支持该 grant 的油猴管理器）
- * 2. 包装 `history.pushState` / `replaceState` + `popstate` / `hashchange`
- * 3. 500ms URL 轮询兜底
+ * 页面类型守卫与分级零劫持 SPA 路由监听总线：
+ * 1. 优先使用 `window.onurlchange`（油猴原生事件，零页面劫持、零轮询）
+ * 2. 次选浏览器原生 Navigation API（`window.navigation.addEventListener("currententrychange")`）
+ * 3. 兜底回退：仅在无原生信号时包装 `history.pushState`/`replaceState`（带原生 toString 伪装与卸载还原）+ 定时轮询
+ * 4. 始终挂载无侵入被动 `popstate` / `hashchange`
  */
+
+import { warnOncePerKey } from "./log.js";
 
 const LIVE_HOST = "live.douyin.com";
 const WWW_HOST = "www.douyin.com";
@@ -164,7 +167,7 @@ export function parseLiveRoute(urlInput) {
       type: "non-room",
       isRoom: false,
       webRid: null,
-      key: `non-room:www:${pathname}`,
+      key: "non-room:www",
     };
   }
 
@@ -261,31 +264,81 @@ export function isRoomDomPresent(doc = typeof document !== "undefined" ? documen
   );
 }
 
-// 每个 History 对象只包装一次，维护共享订阅集合，避免多实例叠加包装
-const historySubscribers = new WeakMap();
+function disguiseAsNative(fn, origFn, fallbackName = "") {
+  try {
+    const nativeStr =
+      typeof origFn === "function"
+        ? Function.prototype.toString.call(origFn)
+        : `function ${fallbackName}() { [native code] }`;
+    Object.defineProperty(fn, "toString", {
+      value: () => nativeStr,
+      configurable: true,
+      writable: true,
+      enumerable: false,
+    });
+    if (origFn && typeof origFn.name === "string") {
+      Object.defineProperty(fn, "name", {
+        value: origFn.name,
+        configurable: true,
+      });
+    }
+  } catch {}
+  return fn;
+}
+
+// 每个 History 对象只包装一次，维护共享订阅集合；全部退订后自动恢复原始方法
+const historyRecords = new WeakMap();
 
 function hookHistory(historyObj, onChange) {
   if (!historyObj || typeof historyObj.pushState !== "function") return () => {};
-  let subs = historySubscribers.get(historyObj);
-  if (!subs) {
-    subs = new Set();
-    historySubscribers.set(historyObj, subs);
+  let rec = historyRecords.get(historyObj);
+  if (!rec) {
+    rec = {
+      subs: new Set(),
+      originals: new Map(),
+      wrapped: new Map(),
+    };
     for (const method of ["pushState", "replaceState"]) {
       const orig = historyObj[method];
       if (typeof orig !== "function") continue;
-      historyObj[method] = function (...args) {
+      const wrapped = function (...args) {
         const ret = orig.apply(this, args);
-        subs.forEach((fn) => {
+        for (const fn of Array.from(rec.subs)) {
           try {
             fn();
-          } catch {}
-        });
+          } catch (err) {
+            warnOncePerKey("router:historySub", "history subscriber threw", err);
+          }
+        }
         return ret;
       };
+      disguiseAsNative(wrapped, orig, method);
+      try {
+        historyObj[method] = wrapped;
+        rec.originals.set(method, orig);
+        rec.wrapped.set(method, wrapped);
+      } catch (err) {
+        warnOncePerKey(`router:hookHistory:${method}`, `failed to patch history.${method}`, err);
+      }
     }
+    historyRecords.set(historyObj, rec);
   }
-  subs.add(onChange);
-  return () => subs.delete(onChange);
+  rec.subs.add(onChange);
+  return () => {
+    rec.subs.delete(onChange);
+    if (rec.subs.size === 0) {
+      for (const [method, orig] of rec.originals.entries()) {
+        try {
+          if (historyObj[method] === rec.wrapped.get(method)) {
+            historyObj[method] = orig;
+          }
+        } catch (err) {
+          warnOncePerKey(`router:restoreHistory:${method}`, `failed to restore history.${method}`, err);
+        }
+      }
+      historyRecords.delete(historyObj);
+    }
+  };
 }
 
 function getDefaultSandboxWindow() {
@@ -334,11 +387,13 @@ export function createRouter({
     }
     const prev = current;
     current = next;
-    listeners.forEach((fn) => {
+    for (const fn of Array.from(listeners)) {
       try {
         fn(next, prev);
-      } catch {}
-    });
+      } catch (err) {
+        warnOncePerKey("router:listener", "route change listener threw", err);
+      }
+    }
     return true;
   }
 
@@ -348,8 +403,9 @@ export function createRouter({
     current = parseLiveRoute(getUrl());
 
     const onTrigger = () => checkNow();
+    let hasNativeUrlSignal = false;
 
-    // Layer 1: Tampermonkey / Violentmonkey window.onurlchange
+    // Tier 1: Tampermonkey / Violentmonkey window.onurlchange（零页面劫持、零轮询）
     // Tampermonkey 将 window.onurlchange 暴露在沙箱 window 上而非 unsafeWindow，需同时监听两者并去重
     const urlChangeTargets = [];
     if (sandboxWin) urlChangeTargets.push(sandboxWin);
@@ -361,10 +417,23 @@ export function createRouter({
       };
       target.addEventListener("urlchange", urlChangeHandler);
       cleanups.push(() => target.removeEventListener("urlchange", urlChangeHandler));
+      hasNativeUrlSignal = true;
     }
 
-    // Layer 2a: popstate + hashchange
+    // Tier 1b: 浏览器原生 Navigation API（零劫持、零轮询）
     const navWin = win || sandboxWin;
+    if (
+      !hasNativeUrlSignal &&
+      navWin?.navigation &&
+      typeof navWin.navigation.addEventListener === "function"
+    ) {
+      const navApi = navWin.navigation;
+      navApi.addEventListener("currententrychange", onTrigger);
+      cleanups.push(() => navApi.removeEventListener?.("currententrychange", onTrigger));
+      hasNativeUrlSignal = true;
+    }
+
+    // 始终挂载无侵入被动事件：popstate + hashchange
     if (navWin && typeof navWin.addEventListener === "function") {
       navWin.addEventListener("popstate", onTrigger);
       navWin.addEventListener("hashchange", onTrigger);
@@ -374,18 +443,18 @@ export function createRouter({
       });
     }
 
-    // Layer 2b: history.pushState / replaceState
-    if (history) {
-      cleanups.push(hookHistory(history, onTrigger));
-    }
-
-    // Layer 3: 500ms 巡检兜底
-    if (pollMs > 0 && typeof setIntervalFn === "function") {
-      pollTimer = setIntervalFn(onTrigger, pollMs);
-      cleanups.push(() => {
-        clearIntervalFn(pollTimer);
-        pollTimer = null;
-      });
+    // 仅在缺失原生路由信号时启用兜底：history 包装 + 轮询
+    if (!hasNativeUrlSignal) {
+      if (history) {
+        cleanups.push(hookHistory(history, onTrigger));
+      }
+      if (pollMs > 0 && typeof setIntervalFn === "function") {
+        pollTimer = setIntervalFn(onTrigger, pollMs);
+        cleanups.push(() => {
+          clearIntervalFn(pollTimer);
+          pollTimer = null;
+        });
+      }
     }
 
     return current;

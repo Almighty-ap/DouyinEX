@@ -24,7 +24,7 @@ import {
   readQualityFromCookieHeader,
   buildQualityCookieString,
 } from "../src/lib/keepalive.js";
-import { createRegistry } from "../src/core/registry.js";
+import { createRegistry, defineModule } from "../src/core/registry.js";
 import { createEventBus, EVENTS } from "../src/core/eventBus.js";
 import { parseLiveRoute } from "../src/core/router.js";
 import { createStorage, createMemoryBackend } from "../src/core/storage.js";
@@ -32,7 +32,17 @@ import { createEarlyHooks } from "../src/core/earlyHooks.js";
 import keepaliveModule from "../src/packages/Keepalive/module.js";
 import blockP2PModule from "../src/packages/BlockP2P/module.js";
 import qualityPrefModule from "../src/packages/QualityPref/module.js";
-import streamModules from "../src/packages/Stream/module.js";
+
+const legacyQualityStub = defineModule({
+  id: "legacy-quality",
+  name: "自动最高画质",
+  tab: "stream",
+  order: 10,
+  routes: ["room"],
+  settings: {
+    autoQuality: { type: "boolean", default: true },
+  },
+});
 
 // ==================== Layer 4: 用户暂停 vs 自动暂停分类器 ====================
 
@@ -323,7 +333,7 @@ test("qualityToCookieValue / cookieValueToQuality / Cookie 串读写映射", () 
 
 test("模块注册表契约: QualityPref 互斥取代 legacy-quality，Keepalive/BlockP2P 设置键对齐 Stage 1", () => {
   const registry = createRegistry([
-    ...streamModules,
+    legacyQualityStub,
     keepaliveModule,
     blockP2PModule,
     qualityPrefModule,

@@ -19,7 +19,6 @@ import {
   PLAYBACK_RATES,
   DEFAULT_PLAYBACK_RATE,
   MEDIASTREAM_SPEED_UNSUPPORTED_MSG,
-  MEDIASTREAM_RECALL_UNSUPPORTED_MSG,
   RECALL_STEP_MIN,
   RECALL_STEP_MAX,
   RECALL_STEP_DEFAULT,
@@ -30,8 +29,11 @@ import {
   getNextPlaybackRate,
   formatPlaybackRate,
   applyPlaybackRateSafely,
+  getPlaybackCapabilities,
+  formatMediaStreamRecallUnsupportedMsg,
   clampRecallStep,
   computeRecallSeek,
+  applyRecallSeekSafely,
   shouldDegradeMediaSurface,
 } from "../../lib/audioGain.js";
 import { createPlayerOsdController } from "./osd.js";
@@ -40,6 +42,7 @@ const HOTKEY_RECALL_BACK = "playback-control:recall-back";
 const HOTKEY_RECALL_FORWARD = "playback-control:recall-forward";
 
 let activeOsd = null;
+const speedLockedVideos = new WeakSet();
 
 function resolveServices(ctx) {
   return {
@@ -96,11 +99,41 @@ function isMediaStreamSurface(surface, video) {
   return Boolean(video?.srcObject) || surface?.streamMode === "mediastream";
 }
 
-export function setPlaybackRate(ctx, rate, { silent = false } = {}) {
-  const { player, eventBus } = resolveServices(ctx);
-  const nextRate = normalizePlaybackRate(rate, DEFAULT_PLAYBACK_RATE);
+function getCapabilities(ctx) {
+  const { player } = resolveServices(ctx);
   const surface = player?.getMediaSurface?.();
   const video = player?.getVideo?.() || surface?.video || null;
+  const proxy = player?.getPlayerProxy?.() || null;
+  return {
+    surface,
+    video,
+    proxy,
+    caps: getPlaybackCapabilities(surface, video, proxy, speedLockedVideos),
+  };
+}
+
+export function setPlaybackRate(ctx, rate, { silent = false } = {}) {
+  const { eventBus } = resolveServices(ctx);
+  const nextRate = normalizePlaybackRate(rate, DEFAULT_PLAYBACK_RATE);
+  const { surface, video, caps } = getCapabilities(ctx);
+
+  // WebCodecs 实时流（含重置 1.0x 点击）：拒绝并拦截误导性「倍速 1.0x」OSD
+  if (caps.streamMode === "mediastream" || (video && !caps.canChangeSpeed)) {
+    if (video?.dataset) {
+      delete video.dataset.dyexPlaybackRate;
+    }
+    if (getCurrentRate(ctx) !== DEFAULT_PLAYBACK_RATE) {
+      writeSetting(ctx, "playbackRate", DEFAULT_PLAYBACK_RATE);
+    }
+    if (!silent) {
+      const msg =
+        caps.streamMode === "wasm-canvas"
+          ? "当前直播为软解画布模式，不支持倍速播放"
+          : MEDIASTREAM_SPEED_UNSUPPORTED_MSG;
+      notifyToast(ctx, msg, "warn", 3200);
+    }
+    return DEFAULT_PLAYBACK_RATE;
+  }
 
   if (video) {
     const res = applyPlaybackRateSafely(video, nextRate, {
@@ -108,6 +141,11 @@ export function setPlaybackRate(ctx, rate, { silent = false } = {}) {
     });
 
     if (res.rejected) {
+      if (res.reason === "rate_rejected" || res.reason === "set_error") {
+        speedLockedVideos.add(video);
+        eventBus?.emit?.("playback:capabilityChange");
+        eventBus?.emit?.("toolbar:refresh");
+      }
       if (getCurrentRate(ctx) !== DEFAULT_PLAYBACK_RATE) {
         writeSetting(ctx, "playbackRate", DEFAULT_PLAYBACK_RATE);
       }
@@ -127,16 +165,6 @@ export function setPlaybackRate(ctx, rate, { silent = false } = {}) {
     return nextRate;
   }
 
-  if (nextRate !== DEFAULT_PLAYBACK_RATE && surface?.streamMode === "mediastream") {
-    if (getCurrentRate(ctx) !== DEFAULT_PLAYBACK_RATE) {
-      writeSetting(ctx, "playbackRate", DEFAULT_PLAYBACK_RATE);
-    }
-    if (!silent) {
-      notifyToast(ctx, MEDIASTREAM_SPEED_UNSUPPORTED_MSG, "warn", 3200);
-    }
-    return DEFAULT_PLAYBACK_RATE;
-  }
-
   writeSetting(ctx, "playbackRate", nextRate);
   eventBus?.emit?.("playback:rateChange", { rate: nextRate, manual: true });
 
@@ -154,15 +182,14 @@ function cyclePlaybackRate(ctx) {
 }
 
 export function performRecall(ctx, direction) {
-  const { player, router } = resolveServices(ctx);
+  const { router } = resolveServices(ctx);
   if (router?.getCurrentRoute && !router.getCurrentRoute()?.isRoom) {
     return { ok: false, reason: "not_room" };
   }
 
   const stepSec = getRecallStep(ctx);
   const deltaSec = (direction >= 0 ? 1 : -1) * stepSec;
-  const surface = player?.getMediaSurface?.();
-  const video = player?.getVideo?.() || surface?.video || null;
+  const { surface, video, caps } = getCapabilities(ctx);
 
   if (!video) {
     const degrade = shouldDegradeMediaSurface(surface);
@@ -170,19 +197,20 @@ export function performRecall(ctx, direction) {
     return { ok: false, reason: "no_video" };
   }
 
-  if (surface && (surface.renderMode === "wasm-canvas" || surface.mode === "canvas")) {
+  if (caps.streamMode === "wasm-canvas") {
     notifyToast(ctx, "当前直播为软解画布模式，不支持缓冲回看", "warn");
     return { ok: false, reason: "wasm_canvas" };
   }
 
-  const mediaStreamActive = isMediaStreamSurface(surface, video);
+  const mediaStreamActive = isMediaStreamSurface(surface, video) || caps.streamMode === "mediastream";
   const bufferedLen = Number(video.buffered?.length) || 0;
+  const msRecallMsg = formatMediaStreamRecallUnsupportedMsg(stepSec);
   if (mediaStreamActive && bufferedLen === 0) {
-    notifyToast(ctx, MEDIASTREAM_RECALL_UNSUPPORTED_MSG, "warn", 3000);
+    notifyToast(ctx, msRecallMsg, "warn", 3000);
     return {
       ok: false,
       reason: "mediastream_no_buffer",
-      message: MEDIASTREAM_RECALL_UNSUPPORTED_MSG,
+      message: msRecallMsg,
     };
   }
 
@@ -190,8 +218,9 @@ export function performRecall(ctx, direction) {
     currentTime: video.currentTime,
     deltaSec,
     buffered: video.buffered,
+    seekable: video.seekable,
     hasSrcObject: Boolean(video.srcObject),
-    streamMode: surface?.streamMode || "",
+    streamMode: surface?.streamMode || caps.streamMode || "",
   });
 
   if (!res.ok) {
@@ -206,18 +235,28 @@ export function performRecall(ctx, direction) {
     return res;
   }
 
-  try {
-    video.currentTime = res.targetTime;
-  } catch {
-    notifyToast(ctx, "当前直播流拒绝时间跳转（可能为 WebCodecs 流）", "warn");
-    return { ok: false, reason: "seek_failed" };
+  const seekRes = applyRecallSeekSafely(video, res.targetTime, {
+    beforeTime: video.currentTime,
+  });
+  if (seekRes.rejected) {
+    notifyToast(
+      ctx,
+      mediaStreamActive
+        ? msRecallMsg
+        : "当前直播流拒绝时间跳转（可能为 WebCodecs 流或不可寻址）",
+      "warn"
+    );
+    return { ok: false, reason: seekRes.reason || "seek_failed" };
   }
 
-  const absDelta = Math.abs(res.actualDelta).toFixed(1).replace(/\.0$/, "");
-  const dirLabel = res.actualDelta < 0 ? `后退 ${absDelta}s` : `前进 ${absDelta}s`;
+  const actualDelta = Number.isFinite(seekRes.actualDelta) && Math.abs(seekRes.actualDelta) >= 0.05
+    ? seekRes.actualDelta
+    : res.actualDelta;
+  const absDelta = Math.abs(actualDelta).toFixed(1).replace(/\.0$/, "");
+  const dirLabel = actualDelta < 0 ? `后退 ${absDelta}s` : `前进 ${absDelta}s`;
   const edgeSuffix = res.boundary === "start" ? " (起点)" : res.boundary === "end" ? " (最新)" : "";
   showOsd(ctx, { text: `${dirLabel}${edgeSuffix}`, kind: "recall", duration: 900 });
-  return res;
+  return { ...res, actualDelta };
 }
 
 function getBindingComboLabel(ctx, id, fallback) {
@@ -230,7 +269,7 @@ function getBindingComboLabel(ctx, id, fallback) {
 
 function renderPlaybackPanel(container, ctx) {
   const ui = ctx.ui;
-  const { player } = resolveServices(ctx);
+  const { eventBus } = resolveServices(ctx);
 
   // ==================== F023 滚轮调音量 ====================
   const wheelSwitch = ui.createSwitchRow({
@@ -258,19 +297,6 @@ function renderPlaybackPanel(container, ctx) {
   streamModeHint.style.display = "none";
   streamModeHint.style.color = "var(--dyex-warn, #f59e0b)";
 
-  const syncStreamModeHint = () => {
-    const surface = player?.getMediaSurface?.();
-    const video = player?.getVideo?.() || surface?.video || null;
-    if (isMediaStreamSurface(surface, video)) {
-      streamModeHint.textContent =
-        "当前直播为 WebCodecs 实时流 (MediaStream)：滚轮调音量正常可用，受浏览器原生限制暂不支持倍速播放与缓冲回看。";
-      streamModeHint.style.display = "";
-    } else {
-      streamModeHint.textContent = "";
-      streamModeHint.style.display = "none";
-    }
-  };
-
   container.append(wheelSwitch, stepSlider, osdSwitch, ui.createDivider(), streamModeHint);
 
   // ==================== F013 播放倍速 ====================
@@ -289,7 +315,7 @@ function renderPlaybackPanel(container, ctx) {
     variant: "ghost",
     onClick: () => {
       setPlaybackRate(ctx, 1.0);
-      syncSpeedUi(getCurrentRate(ctx));
+      syncCapabilitiesUi();
     },
   });
   speedHeader.append(speedTitleWrap, resetSpeedBtn);
@@ -303,28 +329,24 @@ function renderPlaybackPanel(container, ctx) {
       title: `切换播放速度为 ${formatPlaybackRate(rate)}`,
       onClick: () => {
         setPlaybackRate(ctx, rate);
-        syncSpeedUi(getCurrentRate(ctx));
+        syncCapabilitiesUi();
       },
     });
     chipMap.set(rate, chip);
     chipRow.appendChild(chip);
   }
 
-  const syncSpeedUi = (rate) => {
-    const norm = normalizePlaybackRate(rate, DEFAULT_PLAYBACK_RATE);
-    speedBadge.textContent = formatPlaybackRate(norm);
-    for (const [r, chip] of chipMap.entries()) {
-      chip.setActive(Math.abs(r - norm) < 1e-6);
-    }
-    resetSpeedBtn.disabled = Math.abs(norm - 1.0) < 1e-6;
-  };
-  syncSpeedUi(getCurrentRate(ctx));
-  syncStreamModeHint();
-  ctx.setInterval?.(syncStreamModeHint, 2000);
-
   container.append(speedHeader, chipRow, ui.createDivider());
 
   // ==================== F015 直播缓冲 ±N 秒回看 ====================
+  const recallHeader = ui.el("div", { className: "dyex-row" });
+  const recallTitleWrap = ui.el("div", { className: "dyex-row-inline" });
+  const recallTitle = ui.el("span", { className: "dyex-label", text: "直播缓冲回看" });
+  const recallBadge = ui.el("span", { className: "dyex-badge", text: "" });
+  recallBadge.style.display = "none";
+  recallTitleWrap.append(recallTitle, recallBadge);
+  recallHeader.append(recallTitleWrap);
+
   const recallSlider = ui.createSliderRow({
     key: "recallStepSec",
     label: "直播回看步进",
@@ -351,23 +373,124 @@ function renderPlaybackPanel(container, ctx) {
     backBtn.textContent = `⏪ 后退 ${step}s (${backKey})`;
     forwardBtn.textContent = `⏩ 前进 ${step}s (${fwdKey})`;
   };
+
+  const syncSpeedUi = (rate, caps) => {
+    const norm = normalizePlaybackRate(rate, DEFAULT_PLAYBACK_RATE);
+    const speedBlocked = Boolean(caps && !caps.canChangeSpeed && caps.reason !== "no_video");
+    const isMs = caps?.streamMode === "mediastream";
+
+    if (speedBlocked) {
+      speedBadge.textContent = isMs
+        ? "实时流不可用"
+        : caps.streamMode === "wasm-canvas"
+          ? "软解不可用"
+          : "浏览器限制";
+      speedBadge.style.background = "rgba(245, 158, 11, 0.16)";
+      speedBadge.style.color = "#fcd34d";
+      speedBadge.style.border = "1px solid rgba(251, 191, 36, 0.35)";
+    } else {
+      speedBadge.textContent = formatPlaybackRate(norm);
+      speedBadge.style.background = "";
+      speedBadge.style.color = "";
+      speedBadge.style.border = "";
+    }
+
+    for (const [r, chip] of chipMap.entries()) {
+      chip.setActive(!speedBlocked && Math.abs(r - norm) < 1e-6);
+      chip.disabled = speedBlocked;
+      chip.title = speedBlocked
+        ? isMs
+          ? MEDIASTREAM_SPEED_UNSUPPORTED_MSG
+          : "当前直播流不支持倍速播放"
+        : `切换播放速度为 ${formatPlaybackRate(r)}`;
+    }
+    resetSpeedBtn.disabled = speedBlocked || Math.abs(norm - 1.0) < 1e-6;
+  };
+
+  const syncCapabilitiesUi = () => {
+    const { caps } = getCapabilities(ctx);
+    const isMs = caps.streamMode === "mediastream";
+    const isWasm = caps.streamMode === "wasm-canvas";
+    const seekBlocked = !caps.canSeek && caps.reason !== "no_video";
+
+    if (isMs) {
+      streamModeHint.textContent =
+        "当前直播为 WebCodecs 实时流 (MediaStream)：滚轮调音量正常可用，受浏览器原生限制暂不支持倍速播放与缓冲回看。";
+      streamModeHint.style.display = "";
+    } else if (isWasm) {
+      streamModeHint.textContent =
+        "当前直播为软解画布模式：滚轮调音量正常可用，暂不支持倍速播放与缓冲回看。";
+      streamModeHint.style.display = "";
+    } else {
+      streamModeHint.textContent = "";
+      streamModeHint.style.display = "none";
+    }
+
+    syncSpeedUi(getCurrentRate(ctx), caps);
+
+    if (seekBlocked) {
+      recallBadge.textContent = isMs ? "实时流不可用" : isWasm ? "软解不可用" : "不可寻址";
+      recallBadge.style.display = "";
+      recallBadge.style.background = "rgba(245, 158, 11, 0.16)";
+      recallBadge.style.color = "#fcd34d";
+      recallBadge.style.border = "1px solid rgba(251, 191, 36, 0.35)";
+    } else {
+      recallBadge.textContent = "";
+      recallBadge.style.display = "none";
+    }
+
+    if (recallSlider?.input) {
+      recallSlider.input.disabled = seekBlocked;
+    }
+    backBtn.disabled = seekBlocked;
+    forwardBtn.disabled = seekBlocked;
+    const seekTip = seekBlocked
+      ? isMs
+        ? formatMediaStreamRecallUnsupportedMsg(getRecallStep(ctx))
+        : "当前直播流不支持缓冲回看"
+      : "";
+    backBtn.title = seekTip;
+    forwardBtn.title = seekTip;
+  };
+
   syncRecallButtons();
+  syncCapabilitiesUi();
 
   const recallBtnGrid = ui.el("div", { className: "dyex-grid-2" }, backBtn, forwardBtn);
   const recallHint = ui.createHint(
     "提示：缓冲回看仅适用于 MSE 视频流，快捷键可在「系统与配置」自定义。"
   );
 
-  container.append(recallSlider, recallBtnGrid, recallHint);
+  container.append(recallHeader, recallSlider, recallBtnGrid, recallHint);
+
+  const onMediaEvent = () => {
+    if (ctx.signal?.aborted) return;
+    syncCapabilitiesUi();
+  };
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("loadedmetadata", onMediaEvent, true);
+    document.addEventListener("playing", onMediaEvent, true);
+  }
+  const offRoute = eventBus?.on?.("routeChange", syncCapabilitiesUi, { signal: ctx.signal });
+  const offCap = eventBus?.on?.("playback:capabilityChange", syncCapabilitiesUi, {
+    signal: ctx.signal,
+  });
 
   const offSettings = ctx.onSettingChange((key, val) => {
-    if (key === "playbackRate") syncSpeedUi(val);
+    if (key === "playbackRate") syncSpeedUi(val, getCapabilities(ctx).caps);
     if (key === "recallStepSec" || key === "hotkeyRecallBack" || key === "hotkeyRecallForward") {
       syncRecallButtons();
+      syncCapabilitiesUi();
     }
   });
 
   return () => {
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("loadedmetadata", onMediaEvent, true);
+      document.removeEventListener("playing", onMediaEvent, true);
+    }
+    offRoute?.();
+    offCap?.();
     offSettings?.();
   };
 }
@@ -418,17 +541,33 @@ function mountPlaybackControl(ctx) {
   }
 
   // 2. F013 播放倍速在房间内重载/切画质后保持用户所选非 1.0x 倍速（WebCodecs MediaStream 拒绝时自动清零防误触 SyncTimePro）
+  let lastCapSig = "";
+  const notifyCapabilityIfChanged = () => {
+    const { caps } = getCapabilities(ctx);
+    const sig = `${caps.streamMode}|${caps.canChangeSpeed}|${caps.canSeek}|${caps.reason || ""}`;
+    if (sig !== lastCapSig) {
+      lastCapSig = sig;
+      ctx.eventBus?.emit?.("playback:capabilityChange", caps);
+      ctx.eventBus?.emit?.("toolbar:refresh");
+    }
+  };
+
   const syncSavedRateToVideo = () => {
     if (signal.aborted) return;
     const desired = getCurrentRate(ctx);
     const surface = ctx.player?.getMediaSurface?.();
     const video = ctx.player?.getVideo?.() || surface?.video || null;
+    notifyCapabilityIfChanged();
     if (!video) return;
     if (desired !== DEFAULT_PLAYBACK_RATE) {
       const res = applyPlaybackRateSafely(video, desired, {
         streamMode: surface?.streamMode || "",
       });
       if (res.rejected) {
+        if (res.reason === "rate_rejected" || res.reason === "set_error") {
+          speedLockedVideos.add(video);
+          notifyCapabilityIfChanged();
+        }
         writeSetting(ctx, "playbackRate", DEFAULT_PLAYBACK_RATE);
       }
     }
@@ -444,12 +583,17 @@ function mountPlaybackControl(ctx) {
     const surface = ctx.player?.getMediaSurface?.();
     const video = ctx.player?.getVideo?.() || surface?.video || null;
     if (!video || e.target !== video) return;
+    notifyCapabilityIfChanged();
     const desired = getCurrentRate(ctx);
     if (desired !== DEFAULT_PLAYBACK_RATE && Math.abs((video.playbackRate || 1) - desired) > 1e-4) {
       const res = applyPlaybackRateSafely(video, desired, {
         streamMode: surface?.streamMode || "",
       });
       if (res.rejected) {
+        if (res.reason === "rate_rejected" || res.reason === "set_error") {
+          speedLockedVideos.add(video);
+          notifyCapabilityIfChanged();
+        }
         writeSetting(ctx, "playbackRate", DEFAULT_PLAYBACK_RATE);
       }
     }
@@ -528,9 +672,31 @@ export default defineModule({
       order: 20,
       label: "倍速切换",
       getLabel: (ctx) => `倍速 ${formatPlaybackRate(getCurrentRate(ctx))}`,
-      getBadge: (ctx) => formatPlaybackRate(getCurrentRate(ctx)),
+      getBadge: (ctx) => {
+        const { caps } = getCapabilities(ctx);
+        if (!caps.canChangeSpeed && caps.reason !== "no_video") {
+          return caps.streamMode === "mediastream" ? "实时流" : "不可用";
+        }
+        return formatPlaybackRate(getCurrentRate(ctx));
+      },
+      disabled: (ctx) => {
+        const { caps } = getCapabilities(ctx);
+        return !caps.canChangeSpeed && caps.reason !== "no_video";
+      },
+      getTooltip: (ctx) => {
+        const { caps } = getCapabilities(ctx);
+        if (!caps.canChangeSpeed && caps.reason !== "no_video") {
+          return caps.streamMode === "mediastream"
+            ? MEDIASTREAM_SPEED_UNSUPPORTED_MSG
+            : "当前直播流不支持倍速播放";
+        }
+        return "点击循环切换倍速（0.5x–2.0x）";
+      },
       title: "点击循环切换倍速（0.5x–2.0x）",
-      isActive: (ctx) => Math.abs(getCurrentRate(ctx) - 1.0) > 1e-6,
+      isActive: (ctx) => {
+        const { caps } = getCapabilities(ctx);
+        return caps.canChangeSpeed && Math.abs(getCurrentRate(ctx) - 1.0) > 1e-6;
+      },
       onClick: (ctx) => cyclePlaybackRate(ctx),
       action: (ctx) => cyclePlaybackRate(ctx),
     },
@@ -538,6 +704,19 @@ export default defineModule({
       id: "playback-control:speed-reset",
       order: 21,
       label: "重置 1.0x",
+      disabled: (ctx) => {
+        const { caps } = getCapabilities(ctx);
+        return !caps.canChangeSpeed && caps.reason !== "no_video";
+      },
+      getTooltip: (ctx) => {
+        const { caps } = getCapabilities(ctx);
+        if (!caps.canChangeSpeed && caps.reason !== "no_video") {
+          return caps.streamMode === "mediastream"
+            ? MEDIASTREAM_SPEED_UNSUPPORTED_MSG
+            : "当前直播流不支持倍速播放";
+        }
+        return "恢复 1.0x 正常播放速度";
+      },
       title: "恢复 1.0x 正常播放速度",
       onClick: (ctx) => setPlaybackRate(ctx, 1.0),
       action: (ctx) => setPlaybackRate(ctx, 1.0),
@@ -547,6 +726,25 @@ export default defineModule({
       order: 22,
       label: "回看 -3s",
       getLabel: (ctx) => `回看 -${getRecallStep(ctx)}s`,
+      getBadge: (ctx) => {
+        const { caps } = getCapabilities(ctx);
+        return !caps.canSeek && caps.reason !== "no_video" && caps.streamMode === "mediastream"
+          ? "实时流"
+          : "";
+      },
+      disabled: (ctx) => {
+        const { caps } = getCapabilities(ctx);
+        return !caps.canSeek && caps.reason !== "no_video";
+      },
+      getTooltip: (ctx) => {
+        const { caps } = getCapabilities(ctx);
+        if (!caps.canSeek && caps.reason !== "no_video") {
+          return caps.streamMode === "mediastream"
+            ? formatMediaStreamRecallUnsupportedMsg(getRecallStep(ctx))
+            : "当前直播流不支持缓冲回看";
+        }
+        return "在直播缓冲内后退指定秒数（Alt+←）";
+      },
       title: "在直播缓冲内后退指定秒数（Alt+←）",
       onClick: (ctx) => performRecall(ctx, -1),
       action: (ctx) => performRecall(ctx, -1),
@@ -556,6 +754,25 @@ export default defineModule({
       order: 23,
       label: "前进 +3s",
       getLabel: (ctx) => `前进 +${getRecallStep(ctx)}s`,
+      getBadge: (ctx) => {
+        const { caps } = getCapabilities(ctx);
+        return !caps.canSeek && caps.reason !== "no_video" && caps.streamMode === "mediastream"
+          ? "实时流"
+          : "";
+      },
+      disabled: (ctx) => {
+        const { caps } = getCapabilities(ctx);
+        return !caps.canSeek && caps.reason !== "no_video";
+      },
+      getTooltip: (ctx) => {
+        const { caps } = getCapabilities(ctx);
+        if (!caps.canSeek && caps.reason !== "no_video") {
+          return caps.streamMode === "mediastream"
+            ? formatMediaStreamRecallUnsupportedMsg(getRecallStep(ctx))
+            : "当前直播流不支持缓冲回看";
+        }
+        return "在直播缓冲内前进指定秒数（Alt+→）";
+      },
       title: "在直播缓冲内前进指定秒数（Alt+→）",
       onClick: (ctx) => performRecall(ctx, 1),
       action: (ctx) => performRecall(ctx, 1),

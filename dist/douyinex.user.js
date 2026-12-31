@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         DouyinEX-抖音直播间增强插件
 // @namespace    https://github.com/Almighty-ap/DouyinEX
-// @version      0.2.2
-// @description  抖音直播间增强：复制直播流(原画/超清/高清) 自动最高画质 网页全屏/完全全屏 全屏净化 同步时间 滚轮调音量 弹幕接管与屏蔽 弹幕+1 弹幕收藏 循环发送弹幕 自动抢免费福袋 简洁模式
+// @version      0.2.3
+// @description  抖音直播间增强：直播流解析与PotPlayer/FFmpeg外置播放、自动偏好画质、网页/完全全屏与分级净化、画面比例滤镜/镜像旋转缩放、倍速回看与同步追帧、音量增强与EQ、截图录屏、纯音频线路、滚轮调音量、悬浮弹幕接管/样式/聚合/小尾巴/屏蔽、公屏净化与黑名单、收藏/历史/多预设循环发送、自动抢免费福袋、后台保活、禁下播跳房、自定义快捷键与配置备份
 // @author       DouyinEX
 // @license      MIT
 // @homepageURL  https://github.com/Almighty-ap/DouyinEX
@@ -18,6 +18,7 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_addValueChangeListener
+// @grant        GM_removeValueChangeListener
 // @grant        GM_registerMenuCommand
 // @grant        window.onurlchange
 // @grant        unsafeWindow
@@ -612,6 +613,7 @@
 
   // src/lib/history.js
   var HISTORY_MAX = 50;
+  var HISTORY_CAPACITY_MAX = 200;
   function capOf(max) {
     const n = Math.floor(Number(max));
     return Number.isFinite(n) && n > 0 ? n : HISTORY_MAX;
@@ -647,6 +649,43 @@
     return next >= n ? null : next;
   }
 
+  // src/core/log.js
+  var PREFIX = "[DouyinEX]";
+  var MAX_ONCE_KEYS = 200;
+  var warnedKeys = /* @__PURE__ */ new Set();
+  function safeConsole(method, args) {
+    try {
+      if (typeof console !== "undefined" && typeof console[method] === "function") {
+        console[method](...args);
+      }
+    } catch {
+    }
+  }
+  function formatHead(tag, msg) {
+    return tag ? `${PREFIX}[${tag}] ${msg}` : `${PREFIX} ${msg}`;
+  }
+  function warn(tag, msg, err) {
+    const head = formatHead(tag, msg);
+    if (err !== void 0) safeConsole("warn", [head, err]);
+    else safeConsole("warn", [head]);
+  }
+  function error(tag, msg, err) {
+    const head = formatHead(tag, msg);
+    if (err !== void 0) safeConsole("error", [head, err]);
+    else safeConsole("error", [head]);
+  }
+  function warnOncePerKey(key, msg, err) {
+    const k = String(key || msg || "default");
+    if (warnedKeys.has(k)) return false;
+    if (warnedKeys.size >= MAX_ONCE_KEYS) {
+      const oldest = warnedKeys.values().next().value;
+      warnedKeys.delete(oldest);
+    }
+    warnedKeys.add(k);
+    warn(k, msg, err);
+    return true;
+  }
+
   // src/core/storage.js
   var SCHEMA_VERSION = 2;
   var STORAGE_KEYS = Object.freeze({
@@ -669,6 +708,10 @@
     [STORAGE_KEYS.FOLLOW_WATCH]: () => [],
     [STORAGE_KEYS.ROOM_PREFS]: () => ({})
   });
+  var UNUSED_WATCH_SHARDS = /* @__PURE__ */ new Set([
+    STORAGE_KEYS.FOLLOW_WATCH,
+    STORAGE_KEYS.ROOM_PREFS
+  ]);
   var AREA_KEYS = DM_AREAS.map((a) => a.key);
   var BASE_SETTINGS_SCHEMA = Object.freeze({
     autoQuality: { type: "boolean", default: true },
@@ -716,7 +759,7 @@
       type: "array",
       default: () => [],
       storage: STORAGE_KEYS.HISTORY,
-      normalize: normalizeHistory
+      normalize: (raw) => normalizeHistory(raw, HISTORY_CAPACITY_MAX)
     }
   });
   function cloneDefault(def) {
@@ -787,9 +830,8 @@
         return map.has(key) ? structuredClone(map.get(key)) : fallback;
       },
       set(key, value) {
-        const oldVal = map.has(key) ? structuredClone(map.get(key)) : void 0;
         map.set(key, structuredClone(value));
-        return oldVal;
+        return true;
       },
       has(key) {
         return map.has(key);
@@ -852,7 +894,10 @@
         set(key, value) {
           try {
             GM_setValue(key, value);
-          } catch {
+            return true;
+          } catch (err) {
+            warnOncePerKey(`storage:gmSet:${key}`, `GM_setValue failed for ${key}`, err);
+            return false;
           }
         },
         has(key) {
@@ -905,7 +950,10 @@
       set(key, value) {
         try {
           localStorage.setItem(key, JSON.stringify(value));
-        } catch {
+          return true;
+        } catch (err) {
+          warnOncePerKey(`storage:lsSet:${key}`, `localStorage.setItem failed for ${key}`, err);
+          return false;
         }
       },
       has(key) {
@@ -938,9 +986,15 @@
             oldVal = e.oldValue === null ? void 0 : JSON.parse(e.oldValue);
           } catch {
           }
-          try {
-            newVal = e.newValue === null ? void 0 : JSON.parse(e.newValue);
-          } catch {
+          if (e.newValue === null) {
+            newVal = void 0;
+          } else {
+            try {
+              newVal = JSON.parse(e.newValue);
+            } catch (err) {
+              warnOncePerKey(`storage:lsParse:${key}`, `ignored malformed storage event for ${key}`, err);
+              return;
+            }
           }
           fn(key, oldVal, newVal, true);
         };
@@ -955,7 +1009,43 @@
     const shardListeners = /* @__PURE__ */ new Map();
     const backendUnsubs = /* @__PURE__ */ new Map();
     let cache = null;
+    let cachedSnapshot = null;
     let migratedChecked = false;
+    function invalidateSnapshot() {
+      cachedSnapshot = null;
+    }
+    function buildImmutableSnapshot(obj) {
+      const snap = {};
+      for (const [k, v] of Object.entries(obj)) {
+        if (Array.isArray(v)) {
+          snap[k] = Object.freeze([...v]);
+        } else if (isPlainObject(v)) {
+          snap[k] = Object.freeze({ ...v });
+        } else {
+          snap[k] = v;
+        }
+      }
+      return Object.freeze(snap);
+    }
+    function emitListeners(set, label, ...args) {
+      if (!set || set.size === 0) return;
+      for (const fn of Array.from(set)) {
+        try {
+          fn(...args);
+        } catch (err) {
+          error("storage", `${label} listener threw`, err);
+        }
+      }
+    }
+    function hasKey(storageKey) {
+      if (typeof backend.has === "function") {
+        try {
+          return !!backend.has(storageKey);
+        } catch {
+        }
+      }
+      return backend.get(storageKey, void 0) !== void 0;
+    }
     function getShardDefault(shardKey) {
       const fn = SHARD_DEFAULTS[shardKey];
       if (fn) return fn();
@@ -1001,6 +1091,22 @@
       }
       return core;
     }
+    function persistCoreSettings(stateObj, changedKeys = null) {
+      const sharded = getShardedFieldMap();
+      if (Array.isArray(changedKeys) && changedKeys.length > 0) {
+        const latestRaw = backend.get(STORAGE_KEYS.SETTINGS, null);
+        const merged = isPlainObject(latestRaw) ? { ...latestRaw, schemaVersion: SCHEMA_VERSION } : splitSettingsForPersist(stateObj);
+        for (const shardedField of sharded.keys()) {
+          delete merged[shardedField];
+        }
+        for (const k of changedKeys) {
+          if (k === "schemaVersion" || sharded.has(k)) continue;
+          merged[k] = stateObj[k];
+        }
+        return backend.set(STORAGE_KEYS.SETTINGS, merged);
+      }
+      return backend.set(STORAGE_KEYS.SETTINGS, splitSettingsForPersist(stateObj));
+    }
     function migrateIfNeeded() {
       if (migratedChecked) return { migrated: false, version: SCHEMA_VERSION };
       migratedChecked = true;
@@ -1036,12 +1142,15 @@
       delete coreSettings.followWatch;
       delete coreSettings.roomPrefs;
       backend.set(STORAGE_KEYS.SETTINGS, coreSettings);
-      backend.set(STORAGE_KEYS.FAVORITES, favorites);
-      backend.set(STORAGE_KEYS.HISTORY, history);
-      backend.set(STORAGE_KEYS.BLACKLIST, blacklist);
-      backend.set(STORAGE_KEYS.LOOP_PRESETS, migratedLoopPresets);
-      backend.set(STORAGE_KEYS.FOLLOW_WATCH, followWatch);
-      backend.set(STORAGE_KEYS.ROOM_PREFS, roomPrefs);
+      const setShardIfMissing = (shardKey, val) => {
+        if (!hasKey(shardKey)) backend.set(shardKey, val);
+      };
+      setShardIfMissing(STORAGE_KEYS.FAVORITES, favorites);
+      setShardIfMissing(STORAGE_KEYS.HISTORY, history);
+      setShardIfMissing(STORAGE_KEYS.BLACKLIST, blacklist);
+      setShardIfMissing(STORAGE_KEYS.LOOP_PRESETS, migratedLoopPresets);
+      setShardIfMissing(STORAGE_KEYS.FOLLOW_WATCH, followWatch);
+      setShardIfMissing(STORAGE_KEYS.ROOM_PREFS, roomPrefs);
       backend.set(STORAGE_KEYS.META, {
         schemaVersion: SCHEMA_VERSION,
         migratedFrom: 1,
@@ -1049,49 +1158,69 @@
       });
       return { migrated: true, from: 1, to: SCHEMA_VERSION };
     }
-    function ensureSyncWatchers() {
+    function watchStorageKey(storageKey) {
       if (typeof backend.addChangeListener !== "function") return;
-      const watchKey = (storageKey) => {
-        if (backendUnsubs.has(storageKey)) return;
-        const unsub = backend.addChangeListener(storageKey, (_name, _oldVal, newVal, remote) => {
-          if (!remote) return;
-          if (storageKey === STORAGE_KEYS.SETTINGS) {
-            const prev = cache ? { ...cache } : load();
-            const mergedRaw = { ...isPlainObject(newVal) ? newVal : {} };
-            for (const [fieldKey, shardKey] of getShardedFieldMap()) {
-              mergedRaw[fieldKey] = prev[fieldKey];
-            }
-            const next = normalizeSettingsObject(mergedRaw);
-            cache = next;
-            const allKeys = /* @__PURE__ */ new Set([...Object.keys(prev), ...Object.keys(next)]);
-            const sharded = getShardedFieldMap();
-            for (const k of allKeys) {
-              if (sharded.has(k) || k === "schemaVersion") continue;
-              if (JSON.stringify(prev[k]) !== JSON.stringify(next[k])) {
-                settingListeners.forEach((fn) => fn(k, next[k], { remote: true }));
-              }
-            }
+      if (backendUnsubs.has(storageKey)) return;
+      const unsub = backend.addChangeListener(storageKey, (_name, _oldVal, newVal, remote) => {
+        if (!remote) return;
+        if (storageKey === STORAGE_KEYS.SETTINGS) {
+          if (newVal === void 0 || !isPlainObject(newVal)) {
+            warnOncePerKey(
+              "storage:remoteSettingsInvalid",
+              "ignored invalid remote settings payload"
+            );
             return;
           }
-          const normalizedShardVal = normalizeShardValue(storageKey, newVal);
-          if (cache) {
-            for (const [fieldKey, shardKey] of getShardedFieldMap()) {
-              if (shardKey === storageKey) {
-                cache[fieldKey] = normalizedShardVal;
-                settingListeners.forEach((fn) => fn(fieldKey, normalizedShardVal, { remote: true }));
-              }
+          const prev = cache ? { ...cache } : load();
+          const mergedRaw = { ...newVal };
+          for (const [fieldKey] of getShardedFieldMap()) {
+            mergedRaw[fieldKey] = prev[fieldKey];
+          }
+          const next = normalizeSettingsObject(mergedRaw);
+          cache = next;
+          invalidateSnapshot();
+          const allKeys = /* @__PURE__ */ new Set([...Object.keys(prev), ...Object.keys(next)]);
+          const sharded = getShardedFieldMap();
+          for (const k of allKeys) {
+            if (sharded.has(k) || k === "schemaVersion") continue;
+            if (JSON.stringify(prev[k]) !== JSON.stringify(next[k])) {
+              emitListeners(settingListeners, `setting(${k})`, k, next[k], { remote: true });
             }
           }
-          const listeners = shardListeners.get(storageKey);
-          if (listeners) {
-            listeners.forEach((fn) => fn(normalizedShardVal, { remote: true, key: storageKey }));
+          return;
+        }
+        if (newVal === void 0) {
+          warnOncePerKey(
+            `storage:remoteShardInvalid:${storageKey}`,
+            `ignored undefined remote shard payload for ${storageKey}`
+          );
+          return;
+        }
+        const normalizedShardVal = normalizeShardValue(storageKey, newVal);
+        if (cache) {
+          for (const [fieldKey, shardKey] of getShardedFieldMap()) {
+            if (shardKey === storageKey) {
+              cache[fieldKey] = normalizedShardVal;
+              invalidateSnapshot();
+              emitListeners(settingListeners, `setting(${fieldKey})`, fieldKey, normalizedShardVal, {
+                remote: true
+              });
+            }
           }
+        }
+        emitListeners(shardListeners.get(storageKey), `shard(${storageKey})`, normalizedShardVal, {
+          remote: true,
+          key: storageKey
         });
-        backendUnsubs.set(storageKey, unsub);
-      };
-      watchKey(STORAGE_KEYS.SETTINGS);
+      });
+      backendUnsubs.set(storageKey, unsub);
+    }
+    function ensureSyncWatchers() {
+      if (typeof backend.addChangeListener !== "function") return;
+      watchStorageKey(STORAGE_KEYS.SETTINGS);
       for (const shardKey of getAllKnownShardKeys()) {
-        watchKey(shardKey);
+        if (UNUSED_WATCH_SHARDS.has(shardKey)) continue;
+        watchStorageKey(shardKey);
       }
     }
     function normalizeShardValue(shardKey, value) {
@@ -1114,16 +1243,35 @@
         if (shardVal !== void 0) combined[fieldKey] = shardVal;
       }
       cache = normalizeSettingsObject(combined);
+      invalidateSnapshot();
       return cache;
     }
+    function peekFlag(key, fallback = void 0) {
+      if (cache) {
+        return cache[key] !== void 0 ? cache[key] : fallback;
+      }
+      const rawSettings = backend.get(STORAGE_KEYS.SETTINGS, null);
+      const src = isPlainObject(rawSettings) ? rawSettings : typeof backend.getLegacy === "function" ? backend.getLegacy() : null;
+      const fieldSchema = fullSchema[key];
+      if (isPlainObject(src) && Object.prototype.hasOwnProperty.call(src, key) && src[key] !== void 0) {
+        return fieldSchema ? normalizeFieldValue(key, src[key], fieldSchema) : src[key];
+      }
+      if (fallback !== void 0) return fallback;
+      return fieldSchema ? cloneDefault(fieldSchema.default) : void 0;
+    }
     function getSettings2() {
-      return load();
+      const s = load();
+      if (!cachedSnapshot) {
+        cachedSnapshot = buildImmutableSnapshot(s);
+      }
+      return cachedSnapshot;
     }
     function setSetting2(key, value) {
       const s = load();
       const fieldSchema = fullSchema[key];
       let normalizedVal = fieldSchema ? normalizeFieldValue(key, value, fieldSchema) : value;
       const notifications = [];
+      const changedCoreKeys = [];
       if (key === "loopMax" && typeof s.loopMin === "number" && normalizedVal < s.loopMin) {
         normalizedVal = s.loopMin;
       }
@@ -1131,32 +1279,101 @@
       const peerChanged = !!(peer && s[peer]);
       if (peerChanged) {
         s[peer] = false;
+        changedCoreKeys.push(peer);
         notifications.push([peer, false]);
       }
       s[key] = normalizedVal;
+      if (!fieldSchema?.storage) {
+        changedCoreKeys.push(key);
+      }
       notifications.push([key, normalizedVal]);
       let bumpedLoopMax = false;
       if (key === "loopMin" && typeof s.loopMax === "number" && s.loopMax < normalizedVal) {
         s.loopMax = normalizedVal;
         bumpedLoopMax = true;
+        changedCoreKeys.push("loopMax");
         notifications.push(["loopMax", normalizedVal]);
       }
+      invalidateSnapshot();
       if (fieldSchema?.storage) {
         backend.set(fieldSchema.storage, normalizedVal);
-        const shardSet = shardListeners.get(fieldSchema.storage);
-        if (shardSet) {
-          shardSet.forEach((fn) => fn(normalizedVal, { remote: false, key: fieldSchema.storage }));
-        }
+        emitListeners(
+          shardListeners.get(fieldSchema.storage),
+          `shard(${fieldSchema.storage})`,
+          normalizedVal,
+          { remote: false, key: fieldSchema.storage }
+        );
         if (peerChanged || bumpedLoopMax) {
-          backend.set(STORAGE_KEYS.SETTINGS, splitSettingsForPersist(s));
+          persistCoreSettings(s, changedCoreKeys);
         }
       } else {
-        backend.set(STORAGE_KEYS.SETTINGS, splitSettingsForPersist(s));
+        persistCoreSettings(s, changedCoreKeys);
       }
       for (const [k, v] of notifications) {
-        settingListeners.forEach((fn) => fn(k, v));
+        emitListeners(settingListeners, `setting(${k})`, k, v);
       }
       return normalizedVal;
+    }
+    function setSettings(patch) {
+      if (!isPlainObject(patch)) return getSettings2();
+      const entries = Object.entries(patch);
+      if (entries.length === 0) return getSettings2();
+      const s = load();
+      const notifications = [];
+      const changedCoreKeys = /* @__PURE__ */ new Set();
+      const changedShards = /* @__PURE__ */ new Map();
+      for (const [key, value] of entries) {
+        if (key === "schemaVersion") continue;
+        const fieldSchema = fullSchema[key];
+        let normalizedVal = fieldSchema ? normalizeFieldValue(key, value, fieldSchema) : value;
+        if (key === "loopMax" && typeof s.loopMin === "number" && normalizedVal < s.loopMin) {
+          normalizedVal = s.loopMin;
+        }
+        const peer = normalizedVal ? fieldSchema?.mutex : null;
+        if (peer && s[peer]) {
+          s[peer] = false;
+          changedCoreKeys.add(peer);
+          notifications.push([peer, false]);
+        }
+        s[key] = normalizedVal;
+        if (fieldSchema?.storage) {
+          changedShards.set(fieldSchema.storage, normalizedVal);
+        } else {
+          changedCoreKeys.add(key);
+        }
+        notifications.push([key, normalizedVal]);
+        if (key === "loopMin" && typeof s.loopMax === "number" && s.loopMax < normalizedVal) {
+          s.loopMax = normalizedVal;
+          changedCoreKeys.add("loopMax");
+          notifications.push(["loopMax", normalizedVal]);
+        }
+      }
+      invalidateSnapshot();
+      if (changedCoreKeys.size > 0) {
+        persistCoreSettings(s, Array.from(changedCoreKeys));
+      }
+      for (const [shardKey, val] of changedShards.entries()) {
+        backend.set(shardKey, val);
+        emitListeners(shardListeners.get(shardKey), `shard(${shardKey})`, val, {
+          remote: false,
+          key: shardKey
+        });
+      }
+      const deduped = [];
+      const lastIdxByKey = /* @__PURE__ */ new Map();
+      for (const pair of notifications) {
+        const prevIdx = lastIdxByKey.get(pair[0]);
+        if (prevIdx !== void 0) {
+          deduped[prevIdx] = pair;
+        } else {
+          lastIdxByKey.set(pair[0], deduped.length);
+          deduped.push(pair);
+        }
+      }
+      for (const [k, v] of deduped) {
+        emitListeners(settingListeners, `setting(${k})`, k, v);
+      }
+      return getSettings2();
     }
     function onSettingChange2(fn) {
       settingListeners.add(fn);
@@ -1178,18 +1395,22 @@
       backend.set(shardKey, normalized);
       for (const [fieldKey, def] of Object.entries(fullSchema)) {
         if (def.storage === shardKey) {
-          if (cache) cache[fieldKey] = normalized;
-          settingListeners.forEach((fn) => fn(fieldKey, normalized));
+          if (cache) {
+            cache[fieldKey] = normalized;
+            invalidateSnapshot();
+          }
+          emitListeners(settingListeners, `setting(${fieldKey})`, fieldKey, normalized);
         }
       }
-      const set = shardListeners.get(shardKey);
-      if (set) {
-        set.forEach((fn) => fn(normalized, { remote: false, key: shardKey }));
-      }
+      emitListeners(shardListeners.get(shardKey), `shard(${shardKey})`, normalized, {
+        remote: false,
+        key: shardKey
+      });
       return normalized;
     }
     function onShardChange2(shardKey, fn) {
       ensureSyncWatchers();
+      watchStorageKey(shardKey);
       if (!shardListeners.has(shardKey)) shardListeners.set(shardKey, /* @__PURE__ */ new Set());
       shardListeners.get(shardKey).add(fn);
       return () => shardListeners.get(shardKey)?.delete(fn);
@@ -1209,9 +1430,10 @@
           } else {
             cache[key] = normalizeFieldValue(key, cache[key], def);
           }
+          invalidateSnapshot();
         }
       }
-      if (changed) ensureSyncWatchers();
+      if (changed && cache) ensureSyncWatchers();
     }
     function exportAllConfig2() {
       const s = load();
@@ -1280,17 +1502,20 @@
         nextShards[shardKey] = nextSettings[fieldKey];
       }
       cache = nextSettings;
+      invalidateSnapshot();
       backend.set(STORAGE_KEYS.SETTINGS, splitSettingsForPersist(nextSettings));
       for (const [shardKey, val] of Object.entries(nextShards)) {
         backend.set(shardKey, val);
-        const set = shardListeners.get(shardKey);
-        if (set) set.forEach((fn) => fn(val, { remote: false, key: shardKey }));
+        emitListeners(shardListeners.get(shardKey), `shard(${shardKey})`, val, {
+          remote: false,
+          key: shardKey
+        });
       }
       const updatedKeys = [];
       for (const k of /* @__PURE__ */ new Set([...Object.keys(prev), ...Object.keys(nextSettings)])) {
         if (JSON.stringify(prev[k]) !== JSON.stringify(nextSettings[k])) {
           updatedKeys.push(k);
-          settingListeners.forEach((fn) => fn(k, nextSettings[k]));
+          emitListeners(settingListeners, `setting(${k})`, k, nextSettings[k]);
         }
       }
       return {
@@ -1314,27 +1539,31 @@
       }
       const next = normalizeSettingsObject(defaults);
       cache = next;
+      invalidateSnapshot();
       backend.set(STORAGE_KEYS.SETTINGS, splitSettingsForPersist(next));
       if (includeShards) {
         for (const shardKey of getAllKnownShardKeys()) {
           if (keepShardSet.has(shardKey)) continue;
           const defVal = getShardDefault(shardKey);
           backend.set(shardKey, defVal);
-          const set = shardListeners.get(shardKey);
-          if (set) set.forEach((fn) => fn(defVal, { remote: false, key: shardKey }));
+          emitListeners(shardListeners.get(shardKey), `shard(${shardKey})`, defVal, {
+            remote: false,
+            key: shardKey
+          });
         }
       }
       for (const k of /* @__PURE__ */ new Set([...Object.keys(prev), ...Object.keys(next)])) {
         if (JSON.stringify(prev[k]) !== JSON.stringify(next[k])) {
-          settingListeners.forEach((fn) => fn(k, next[k]));
+          emitListeners(settingListeners, `setting(${k})`, k, next[k]);
         }
       }
-      return next;
+      return getSettings2();
     }
     function resetSettingsCacheForTest2(initial = {}) {
       migratedChecked = true;
       cache = normalizeSettingsObject(initial);
-      return cache;
+      invalidateSnapshot();
+      return getSettings2();
     }
     function destroy() {
       for (const unsub of backendUnsubs.values()) {
@@ -1354,8 +1583,10 @@
       normalizeSettings: normalizeSettingsObject,
       migrateIfNeeded,
       registerSettingsSchema: registerSettingsSchema2,
+      peekFlag,
       getSettings: getSettings2,
       setSetting: setSetting2,
+      setSettings,
       onSettingChange: onSettingChange2,
       getShard: getShard2,
       setShard: setShard2,
@@ -1832,14 +2063,14 @@
         d.addEventListener("fullscreenchange", check);
         d.addEventListener("webkitfullscreenchange", check);
       }
-      const timer2 = interval > 0 ? setInterval(check, interval) : null;
+      const timer = interval > 0 ? setInterval(check, interval) : null;
       check();
       const stop = () => {
         if (typeof d.removeEventListener === "function") {
           d.removeEventListener("fullscreenchange", check);
           d.removeEventListener("webkitfullscreenchange", check);
         }
-        if (timer2) clearInterval(timer2);
+        if (timer) clearInterval(timer);
         signal?.removeEventListener?.("abort", stop);
         if (monitorCleanup === stop) monitorCleanup = null;
       };
@@ -2078,130 +2309,6 @@
   }
   var eventBus = createEventBus();
 
-  // src/core/styles.js
-  var styles_exports = {};
-  __export(styles_exports, {
-    applyStyle: () => applyStyle,
-    removeStyle: () => removeStyle
-  });
-  var adoptedStore = /* @__PURE__ */ new WeakMap();
-  function resolveTarget(target) {
-    if (target) return target;
-    if (typeof document !== "undefined" && document.head) return document.head;
-    return null;
-  }
-  function getSheetOwner(target) {
-    if (!target) return null;
-    if ("adoptedStyleSheets" in target) return target;
-    if (target.ownerDocument && "adoptedStyleSheets" in target.ownerDocument) {
-      return target.ownerDocument;
-    }
-    return null;
-  }
-  function getStyleContainer(target) {
-    if (!target) return null;
-    if (target.nodeType === 9) return target.head || target.documentElement || null;
-    return target;
-  }
-  function canUseAdoptedStyleSheets(owner) {
-    if (!owner || !("adoptedStyleSheets" in owner)) return false;
-    const Ctor = owner.defaultView?.CSSStyleSheet || owner.ownerDocument?.defaultView?.CSSStyleSheet || (typeof CSSStyleSheet !== "undefined" ? CSSStyleSheet : null);
-    if (typeof Ctor !== "function") return false;
-    return typeof Ctor.prototype?.replaceSync === "function";
-  }
-  function getCssStyleSheetCtor(owner) {
-    return owner?.defaultView?.CSSStyleSheet || owner?.ownerDocument?.defaultView?.CSSStyleSheet || CSSStyleSheet;
-  }
-  function findFallbackStyleEl(container, id) {
-    if (!container) return null;
-    if (typeof container.querySelector === "function") {
-      const byAttr = container.querySelector(`style[data-dyex-style-id="${id}"]`);
-      if (byAttr) return byAttr;
-    }
-    if (typeof container.getElementById === "function") {
-      const byId = container.getElementById(id);
-      if (byId && byId.tagName?.toLowerCase() === "style") return byId;
-    } else if (container.ownerDocument && typeof container.ownerDocument.getElementById === "function") {
-      const byId = container.ownerDocument.getElementById(id);
-      if (byId && byId.parentNode === container) return byId;
-    }
-    return null;
-  }
-  function applyStyle(target, id, cssText) {
-    const resolved = resolveTarget(target);
-    if (!resolved || !id) return null;
-    const text = cssText == null ? "" : String(cssText);
-    if (!text) {
-      removeStyle(resolved, id);
-      return null;
-    }
-    const owner = getSheetOwner(resolved);
-    if (canUseAdoptedStyleSheets(owner)) {
-      try {
-        let map = adoptedStore.get(owner);
-        if (!map) {
-          map = /* @__PURE__ */ new Map();
-          adoptedStore.set(owner, map);
-        }
-        let sheet = map.get(id);
-        if (!sheet) {
-          const Ctor = getCssStyleSheetCtor(owner);
-          sheet = new Ctor();
-          map.set(id, sheet);
-        }
-        sheet.replaceSync(text);
-        const currentSheets = Array.isArray(owner.adoptedStyleSheets) ? owner.adoptedStyleSheets : Array.from(owner.adoptedStyleSheets || []);
-        if (!currentSheets.includes(sheet)) {
-          owner.adoptedStyleSheets = [...currentSheets, sheet];
-        }
-        return { mode: "adopted", sheet };
-      } catch {
-      }
-    }
-    const container = getStyleContainer(resolved);
-    if (!container) return null;
-    const doc = container.ownerDocument || (resolved.nodeType === 9 ? resolved : document);
-    if (!doc || typeof doc.createElement !== "function") return null;
-    let el2 = findFallbackStyleEl(container, id);
-    if (!el2) {
-      el2 = doc.createElement("style");
-      el2.id = id;
-      el2.setAttribute("data-dyex-style-id", id);
-      container.appendChild(el2);
-    }
-    el2.textContent = text;
-    return { mode: "style", element: el2 };
-  }
-  function removeStyle(target, id) {
-    const resolved = resolveTarget(target);
-    if (!resolved || !id) return false;
-    let removed = false;
-    const owner = getSheetOwner(resolved);
-    if (owner && adoptedStore.has(owner)) {
-      const map = adoptedStore.get(owner);
-      const sheet = map.get(id);
-      if (sheet) {
-        map.delete(id);
-        try {
-          const currentSheets = Array.isArray(owner.adoptedStyleSheets) ? owner.adoptedStyleSheets : Array.from(owner.adoptedStyleSheets || []);
-          owner.adoptedStyleSheets = currentSheets.filter((s) => s !== sheet);
-          removed = true;
-        } catch {
-        }
-      }
-    }
-    const container = getStyleContainer(resolved);
-    const el2 = findFallbackStyleEl(container, id);
-    if (el2) {
-      try {
-        el2.remove();
-        removed = true;
-      } catch {
-      }
-    }
-    return removed;
-  }
-
   // src/common/dom.js
   function sleep(ms, signal = null) {
     if (signal?.aborted) return Promise.resolve();
@@ -2216,10 +2323,6 @@
       }, ms);
       signal?.addEventListener?.("abort", onAbort, { once: true });
     });
-  }
-  function randomInt(min, max) {
-    if (max < min) [min, max] = [max, min];
-    return Math.floor(Math.random() * (max - min + 1)) + min;
   }
   async function waitFor(selector, timeout = 15e3, interval = 300, signal = null) {
     if (typeof document === "undefined" || signal?.aborted) return null;
@@ -2260,7 +2363,10 @@
   var DEFAULT_PLAYBACK_RATE = 1;
   var PLAYBACK_RATE_TOLERANCE = 0.05;
   var MEDIASTREAM_SPEED_UNSUPPORTED_MSG = "\u5F53\u524D\u76F4\u64AD\u4E3A WebCodecs \u5B9E\u65F6\u6D41\uFF0C\u6D4F\u89C8\u5668\u539F\u751F\u9650\u5236\u4E0D\u652F\u6301\u500D\u901F\u64AD\u653E";
-  var MEDIASTREAM_RECALL_UNSUPPORTED_MSG = "WebCodecs \u5B9E\u65F6\u6D41\u65E0\u672C\u5730\u56DE\u770B\u7F13\u51B2\uFF0C\u4E0D\u652F\u6301 \xB13s \u56DE\u9000";
+  function formatMediaStreamRecallUnsupportedMsg(stepSec = RECALL_STEP_DEFAULT) {
+    const step = clampRecallStep(Math.abs(Number(stepSec)) || RECALL_STEP_DEFAULT, RECALL_STEP_DEFAULT);
+    return `WebCodecs \u5B9E\u65F6\u6D41\u65E0\u672C\u5730\u56DE\u770B\u7F13\u51B2\uFF0C\u4E0D\u652F\u6301 \xB1${step}s \u56DE\u9000`;
+  }
   var RECALL_STEP_MIN = 1;
   var RECALL_STEP_MAX = 10;
   var RECALL_STEP_DEFAULT = 3;
@@ -2482,7 +2588,7 @@
     const r = normalizePlaybackRate(rate, DEFAULT_PLAYBACK_RATE);
     return Number.isInteger(r) ? `${r}.0x` : `${r}x`;
   }
-  function applyPlaybackRateSafely(video, rate, { streamMode = "", tolerance = PLAYBACK_RATE_TOLERANCE } = {}) {
+  function applyPlaybackRateSafely(video, rate, { streamMode = "", tolerance = PLAYBACK_RATE_TOLERANCE, writeDataset = true } = {}) {
     const target = normalizePlaybackRate(rate, DEFAULT_PLAYBACK_RATE);
     if (!video || typeof video !== "object") {
       return {
@@ -2502,7 +2608,7 @@
         video.playbackRate = DEFAULT_PLAYBACK_RATE;
       } catch {
       }
-      if (video.dataset) {
+      if (writeDataset && video.dataset) {
         delete video.dataset.dyexPlaybackRate;
       }
       const actual = Number(video.playbackRate);
@@ -2517,7 +2623,7 @@
       };
     }
     if (isMediaStream) {
-      if (video.dataset) {
+      if (writeDataset && video.dataset) {
         delete video.dataset.dyexPlaybackRate;
       }
       const actual = Number(video.playbackRate);
@@ -2534,7 +2640,7 @@
     try {
       video.playbackRate = target;
     } catch {
-      if (video.dataset) {
+      if (writeDataset && video.dataset) {
         delete video.dataset.dyexPlaybackRate;
       }
       return {
@@ -2550,7 +2656,7 @@
     const actualRate = Number(video.playbackRate);
     const tol = Number.isFinite(Number(tolerance)) && Number(tolerance) > 0 ? Number(tolerance) : PLAYBACK_RATE_TOLERANCE;
     if (!Number.isFinite(actualRate) || Math.abs(actualRate - target) >= tol) {
-      if (video.dataset) {
+      if (writeDataset && video.dataset) {
         delete video.dataset.dyexPlaybackRate;
       }
       return {
@@ -2563,7 +2669,7 @@
         message: MEDIASTREAM_SPEED_UNSUPPORTED_MSG
       };
     }
-    if (video.dataset) {
+    if (writeDataset && video.dataset) {
       video.dataset.dyexPlaybackRate = String(target);
     }
     return {
@@ -2574,6 +2680,50 @@
       actualRate,
       isMediaStream: false,
       message: ""
+    };
+  }
+  function getPlaybackCapabilities(surface = null, video = null, proxy = null, lockedVideos = null) {
+    const targetVideo = video || surface?.video || null;
+    const isCanvas = Boolean(
+      surface && (surface.renderMode === "wasm-canvas" || surface.mode === "canvas" || surface.streamMode === "wasm-canvas")
+    );
+    const proxyCoreType = typeof proxy?.coreType === "string" ? proxy.coreType.trim().toLowerCase() : "";
+    let streamMode = "unknown";
+    if (isCanvas) {
+      streamMode = "wasm-canvas";
+    } else if (Boolean(targetVideo?.srcObject) || surface?.streamMode === "mediastream" || proxyCoreType === "mediastream") {
+      streamMode = "mediastream";
+    } else if (surface?.streamMode === "mse" || proxyCoreType === "mse" || Boolean(targetVideo?.currentSrc) || Boolean(targetVideo?.src) || (Number(targetVideo?.buffered?.length) || 0) > 0 || (Number(targetVideo?.videoWidth) || 0) > 0 || (Number(targetVideo?.readyState) || 0) > 0) {
+      streamMode = "mse";
+    }
+    if (isCanvas) {
+      return { streamMode: "wasm-canvas", canChangeSpeed: false, canSeek: false, reason: "wasm-canvas" };
+    }
+    if (!targetVideo) {
+      return { streamMode, canChangeSpeed: false, canSeek: false, reason: "no_video" };
+    }
+    if (streamMode === "mediastream") {
+      return { streamMode: "mediastream", canChangeSpeed: false, canSeek: false, reason: "mediastream" };
+    }
+    const speedLocked = Boolean(
+      lockedVideos && typeof lockedVideos.has === "function" && lockedVideos.has(targetVideo)
+    );
+    const seekableEmpty = Boolean(
+      targetVideo.seekable && (Number(targetVideo.seekable.length) || 0) === 0
+    );
+    if (speedLocked) {
+      return {
+        streamMode,
+        canChangeSpeed: false,
+        canSeek: !seekableEmpty,
+        reason: "speed_locked"
+      };
+    }
+    return {
+      streamMode,
+      canChangeSpeed: true,
+      canSeek: !seekableEmpty,
+      reason: seekableEmpty ? "not_seekable" : null
     };
   }
   function clampRecallStep(stepSec, fallback = RECALL_STEP_DEFAULT) {
@@ -2618,6 +2768,7 @@
     currentTime,
     deltaSec,
     buffered,
+    seekable = void 0,
     hasSrcObject = false,
     streamMode = "",
     tailMargin = RECALL_TAIL_MARGIN,
@@ -2639,13 +2790,15 @@
         message: "\u56DE\u770B\u6B65\u8FDB\u65E0\u6548"
       };
     }
+    const isMs = hasSrcObject || streamMode === "mediastream";
+    const stepMsg = formatMediaStreamRecallUnsupportedMsg(Math.abs(delta));
     const range = extractBufferRange(buffered);
     if (!range) {
-      if (hasSrcObject || streamMode === "mediastream") {
+      if (isMs) {
         return {
           ok: false,
           reason: "mediastream_no_buffer",
-          message: MEDIASTREAM_RECALL_UNSUPPORTED_MSG
+          message: stepMsg
         };
       }
       return {
@@ -2653,6 +2806,17 @@
         reason: "empty_buffer",
         message: "\u5F53\u524D\u76F4\u64AD\u6D41\u65E0\u53EF\u56DE\u770B\u7F13\u51B2\uFF08\u53EF\u80FD\u4E3A WebCodecs \u6216\u8F6F\u89E3\u6A21\u5F0F\uFF09"
       };
+    }
+    let seekableRange = null;
+    if (seekable !== void 0 && seekable !== null) {
+      seekableRange = extractBufferRange(seekable);
+      if (!seekableRange) {
+        return {
+          ok: false,
+          reason: isMs ? "mediastream_no_buffer" : "not_seekable",
+          message: isMs ? stepMsg : "\u5F53\u524D\u76F4\u64AD\u6D41\u4E0D\u652F\u6301\u65F6\u95F4\u8DF3\u8F6C"
+        };
+      }
     }
     if (range.duration < minRange) {
       return {
@@ -2663,8 +2827,20 @@
       };
     }
     const margin = Number.isFinite(Number(tailMargin)) ? Math.max(0, Number(tailMargin)) : RECALL_TAIL_MARGIN;
-    const minTime = range.start;
-    const maxTime = Math.max(minTime, roundTo(range.end - margin, 3));
+    let minTime = range.start;
+    let maxTime = Math.max(minTime, roundTo(range.end - margin, 3));
+    if (seekableRange) {
+      minTime = Math.max(minTime, seekableRange.start);
+      maxTime = Math.min(maxTime, seekableRange.end);
+      if (maxTime < minTime) {
+        return {
+          ok: false,
+          reason: "not_seekable",
+          range,
+          message: "\u5F53\u524D\u76F4\u64AD\u6D41\u65E0\u53EF\u5BFB\u5740\u56DE\u770B\u533A\u95F4"
+        };
+      }
+    }
     const rawTarget = cur + delta;
     const targetTime = roundTo(Math.min(maxTime, Math.max(minTime, rawTarget)), 3);
     const actualDelta = roundTo(targetTime - cur, 2);
@@ -2686,6 +2862,58 @@
       moved,
       boundary,
       range
+    };
+  }
+  function applyRecallSeekSafely(video, targetTime, { beforeTime = null, minMoveSec = 0.05 } = {}) {
+    if (!video || typeof video !== "object") {
+      return { applied: false, rejected: true, reason: "no_video", actualTime: null, actualDelta: 0 };
+    }
+    const target = Number(targetTime);
+    if (!Number.isFinite(target) || target < 0) {
+      return { applied: false, rejected: true, reason: "invalid_target", actualTime: null, actualDelta: 0 };
+    }
+    const before = beforeTime !== null && beforeTime !== void 0 && Number.isFinite(Number(beforeTime)) ? Number(beforeTime) : Number(video.currentTime);
+    if (video.seekable !== void 0 && video.seekable !== null) {
+      const seekRange = extractBufferRange(video.seekable);
+      if (!seekRange) {
+        return {
+          applied: false,
+          rejected: true,
+          reason: "not_seekable",
+          actualTime: Number.isFinite(before) ? before : null,
+          actualDelta: 0
+        };
+      }
+    }
+    try {
+      video.currentTime = target;
+    } catch {
+      return {
+        applied: false,
+        rejected: true,
+        reason: "seek_error",
+        actualTime: Number.isFinite(before) ? before : null,
+        actualDelta: 0
+      };
+    }
+    const after = Number(video.currentTime);
+    const moveFloor = Number.isFinite(Number(minMoveSec)) && Number(minMoveSec) > 0 ? Number(minMoveSec) : 0.05;
+    const expectedMove = Number.isFinite(before) ? Math.abs(target - before) : 0;
+    if (!Number.isFinite(after) || Number.isFinite(before) && expectedMove >= moveFloor && Math.abs(after - before) < moveFloor * 0.5) {
+      return {
+        applied: false,
+        rejected: true,
+        reason: "seek_rejected",
+        actualTime: Number.isFinite(after) ? after : null,
+        actualDelta: 0
+      };
+    }
+    return {
+      applied: true,
+      rejected: false,
+      reason: null,
+      actualTime: after,
+      actualDelta: Number.isFinite(before) ? roundTo(after - before, 2) : 0
     };
   }
   function clampGain(linearGain, fallback = GAIN_DEFAULT) {
@@ -2777,6 +3005,50 @@
     }
     return { blocked: false, reason: null };
   }
+  function classifyAudioSourceStrategy(video, surface = null, { pageOrigin = "" } = {}) {
+    if (surface && typeof surface === "object" && (surface.renderMode === "wasm-canvas" || surface.mode === "canvas" || surface.streamMode === "wasm-canvas")) {
+      return "degrade-wasm";
+    }
+    const targetVideo = video || surface?.video || null;
+    if (!targetVideo || typeof targetVideo !== "object") {
+      return "wait-source";
+    }
+    if (targetVideo.srcObject) {
+      const srcObj = targetVideo.srcObject;
+      let audioTracks = [];
+      try {
+        if (typeof srcObj.getAudioTracks === "function") {
+          audioTracks = srcObj.getAudioTracks() || [];
+        } else if (typeof srcObj.getTracks === "function") {
+          audioTracks = (srcObj.getTracks() || []).filter((t) => t && t.kind === "audio");
+        }
+      } catch {
+        audioTracks = [];
+      }
+      const hasLiveAudio = Array.isArray(audioTracks) && audioTracks.some((t) => t && typeof t === "object" && t.readyState !== "ended");
+      return hasLiveAudio ? "media-stream" : "degrade-no-audio";
+    }
+    const currentSrc = String(targetVideo.currentSrc || "").trim();
+    const src = String(targetVideo.src || "").trim();
+    const readyState = Number(targetVideo.readyState) || 0;
+    if (readyState === 0 && !currentSrc && !src) {
+      return "wait-source";
+    }
+    if (surface?.streamMode === "mediastream") {
+      return "degrade-no-audio";
+    }
+    const corsCheck = detectPotentialCorsRestriction({
+      currentSrc,
+      src,
+      hasSrcObject: false,
+      crossOrigin: targetVideo.crossOrigin,
+      pageOrigin
+    });
+    if (corsCheck.blocked) {
+      return "degrade-cors";
+    }
+    return "media-element";
+  }
   function createVideoAudioBindRegistry() {
     const graphMap = /* @__PURE__ */ new WeakMap();
     const failureMap = /* @__PURE__ */ new WeakMap();
@@ -2793,6 +3065,10 @@
       get(video) {
         if (!video || typeof video !== "object") return null;
         return graphMap.get(video) || null;
+      },
+      delete(video) {
+        if (!video || typeof video !== "object") return false;
+        return graphMap.delete(video);
       },
       getOrCreate(video, factory) {
         assertValidKey(video);
@@ -2843,6 +3119,9 @@
 
   // src/packages/AudioBoost/audioEngine.js
   var videoBindRegistry = createVideoAudioBindRegistry();
+  var activeGraphEntries = /* @__PURE__ */ new Set();
+  var sharedAudioCtx = null;
+  var sharedAudioCtxCtor = null;
   var hasSeenUserGesture = false;
   function getAudioContextCtor() {
     const host = win || globalThis;
@@ -2855,25 +3134,150 @@
     }
     return false;
   }
-  function createAudioGraphForVideo(video) {
+  function safeDisconnect(node) {
+    if (!node || typeof node.disconnect !== "function") return;
+    try {
+      node.disconnect();
+    } catch {
+    }
+  }
+  function stopClonedTrackSafely(clonedTrack, origTrack) {
+    if (!clonedTrack || typeof clonedTrack !== "object") return;
+    if (clonedTrack === origTrack) return;
+    if (origTrack && typeof origTrack.id === "string" && origTrack.id && clonedTrack.id === origTrack.id) {
+      return;
+    }
+    if (typeof clonedTrack.stop === "function") {
+      try {
+        clonedTrack.stop();
+      } catch {
+      }
+    }
+  }
+  function cloneLiveAudioTrackSafely(stream) {
+    if (!stream || typeof stream !== "object") return null;
+    let tracks = [];
+    try {
+      if (typeof stream.getAudioTracks === "function") {
+        tracks = stream.getAudioTracks() || [];
+      } else if (typeof stream.getTracks === "function") {
+        tracks = (stream.getTracks() || []).filter((t) => t && t.kind === "audio");
+      }
+    } catch {
+      return null;
+    }
+    const origTrack = tracks.find((t) => t && typeof t === "object" && t.readyState !== "ended");
+    if (!origTrack || typeof origTrack.clone !== "function") return null;
+    let clonedTrack = null;
+    try {
+      clonedTrack = origTrack.clone();
+    } catch {
+      return null;
+    }
+    if (!clonedTrack || typeof clonedTrack !== "object") return null;
+    if (clonedTrack === origTrack) return null;
+    if (clonedTrack.readyState === "ended") return null;
+    const origId = typeof origTrack.id === "string" ? origTrack.id : "";
+    const clonedId = typeof clonedTrack.id === "string" ? clonedTrack.id : "";
+    if (origId && (!clonedId || clonedId === origId)) {
+      return null;
+    }
+    return { origTrack, clonedTrack };
+  }
+  function teardownGraphEntry(entry) {
+    if (!entry || entry.tornDown) return;
+    entry.tornDown = true;
+    if (typeof entry.cleanupBridge === "function") {
+      try {
+        entry.cleanupBridge();
+      } catch {
+      }
+      entry.cleanupBridge = null;
+    }
+    safeDisconnect(entry.sourceNode);
+    safeDisconnect(entry.volumeGainNode);
+    safeDisconnect(entry.gainNode);
+    safeDisconnect(entry.compressorNode);
+    if (Array.isArray(entry.eqNodes)) {
+      for (const node of entry.eqNodes) {
+        safeDisconnect(node);
+      }
+      entry.eqNodes = [];
+    }
+    safeDisconnect(entry.outputNode);
+    if (entry.streamDest) {
+      safeDisconnect(entry.streamDest);
+      entry.streamDest = null;
+    }
+    if (entry.kind === "media-stream") {
+      stopClonedTrackSafely(entry.ownedAudioTrack, entry.origAudioTrack);
+      entry.ownedAudioTrack = null;
+      entry.origAudioTrack = null;
+      entry.boundSrcObject = null;
+    }
+    activeGraphEntries.delete(entry);
+    if (entry.video && videoBindRegistry.get(entry.video) === entry) {
+      videoBindRegistry.delete(entry.video);
+    }
+  }
+  function pruneDetachedGraphs() {
+    for (const entry of Array.from(activeGraphEntries)) {
+      const detached = entry.video?.isConnected === false;
+      const streamDead = entry.kind === "media-stream" && (entry.ownedAudioTrack?.readyState === "ended" || entry.video?.srcObject !== entry.boundSrcObject);
+      if (detached || streamDead) {
+        teardownGraphEntry(entry);
+      }
+    }
+  }
+  function maybeReleaseSharedAudioContext() {
+    pruneDetachedGraphs();
+    if (!sharedAudioCtx) return;
+    let hasLiveMediaElement = false;
+    let hasLiveMediaStream = false;
+    for (const entry of activeGraphEntries) {
+      if (entry.tornDown) continue;
+      if (entry.kind === "media-element" && entry.video?.isConnected !== false) {
+        hasLiveMediaElement = true;
+      } else if (entry.kind === "media-stream") {
+        hasLiveMediaStream = true;
+      }
+    }
+    if (!hasLiveMediaElement && !hasLiveMediaStream) {
+      const ctxToClose = sharedAudioCtx;
+      sharedAudioCtx = null;
+      sharedAudioCtxCtor = null;
+      if (ctxToClose.state !== "closed" && typeof ctxToClose.close === "function") {
+        try {
+          ctxToClose.close().catch?.(() => {
+          });
+        } catch {
+        }
+      }
+    }
+  }
+  function getOrCreateSharedAudioContext() {
     const AudioCtxCtor = getAudioContextCtor();
     if (typeof AudioCtxCtor !== "function") {
       const err = new Error("\u5F53\u524D\u6D4F\u89C8\u5668\u4E0D\u652F\u6301 Web Audio API");
       err.dyexReason = "unsupported";
       throw err;
     }
-    const audioCtx = new AudioCtxCtor();
-    let sourceNode;
-    try {
-      sourceNode = audioCtx.createMediaElementSource(video);
-    } catch (err) {
-      try {
-        audioCtx.close?.().catch?.(() => {
-        });
-      } catch {
+    if (sharedAudioCtx && (sharedAudioCtx.state === "closed" || sharedAudioCtxCtor !== AudioCtxCtor)) {
+      for (const entry of Array.from(activeGraphEntries)) {
+        if (entry.audioCtx === sharedAudioCtx) {
+          teardownGraphEntry(entry);
+        }
       }
-      throw err;
+      sharedAudioCtx = null;
+      sharedAudioCtxCtor = null;
     }
+    if (!sharedAudioCtx) {
+      sharedAudioCtx = new AudioCtxCtor();
+      sharedAudioCtxCtor = AudioCtxCtor;
+    }
+    return sharedAudioCtx;
+  }
+  function buildProcessingChain(audioCtx, sourceNode, inputNode = null) {
     const gainNode = audioCtx.createGain();
     gainNode.gain.value = 1;
     const compressorNode = audioCtx.createDynamicsCompressor();
@@ -2884,13 +3288,32 @@
     compressorNode.release.value = COMPRESSOR_DEFAULTS.release;
     const outputNode = audioCtx.createGain();
     outputNode.gain.value = 1;
-    sourceNode.connect(gainNode);
+    if (inputNode) {
+      sourceNode.connect(inputNode);
+      inputNode.connect(gainNode);
+    } else {
+      sourceNode.connect(gainNode);
+    }
     gainNode.connect(outputNode);
     outputNode.connect(audioCtx.destination);
-    return {
+    return { gainNode, compressorNode, outputNode };
+  }
+  function createMediaElementGraphForVideo(video) {
+    const audioCtx = getOrCreateSharedAudioContext();
+    let sourceNode;
+    try {
+      sourceNode = audioCtx.createMediaElementSource(video);
+    } catch (err) {
+      maybeReleaseSharedAudioContext();
+      throw err;
+    }
+    const { gainNode, compressorNode, outputNode } = buildProcessingChain(audioCtx, sourceNode);
+    const entry = {
+      kind: "media-element",
       video,
       audioCtx,
       sourceNode,
+      volumeGainNode: null,
       gainNode,
       compressorNode,
       eqNodes: [],
@@ -2898,15 +3321,148 @@
       streamDest: null,
       compressorConnected: false,
       activeEqPreset: "default",
-      currentGain: 1
+      currentGain: 1,
+      tornDown: false,
+      cleanupBridge: null
     };
+    activeGraphEntries.add(entry);
+    return entry;
   }
-  function safeDisconnect(node) {
-    if (!node || typeof node.disconnect !== "function") return;
-    try {
-      node.disconnect();
-    } catch {
+  function createMediaStreamGraphForVideo(video, { onStreamEnded } = {}) {
+    const srcObj = video.srcObject;
+    const clonedPair = cloneLiveAudioTrackSafely(srcObj);
+    if (!clonedPair) {
+      const err = new Error("\u5F53\u524D\u5B9E\u65F6\u6D41\u97F3\u8F68\u4E0D\u652F\u6301\u5B89\u5168\u514B\u9686\uFF0C\u5DF2\u81EA\u52A8\u76F4\u901A\u539F\u58F0");
+      err.dyexReason = "mediastream_clone_failed";
+      throw err;
     }
+    const { origTrack, clonedTrack } = clonedPair;
+    let audioCtx;
+    try {
+      audioCtx = getOrCreateSharedAudioContext();
+    } catch (err) {
+      stopClonedTrackSafely(clonedTrack, origTrack);
+      throw err;
+    }
+    if (typeof audioCtx.createMediaStreamSource !== "function") {
+      stopClonedTrackSafely(clonedTrack, origTrack);
+      maybeReleaseSharedAudioContext();
+      const err = new Error("\u5F53\u524D\u6D4F\u89C8\u5668\u4E0D\u652F\u6301 MediaStreamAudioSourceNode");
+      err.dyexReason = "unsupported";
+      throw err;
+    }
+    const HostMediaStream = win?.MediaStream || globalThis.MediaStream;
+    const clonedStream = typeof HostMediaStream === "function" ? new HostMediaStream([clonedTrack]) : {
+      getAudioTracks: () => [clonedTrack],
+      getTracks: () => [clonedTrack]
+    };
+    let sourceNode;
+    try {
+      sourceNode = audioCtx.createMediaStreamSource(clonedStream);
+    } catch (err) {
+      stopClonedTrackSafely(clonedTrack, origTrack);
+      maybeReleaseSharedAudioContext();
+      throw err;
+    }
+    const volumeGainNode = audioCtx.createGain();
+    let logicalMuted = Boolean(video.muted);
+    let logicalVolume = Number.isFinite(Number(video.volume)) ? Math.min(1, Math.max(0, Number(video.volume))) : 1;
+    volumeGainNode.gain.value = logicalMuted ? 0 : logicalVolume;
+    let suppressMuteChange = false;
+    const applyDryMute = () => {
+      try {
+        if (!video.muted) {
+          suppressMuteChange = true;
+          video.muted = true;
+        }
+      } catch {
+      } finally {
+        suppressMuteChange = false;
+      }
+    };
+    applyDryMute();
+    const onVolumeChange = () => {
+      if (suppressMuteChange) return;
+      const vol = Number(video.volume);
+      if (Number.isFinite(vol)) {
+        logicalVolume = Math.min(1, Math.max(0, vol));
+      }
+      if (!video.muted) {
+        logicalMuted = false;
+        applyDryMute();
+      }
+      const targetVol = logicalMuted ? 0 : logicalVolume;
+      try {
+        const now = Number.isFinite(audioCtx.currentTime) ? audioCtx.currentTime : 0;
+        if (typeof volumeGainNode.gain.setTargetAtTime === "function") {
+          volumeGainNode.gain.setTargetAtTime(targetVol, now, 0.01);
+        } else {
+          volumeGainNode.gain.value = targetVol;
+        }
+      } catch {
+        volumeGainNode.gain.value = targetVol;
+      }
+    };
+    if (typeof video.addEventListener === "function") {
+      video.addEventListener("volumechange", onVolumeChange);
+    }
+    const { gainNode, compressorNode, outputNode } = buildProcessingChain(
+      audioCtx,
+      sourceNode,
+      volumeGainNode
+    );
+    const entry = {
+      kind: "media-stream",
+      video,
+      audioCtx,
+      sourceNode,
+      volumeGainNode,
+      gainNode,
+      compressorNode,
+      eqNodes: [],
+      outputNode,
+      streamDest: null,
+      compressorConnected: false,
+      activeEqPreset: "default",
+      currentGain: 1,
+      boundSrcObject: srcObj,
+      origAudioTrack: origTrack,
+      ownedAudioTrack: clonedTrack,
+      tornDown: false,
+      cleanupBridge: null
+    };
+    const handleEnded = () => {
+      if (entry.tornDown) return;
+      teardownGraphEntry(entry);
+      maybeReleaseSharedAudioContext();
+      onStreamEnded?.();
+    };
+    if (typeof clonedTrack.addEventListener === "function") {
+      clonedTrack.addEventListener("ended", handleEnded, { once: true });
+    }
+    if (typeof origTrack.addEventListener === "function") {
+      origTrack.addEventListener("ended", handleEnded, { once: true });
+    }
+    entry.cleanupBridge = () => {
+      if (typeof video.removeEventListener === "function") {
+        video.removeEventListener("volumechange", onVolumeChange);
+      }
+      if (typeof clonedTrack.removeEventListener === "function") {
+        clonedTrack.removeEventListener("ended", handleEnded);
+      }
+      if (typeof origTrack.removeEventListener === "function") {
+        origTrack.removeEventListener("ended", handleEnded);
+      }
+      try {
+        suppressMuteChange = true;
+        video.muted = logicalMuted;
+      } catch {
+      } finally {
+        suppressMuteChange = false;
+      }
+    };
+    activeGraphEntries.add(entry);
+    return entry;
   }
   function applyGraphParams(graph, { gainPct = GAIN_PCT_DEFAULT, compressor = false, eqPreset = "default" }) {
     if (!graph || !graph.audioCtx || graph.audioCtx.state === "closed") return;
@@ -2975,6 +3531,12 @@
         message: "\u5F53\u524D\u6D4F\u89C8\u5668\u4E0D\u652F\u6301 Web Audio API\uFF0C\u5DF2\u81EA\u52A8\u505C\u7528\u97F3\u91CF\u589E\u5F3A"
       };
     }
+    if (err?.dyexReason === "mediastream_clone_failed") {
+      return {
+        reason: "mediastream_clone_failed",
+        message: err.message || "\u5F53\u524D\u5B9E\u65F6\u6D41\u97F3\u8F68\u4E0D\u652F\u6301\u5B89\u5168\u514B\u9686\uFF0C\u5DF2\u81EA\u52A8\u76F4\u901A\u539F\u58F0"
+      };
+    }
     if (err?.name === "SecurityError") {
       return {
         reason: "cors",
@@ -2994,7 +3556,7 @@
   }
   function getEnhancedAudioStreamForVideo(video) {
     const graph = videoBindRegistry.get(video);
-    if (!graph || !graph.audioCtx || graph.audioCtx.state === "closed") {
+    if (!graph || graph.tornDown || !graph.audioCtx || graph.audioCtx.state === "closed") {
       return null;
     }
     if (!graph.streamDest) {
@@ -3095,38 +3657,76 @@
     function sync({ fromGesture = false, notifyOnError = false } = {}) {
       if (signal.aborted) return state;
       if (fromGesture) hasSeenUserGesture = true;
+      pruneDetachedGraphs();
       const cfg = readCurrentSettings();
       const active = isAudioBoostActive(cfg);
       const db = gainToDb(percentToGain(cfg.audioGainPct));
       const surface = ctx.player?.getMediaSurface?.();
-      const surfaceCheck = shouldDegradeMediaSurface(surface);
-      if (surfaceCheck.degrade) {
-        if (surfaceCheck.reason === "wasm-canvas") {
-          maybeToastFailure(surfaceCheck.reason, surfaceCheck.message, notifyOnError && active);
-          return setState({
-            status: "degraded",
-            reason: surfaceCheck.reason,
-            message: surfaceCheck.message,
-            gainPct: cfg.audioGainPct,
-            db,
-            compressor: cfg.audioCompressor,
-            eqPreset: cfg.audioEqPreset
-          });
-        }
+      const video = surface?.video || ctx.player?.getVideo?.() || null;
+      const pageOrigin = typeof location !== "undefined" ? location.origin : "";
+      const strategy = classifyAudioSourceStrategy(video, surface, { pageOrigin });
+      if (strategy === "degrade-wasm") {
+        const msg = "\u5F53\u524D\u76F4\u64AD\u4E3A H.265 WASM \u8F6F\u89E3\u753B\u5E03\uFF0C\u5DF2\u81EA\u52A8\u505C\u7528 Web Audio \u589E\u76CA\u5E76\u76F4\u901A\u539F\u58F0";
+        maybeToastFailure("wasm-canvas", msg, notifyOnError && active);
         return setState({
-          status: active ? "waiting-video" : "idle",
-          reason: surfaceCheck.reason,
-          message: active ? "\u7B49\u5F85\u64AD\u653E\u5668\u5C31\u7EEA\u540E\u81EA\u52A8\u542F\u7528\u97F3\u9891\u589E\u5F3A\u2026" : "\u672A\u542F\u7528\uFF08\u76F4\u901A\u539F\u58F0\uFF0C\u96F6 AudioContext \u5F00\u9500\uFF09",
+          status: "degraded",
+          reason: "wasm-canvas",
+          message: msg,
           gainPct: cfg.audioGainPct,
           db,
           compressor: cfg.audioCompressor,
           eqPreset: cfg.audioEqPreset
         });
       }
-      const video = surface.video;
+      if (strategy === "wait-source" || !video) {
+        return setState({
+          status: active ? "waiting-video" : "idle",
+          reason: "wait-source",
+          message: active ? "\u7B49\u5F85\u76F4\u64AD\u6D41\u52A0\u8F7D\u5C31\u7EEA\u540E\u81EA\u52A8\u542F\u7528\u97F3\u9891\u589E\u5F3A\u2026" : "\u672A\u542F\u7528\uFF08\u76F4\u901A\u539F\u58F0\uFF0C\u96F6 AudioContext \u5F00\u9500\uFF09",
+          gainPct: cfg.audioGainPct,
+          db,
+          compressor: cfg.audioCompressor,
+          eqPreset: cfg.audioEqPreset
+        });
+      }
+      if (strategy === "degrade-no-audio") {
+        const existing = videoBindRegistry.get(video);
+        if (existing && existing.kind === "media-stream") {
+          teardownGraphEntry(existing);
+          maybeReleaseSharedAudioContext();
+        }
+        if (!active) {
+          return setState({
+            status: "idle",
+            reason: null,
+            message: "\u672A\u542F\u7528\uFF08\u76F4\u901A\u539F\u58F0\uFF09",
+            gainPct: cfg.audioGainPct,
+            db: 0,
+            compressor: false,
+            eqPreset: "default"
+          });
+        }
+        const msg = "\u5F53\u524D WebCodecs \u5B9E\u65F6\u6D41\u672A\u66B4\u9732\u72EC\u7ACB\u97F3\u9891\u8F68\uFF0C\u5DF2\u81EA\u52A8\u76F4\u901A\u539F\u58F0";
+        maybeToastFailure("mediastream_no_audio", msg, notifyOnError);
+        return setState({
+          status: "degraded",
+          reason: "mediastream_no_audio",
+          message: msg,
+          gainPct: cfg.audioGainPct,
+          db,
+          compressor: cfg.audioCompressor,
+          eqPreset: cfg.audioEqPreset
+        });
+      }
       if (!active) {
-        if (videoBindRegistry.has(video)) {
-          bypassVideoGraph(video);
+        const existing = videoBindRegistry.get(video);
+        if (existing) {
+          if (existing.kind === "media-stream") {
+            teardownGraphEntry(existing);
+            maybeReleaseSharedAudioContext();
+          } else {
+            bypassVideoGraph(video);
+          }
         }
         return setState({
           status: "idle",
@@ -3138,8 +3738,44 @@
           eqPreset: "default"
         });
       }
+      if (strategy === "degrade-cors") {
+        const corsInfo = {
+          reason: "cors_silent",
+          message: "\u68C0\u6D4B\u5230\u8DE8\u57DF\u65E0 CORS \u89C6\u9891\u6E90\uFF0C\u4E3A\u907F\u514D\u9759\u97F3\u5DF2\u81EA\u52A8\u65C1\u8DEF Web Audio \u589E\u76CA"
+        };
+        videoBindRegistry.markFailed(video, corsInfo);
+        maybeToastFailure(corsInfo.reason, corsInfo.message, notifyOnError);
+        return setState({
+          status: "degraded",
+          reason: corsInfo.reason,
+          message: corsInfo.message,
+          gainPct: cfg.audioGainPct,
+          db,
+          compressor: cfg.audioCompressor,
+          eqPreset: cfg.audioEqPreset
+        });
+      }
+      const existingGraph = videoBindRegistry.get(video);
+      if (existingGraph && existingGraph.kind === "media-stream" && (strategy !== "media-stream" || existingGraph.boundSrcObject !== video.srcObject || existingGraph.ownedAudioTrack?.readyState === "ended")) {
+        teardownGraphEntry(existingGraph);
+        maybeReleaseSharedAudioContext();
+      }
+      if (strategy === "media-stream" && existingGraph && existingGraph.kind === "media-element") {
+        bypassVideoGraph(video);
+        const msg = "\u8BE5\u64AD\u653E\u5668\u5DF2\u5207\u6362\u4E3A WebCodecs \u5B9E\u65F6\u6D41\uFF0C\u5DF2\u81EA\u52A8\u76F4\u901A\u539F\u58F0";
+        maybeToastFailure("stream_mode_changed", msg, notifyOnError);
+        return setState({
+          status: "degraded",
+          reason: "stream_mode_changed",
+          message: msg,
+          gainPct: cfg.audioGainPct,
+          db,
+          compressor: cfg.audioCompressor,
+          eqPreset: cfg.audioEqPreset
+        });
+      }
       const prevFailure = videoBindRegistry.getFailure(video);
-      if (prevFailure) {
+      if (prevFailure && prevFailure.reason !== "mediastream_no_audio") {
         maybeToastFailure(prevFailure.reason, prevFailure.message, notifyOnError);
         return setState({
           status: "degraded",
@@ -3151,47 +3787,36 @@
           eqPreset: cfg.audioEqPreset
         });
       }
-      if (!videoBindRegistry.has(video)) {
-        const corsCheck = detectPotentialCorsRestriction({
-          currentSrc: video.currentSrc,
-          src: video.src,
-          hasSrcObject: !!video.srcObject,
-          crossOrigin: video.crossOrigin,
-          pageOrigin: typeof location !== "undefined" ? location.origin : ""
+      if (!videoBindRegistry.has(video) && !isUserGestureAvailable(fromGesture)) {
+        armGestureWakeup();
+        return setState({
+          status: "waiting-gesture",
+          reason: "autoplay_guard",
+          message: "\u7B49\u5F85\u9875\u9762\u4EFB\u610F\u70B9\u51FB\u6216\u6309\u952E\u540E\u542F\u7528\u97F3\u9891\u589E\u5F3A\uFF08\u907F\u514D\u5F71\u54CD\u76F4\u64AD\u81EA\u52A8\u64AD\u653E\uFF09",
+          gainPct: cfg.audioGainPct,
+          db,
+          compressor: cfg.audioCompressor,
+          eqPreset: cfg.audioEqPreset
         });
-        if (corsCheck.blocked) {
-          videoBindRegistry.markFailed(video, corsCheck);
-          maybeToastFailure(corsCheck.reason, corsCheck.message, notifyOnError);
-          return setState({
-            status: "degraded",
-            reason: corsCheck.reason,
-            message: corsCheck.message,
-            gainPct: cfg.audioGainPct,
-            db,
-            compressor: cfg.audioCompressor,
-            eqPreset: cfg.audioEqPreset
-          });
-        }
-        if (!isUserGestureAvailable(fromGesture)) {
-          armGestureWakeup();
-          return setState({
-            status: "waiting-gesture",
-            reason: "autoplay_guard",
-            message: "\u7B49\u5F85\u9875\u9762\u4EFB\u610F\u70B9\u51FB\u6216\u6309\u952E\u540E\u542F\u7528\u97F3\u9891\u589E\u5F3A\uFF08\u907F\u514D\u5F71\u54CD\u76F4\u64AD\u81EA\u52A8\u64AD\u653E\uFF09",
-            gainPct: cfg.audioGainPct,
-            db,
-            compressor: cfg.audioCompressor,
-            eqPreset: cfg.audioEqPreset
-          });
-        }
       }
       let graph;
       try {
-        const bound = videoBindRegistry.getOrCreate(video, createAudioGraphForVideo);
+        const bound = videoBindRegistry.getOrCreate(
+          video,
+          (v) => strategy === "media-stream" ? createMediaStreamGraphForVideo(v, {
+            onStreamEnded: () => {
+              if (!signal.aborted) {
+                sync({ fromGesture: false, notifyOnError: false });
+              }
+            }
+          }) : createMediaElementGraphForVideo(v)
+        );
         graph = bound.record;
       } catch (err) {
         const info = classifyBindError(err);
-        videoBindRegistry.markFailed(video, info);
+        if (strategy !== "media-stream") {
+          videoBindRegistry.markFailed(video, info);
+        }
         maybeToastFailure(info.reason, info.message, notifyOnError);
         return setState({
           status: "degraded",
@@ -3213,6 +3838,7 @@
       const parts = [`\u589E\u76CA ${cfg.audioGainPct}% (+${db.toFixed(1)} dB)`];
       if (cfg.audioCompressor) parts.push("\u9632\u7834\u97F3\u538B\u9650");
       if (cfg.audioEqPreset !== "default") parts.push(`EQ: ${preset.label}`);
+      if (graph.kind === "media-stream") parts.push("\u5B9E\u65F6\u6D41\u5B89\u5168\u97F3\u8F68");
       return setState({
         status: "active",
         reason: null,
@@ -3221,14 +3847,25 @@
         db,
         compressor: cfg.audioCompressor,
         eqPreset: cfg.audioEqPreset,
+        sourceKind: graph.kind,
         audioState: graph.audioCtx.state
       });
     }
     function dispose() {
       const video = ctx.player?.getVideo?.();
-      if (video && videoBindRegistry.has(video)) {
-        bypassVideoGraph(video);
+      if (video) {
+        const existing = videoBindRegistry.get(video);
+        if (existing) {
+          if (existing.kind === "media-stream") {
+            teardownGraphEntry(existing);
+          } else if (video.isConnected === false) {
+            teardownGraphEntry(existing);
+          } else {
+            bypassVideoGraph(video);
+          }
+        }
       }
+      maybeReleaseSharedAudioContext();
     }
     return {
       sync,
@@ -3457,6 +4094,7 @@
     if (typeof document !== "undefined") {
       document.addEventListener("loadedmetadata", onMediaReady, { capture: true, signal });
       document.addEventListener("playing", onMediaReady, { capture: true, signal });
+      document.addEventListener("emptied", onMediaReady, { capture: true, signal });
     }
     ctx.onSettingChange((key) => {
       if (signal.aborted) return;
@@ -3611,6 +4249,7 @@
     let wsPatched = false;
     let canvasPatched = false;
     let keepalivePatched = false;
+    let keepaliveListenersAttached = false;
     let keepaliveEnabled = false;
     let blockP2PEnabled = false;
     let preserveDrawingBufferEnabled = false;
@@ -3636,7 +4275,8 @@
       roomEnterSubs.forEach((cb) => {
         try {
           cb(entry);
-        } catch {
+        } catch (err) {
+          warnOncePerKey("earlyHooks:roomEnterSub", "roomEnter listener threw", err);
         }
       });
     }
@@ -3653,7 +4293,6 @@
     }
     function patchFetch() {
       if (fetchPatched || !targetWin || typeof targetWin.fetch !== "function") return;
-      fetchPatched = true;
       const origFetch = targetWin.fetch;
       const wrappedFetch = function(...args) {
         const url = extractRequestUrl(args[0]);
@@ -3688,7 +4327,8 @@
                       getArrayBuffer: () => cloned.arrayBuffer(),
                       args
                     });
-                  } catch {
+                  } catch (err) {
+                    warnOncePerKey("earlyHooks:fetchSub", "fetch subscriber threw", err);
                   }
                 }
               },
@@ -3702,14 +4342,15 @@
       disguiseAsNative(wrappedFetch, origFetch, "fetch");
       try {
         targetWin.fetch = wrappedFetch;
-      } catch {
+        fetchPatched = true;
+      } catch (err) {
+        warnOncePerKey("earlyHooks:patchFetch", "failed to patch fetch", err);
       }
     }
     function patchXhr() {
       if (xhrPatched || !targetWin || typeof targetWin.XMLHttpRequest !== "function") return;
       const proto = targetWin.XMLHttpRequest.prototype;
       if (!proto || typeof proto.open !== "function" || typeof proto.send !== "function") return;
-      xhrPatched = true;
       const metaMap = /* @__PURE__ */ new WeakMap();
       const origOpen = proto.open;
       const origSend = proto.send;
@@ -3756,7 +4397,8 @@
                     response,
                     xhr: this
                   });
-                } catch {
+                } catch (err) {
+                  warnOncePerKey("earlyHooks:xhrSub", "XHR subscriber threw", err);
                 }
               }
             });
@@ -3768,13 +4410,22 @@
       disguiseAsNative(wrappedSend, origSend, "send");
       try {
         proto.open = wrappedOpen;
-        proto.send = wrappedSend;
-      } catch {
+        try {
+          proto.send = wrappedSend;
+        } catch (sendErr) {
+          try {
+            proto.open = origOpen;
+          } catch {
+          }
+          throw sendErr;
+        }
+        xhrPatched = true;
+      } catch (err) {
+        warnOncePerKey("earlyHooks:patchXhr", "failed to patch XMLHttpRequest", err);
       }
     }
     function patchWebSocket() {
       if (wsPatched || !targetWin || typeof targetWin.WebSocket !== "function") return;
-      wsPatched = true;
       const OrigWS = targetWin.WebSocket;
       const WrappedWS = function WebSocket(url, protocols) {
         const ws = protocols !== void 0 ? new OrigWS(url, protocols) : new OrigWS(url);
@@ -3785,7 +4436,8 @@
             wsMsgSubs.forEach((cb) => {
               try {
                 cb({ url: wsUrl, data: event.data, socket: ws, event });
-              } catch {
+              } catch (err) {
+                warnOncePerKey("earlyHooks:wsSub", "WebSocket subscriber threw", err);
               }
             });
           });
@@ -3803,17 +4455,19 @@
       disguiseAsNative(WrappedWS, OrigWS, "WebSocket");
       try {
         targetWin.WebSocket = WrappedWS;
-      } catch {
+        wsPatched = true;
+      } catch (err) {
+        warnOncePerKey("earlyHooks:patchWebSocket", "failed to patch WebSocket", err);
       }
     }
     function ensureKeepalivePatch() {
       if (keepalivePatched || !doc) return;
-      keepalivePatched = true;
       const docProto = targetWin?.Document?.prototype || Object.getPrototypeOf(doc);
       const origHidden = docProto && Object.getOwnPropertyDescriptor(docProto, "hidden");
       const origVis = docProto && Object.getOwnPropertyDescriptor(docProto, "visibilityState");
       const origWebkitHidden = docProto && Object.getOwnPropertyDescriptor(docProto, "webkitHidden");
       const origWebkitVis = docProto && Object.getOwnPropertyDescriptor(docProto, "webkitVisibilityState");
+      let patchFailed = false;
       const defineGetter = (prop, origDesc, fakeVal) => {
         try {
           Object.defineProperty(doc, prop, {
@@ -3826,7 +4480,9 @@
               return fakeVal === false ? false : "visible";
             }
           });
-        } catch {
+        } catch (err) {
+          patchFailed = true;
+          warnOncePerKey(`earlyHooks:keepalive:${prop}`, `failed to patch document.${prop}`, err);
         }
       };
       defineGetter("hidden", origHidden, false);
@@ -3848,28 +4504,35 @@
           writable: true,
           value: patchedHasFocus
         });
-      } catch {
+      } catch (err) {
+        patchFailed = true;
+        warnOncePerKey("earlyHooks:keepalive:hasFocus", "failed to patch document.hasFocus", err);
       }
-      const blockEvent = (e) => {
-        if (!keepaliveEnabled) return;
-        try {
-          e.stopImmediatePropagation();
-        } catch {
+      if (!keepaliveListenersAttached) {
+        const blockEvent = (e) => {
+          if (!keepaliveEnabled) return;
+          try {
+            e.stopImmediatePropagation();
+          } catch {
+          }
+        };
+        if (typeof doc.addEventListener === "function") {
+          doc.addEventListener("visibilitychange", blockEvent, true);
+          doc.addEventListener("webkitvisibilitychange", blockEvent, true);
         }
-      };
-      if (typeof doc.addEventListener === "function") {
-        doc.addEventListener("visibilitychange", blockEvent, true);
-        doc.addEventListener("webkitvisibilitychange", blockEvent, true);
+        if (targetWin && typeof targetWin.addEventListener === "function") {
+          targetWin.addEventListener("blur", blockEvent, true);
+        }
+        keepaliveListenersAttached = true;
       }
-      if (targetWin && typeof targetWin.addEventListener === "function") {
-        targetWin.addEventListener("blur", blockEvent, true);
+      if (!patchFailed) {
+        keepalivePatched = true;
       }
     }
     function ensureCanvasPatch() {
       if (canvasPatched || !targetWin?.HTMLCanvasElement?.prototype) return;
       const proto = targetWin.HTMLCanvasElement.prototype;
       if (typeof proto.getContext !== "function") return;
-      canvasPatched = true;
       const origGetContext = proto.getContext;
       const wrappedGetContext = function(type, attrs, ...rest) {
         if (preserveDrawingBufferEnabled && (type === "webgl" || type === "webgl2" || type === "experimental-webgl")) {
@@ -3881,7 +4544,9 @@
       disguiseAsNative(wrappedGetContext, origGetContext, "getContext");
       try {
         proto.getContext = wrappedGetContext;
-      } catch {
+        canvasPatched = true;
+      } catch (err) {
+        warnOncePerKey("earlyHooks:patchCanvas", "failed to patch canvas getContext", err);
       }
     }
     function onFetchResponse(matcher, cb) {
@@ -3919,9 +4584,10 @@
     }
     function enableBlockP2P() {
       if (!targetWin || blockP2PEnabled) return;
-      blockP2PEnabled = true;
+      let failed = false;
       for (const key of ["RTCPeerConnection", "webkitRTCPeerConnection", "mozRTCPeerConnection"]) {
-        if (key in targetWin && !savedRtc.has(key)) {
+        const hadKey = key in targetWin;
+        if (hadKey && !savedRtc.has(key)) {
           savedRtc.set(key, targetWin[key]);
         }
         try {
@@ -3933,13 +4599,20 @@
         } catch {
           try {
             targetWin[key] = void 0;
-          } catch {
+          } catch (err) {
+            if (hadKey) {
+              failed = true;
+              warnOncePerKey(`earlyHooks:blockP2P:${key}`, `failed to disable ${key}`, err);
+            }
           }
         }
       }
+      if (!failed) {
+        blockP2PEnabled = true;
+      }
     }
     function disableBlockP2P() {
-      if (!targetWin || !blockP2PEnabled) return;
+      if (!targetWin || !blockP2PEnabled && savedRtc.size === 0) return;
       blockP2PEnabled = false;
       for (const [key, orig] of savedRtc.entries()) {
         try {
@@ -3951,7 +4624,8 @@
         } catch {
           try {
             targetWin[key] = orig;
-          } catch {
+          } catch (err) {
+            warnOncePerKey(`earlyHooks:restoreP2P:${key}`, `failed to restore ${key}`, err);
           }
         }
       }
@@ -3976,7 +4650,6 @@
       installed = true;
       patchFetch();
       patchXhr();
-      patchWebSocket();
       onFetchResponse(ENTER_URL_RE, ({ url, getJson }) => {
         getJson().then((data) => recordRoomEnter(url, data)).catch(() => {
         });
@@ -3988,7 +4661,8 @@
           } else if (typeof responseText === "string" && responseText.trim()) {
             recordRoomEnter(url, JSON.parse(responseText));
           }
-        } catch {
+        } catch (err) {
+          warnOncePerKey("earlyHooks:xhrEnterParse", "failed to parse /enter/ XHR payload", err);
         }
       });
     }
@@ -4168,7 +4842,7 @@
         type: "non-room",
         isRoom: false,
         webRid: null,
-        key: `non-room:www:${pathname}`
+        key: "non-room:www"
       };
     }
     if (host !== LIVE_HOST) {
@@ -4243,31 +4917,77 @@
     if (!route || typeof route !== "object") return false;
     return route.host === LIVE_HOST || !!route.isRoom;
   }
-  var historySubscribers = /* @__PURE__ */ new WeakMap();
+  function disguiseAsNative2(fn, origFn, fallbackName = "") {
+    try {
+      const nativeStr = typeof origFn === "function" ? Function.prototype.toString.call(origFn) : `function ${fallbackName}() { [native code] }`;
+      Object.defineProperty(fn, "toString", {
+        value: () => nativeStr,
+        configurable: true,
+        writable: true,
+        enumerable: false
+      });
+      if (origFn && typeof origFn.name === "string") {
+        Object.defineProperty(fn, "name", {
+          value: origFn.name,
+          configurable: true
+        });
+      }
+    } catch {
+    }
+    return fn;
+  }
+  var historyRecords = /* @__PURE__ */ new WeakMap();
   function hookHistory(historyObj, onChange) {
     if (!historyObj || typeof historyObj.pushState !== "function") return () => {
     };
-    let subs = historySubscribers.get(historyObj);
-    if (!subs) {
-      subs = /* @__PURE__ */ new Set();
-      historySubscribers.set(historyObj, subs);
+    let rec = historyRecords.get(historyObj);
+    if (!rec) {
+      rec = {
+        subs: /* @__PURE__ */ new Set(),
+        originals: /* @__PURE__ */ new Map(),
+        wrapped: /* @__PURE__ */ new Map()
+      };
       for (const method of ["pushState", "replaceState"]) {
         const orig = historyObj[method];
         if (typeof orig !== "function") continue;
-        historyObj[method] = function(...args) {
+        const wrapped = function(...args) {
           const ret = orig.apply(this, args);
-          subs.forEach((fn) => {
+          for (const fn of Array.from(rec.subs)) {
             try {
               fn();
-            } catch {
+            } catch (err) {
+              warnOncePerKey("router:historySub", "history subscriber threw", err);
             }
-          });
+          }
           return ret;
         };
+        disguiseAsNative2(wrapped, orig, method);
+        try {
+          historyObj[method] = wrapped;
+          rec.originals.set(method, orig);
+          rec.wrapped.set(method, wrapped);
+        } catch (err) {
+          warnOncePerKey(`router:hookHistory:${method}`, `failed to patch history.${method}`, err);
+        }
       }
+      historyRecords.set(historyObj, rec);
     }
-    subs.add(onChange);
-    return () => subs.delete(onChange);
+    rec.subs.add(onChange);
+    return () => {
+      rec.subs.delete(onChange);
+      if (rec.subs.size === 0) {
+        for (const [method, orig] of rec.originals.entries()) {
+          try {
+            if (historyObj[method] === rec.wrapped.get(method)) {
+              historyObj[method] = orig;
+            }
+          } catch (err) {
+            warnOncePerKey(`router:restoreHistory:${method}`, `failed to restore history.${method}`, err);
+          }
+        }
+        historyRecords.delete(historyObj);
+      }
+    };
   }
   function getDefaultSandboxWindow() {
     if (typeof window !== "undefined") return window;
@@ -4293,7 +5013,7 @@
   } = {}) {
     const listeners = /* @__PURE__ */ new Set();
     let current = parseLiveRoute(getUrl());
-    let running2 = false;
+    let running = false;
     let pollTimer = null;
     const cleanups = [];
     function checkNow(explicitUrl) {
@@ -4305,19 +5025,21 @@
       }
       const prev = current;
       current = next;
-      listeners.forEach((fn) => {
+      for (const fn of Array.from(listeners)) {
         try {
           fn(next, prev);
-        } catch {
+        } catch (err) {
+          warnOncePerKey("router:listener", "route change listener threw", err);
         }
-      });
+      }
       return true;
     }
     function start() {
-      if (running2) return current;
-      running2 = true;
+      if (running) return current;
+      running = true;
       current = parseLiveRoute(getUrl());
       const onTrigger = () => checkNow();
+      let hasNativeUrlSignal = false;
       const urlChangeTargets = [];
       if (sandboxWin) urlChangeTargets.push(sandboxWin);
       if (win2 && win2 !== sandboxWin) urlChangeTargets.push(win2);
@@ -4328,8 +5050,15 @@
         };
         target.addEventListener("urlchange", urlChangeHandler);
         cleanups.push(() => target.removeEventListener("urlchange", urlChangeHandler));
+        hasNativeUrlSignal = true;
       }
       const navWin = win2 || sandboxWin;
+      if (!hasNativeUrlSignal && navWin?.navigation && typeof navWin.navigation.addEventListener === "function") {
+        const navApi = navWin.navigation;
+        navApi.addEventListener("currententrychange", onTrigger);
+        cleanups.push(() => navApi.removeEventListener?.("currententrychange", onTrigger));
+        hasNativeUrlSignal = true;
+      }
       if (navWin && typeof navWin.addEventListener === "function") {
         navWin.addEventListener("popstate", onTrigger);
         navWin.addEventListener("hashchange", onTrigger);
@@ -4338,21 +5067,23 @@
           navWin.removeEventListener("hashchange", onTrigger);
         });
       }
-      if (history) {
-        cleanups.push(hookHistory(history, onTrigger));
-      }
-      if (pollMs > 0 && typeof setIntervalFn === "function") {
-        pollTimer = setIntervalFn(onTrigger, pollMs);
-        cleanups.push(() => {
-          clearIntervalFn(pollTimer);
-          pollTimer = null;
-        });
+      if (!hasNativeUrlSignal) {
+        if (history) {
+          cleanups.push(hookHistory(history, onTrigger));
+        }
+        if (pollMs > 0 && typeof setIntervalFn === "function") {
+          pollTimer = setIntervalFn(onTrigger, pollMs);
+          cleanups.push(() => {
+            clearIntervalFn(pollTimer);
+            pollTimer = null;
+          });
+        }
       }
       return current;
     }
     function stop() {
-      if (!running2) return;
-      running2 = false;
+      if (!running) return;
+      running = false;
       while (cleanups.length) {
         const fn = cleanups.pop();
         try {
@@ -4374,19 +5105,6 @@
   }
 
   // src/lib/stream.js
-  var QUALITY_ORDER = ["FULL_HD1", "HD1", "SD2", "SD1"];
-  var QUALITY_LABEL = {
-    FULL_HD1: "\u539F\u753B",
-    HD1: "\u8D85\u6E05",
-    SD2: "\u9AD8\u6E05",
-    SD1: "\u6807\u6E05"
-  };
-  var SDK_TIER_TO_QUALITY = [
-    ["origin", "FULL_HD1"],
-    ["uhd", "HD1"],
-    ["hd", "SD2"],
-    ["sd", "SD1"]
-  ];
   function isPlainObject2(v) {
     return !!v && typeof v === "object" && !Array.isArray(v);
   }
@@ -4452,77 +5170,7 @@
       return Array.isArray(item) && typeof item[1] === "string" ? item[1] : "";
     }).join("");
   }
-  function cleanUrlMap(raw) {
-    const out = {};
-    if (!isPlainObject2(raw)) return out;
-    for (const [k, v] of Object.entries(raw)) {
-      if (typeof v === "string" && v.trim()) out[k] = v.trim();
-    }
-    return out;
-  }
-  function parseSdkStreamData(streamUrl) {
-    const sdk = streamUrl?.live_core_sdk_data;
-    if (!isPlainObject2(sdk)) return null;
-    let rawData = sdk.pull_data?.stream_data;
-    if (!rawData && isPlainObject2(sdk.pull_datas)) {
-      for (const entry of Object.values(sdk.pull_datas)) {
-        if (entry?.stream_data) {
-          rawData = entry.stream_data;
-          break;
-        }
-      }
-    }
-    if (!rawData) return null;
-    let parsed = rawData;
-    if (typeof rawData === "string") {
-      try {
-        parsed = JSON.parse(rawData);
-      } catch {
-        return null;
-      }
-    }
-    return isPlainObject2(parsed?.data) ? parsed.data : null;
-  }
-  function normalizeStreamUrl(streamUrl) {
-    if (!isPlainObject2(streamUrl)) return null;
-    const flv = cleanUrlMap(streamUrl.flv_pull_url);
-    const hls = cleanUrlMap(streamUrl.hls_pull_url_map);
-    const sdkData = parseSdkStreamData(streamUrl);
-    if (sdkData) {
-      for (const [sdkTier, qualityKey] of SDK_TIER_TO_QUALITY) {
-        const main = sdkData[sdkTier]?.main;
-        if (!isPlainObject2(main)) continue;
-        if (!flv[qualityKey] && typeof main.flv === "string" && main.flv.trim()) {
-          flv[qualityKey] = main.flv.trim();
-        }
-        if (!hls[qualityKey] && typeof main.hls === "string" && main.hls.trim()) {
-          hls[qualityKey] = main.hls.trim();
-        }
-      }
-    }
-    if (!Object.keys(flv).length && !Object.keys(hls).length) return null;
-    return { flv, hls };
-  }
-  function extractPrimaryStreamUrl(obj) {
-    if (!isPlainObject2(obj)) return null;
-    const candidates = [
-      obj.room?.stream_url,
-      obj.roomInfo?.room?.stream_url,
-      obj.roomInfo?.stream_url,
-      obj.data?.data?.[0]?.stream_url,
-      obj.data?.room?.stream_url,
-      obj.data?.stream_url,
-      Array.isArray(obj.data) ? obj.data[0]?.stream_url : null,
-      obj.stream_url,
-      obj.flv_pull_url || obj.hls_pull_url_map || obj.live_core_sdk_data ? obj : null
-    ];
-    for (const cand of candidates) {
-      const normalized = normalizeStreamUrl(cand);
-      if (normalized) return normalized;
-    }
-    return null;
-  }
-  function collectPrimaryIds(obj) {
+  function collectRoomContextIds(obj) {
     const explicitWebRids = /* @__PURE__ */ new Set();
     const allIds = /* @__PURE__ */ new Set();
     const add = (set, val) => {
@@ -4593,7 +5241,7 @@
     }
     return pairs;
   }
-  function findStreamByWebRidContext(text, rid) {
+  function findByWebRidContext(text, rid, extractFn) {
     const re = /"(?:web_rid|webRid|enter_room_id)"\s*:\s*"?([^",\s}]+)"?/g;
     const matchPositions = [];
     let m;
@@ -4614,22 +5262,18 @@
         } catch {
           continue;
         }
-        const ids = collectPrimaryIds(obj);
+        const ids = collectRoomContextIds(obj);
         if (!ids.allIds.has(rid)) continue;
-        const streams = extractPrimaryStreamUrl(obj);
-        if (streams) return streams;
+        const result = extractFn(obj, "paceF-fallback");
+        if (result) return result;
       }
     }
     return null;
   }
-  function parseStreamsFromRoomEnter(input) {
-    if (!isPlainObject2(input)) return null;
-    const payload = isPlainObject2(input.payload) ? input.payload : input;
-    return extractPrimaryStreamUrl(payload);
-  }
-  function extractStreamFromPaceF(chunks, webRid = null) {
+  function resolveScopedPaceFStream(chunks, webRid, extractFromObject, { onDirectObject = null } = {}) {
+    if (typeof extractFromObject !== "function") return null;
     if (isPlainObject2(chunks)) {
-      return parseStreamsFromRoomEnter(chunks);
+      return onDirectObject ? onDirectObject(chunks) : extractFromObject(chunks, "direct");
     }
     const text = paceToText(chunks);
     if (!text) return null;
@@ -4639,27 +5283,27 @@
     if (rid) {
       for (let i = roomInfos.length - 1; i >= 0; i--) {
         const { obj } = roomInfos[i];
-        if (!collectPrimaryIds(obj).allIds.has(rid)) continue;
-        const streams = extractPrimaryStreamUrl(obj);
-        if (streams) return streams;
+        if (!collectRoomContextIds(obj).allIds.has(rid)) continue;
+        const res = extractFromObject(obj, "paceF");
+        if (res) return res;
       }
       for (let i = roomStores.length - 1; i >= 0; i--) {
         const { obj } = roomStores[i];
-        if (!collectPrimaryIds(obj).allIds.has(rid)) continue;
-        const streams = extractPrimaryStreamUrl(obj);
-        if (streams) return streams;
+        if (!collectRoomContextIds(obj).allIds.has(rid)) continue;
+        const res = extractFromObject(obj, "paceF");
+        if (res) return res;
       }
-      const byRid = findStreamByWebRidContext(text, rid);
+      const byRid = findByWebRidContext(text, rid, extractFromObject);
       if (byRid) return byRid;
       const fallbackContexts = [...roomInfos.slice().reverse(), ...roomStores.slice().reverse()];
       if (fallbackContexts.length > 0) {
         const hasExplicitRid = fallbackContexts.some(
-          ({ obj }) => collectPrimaryIds(obj).explicitWebRids.size > 0
+          ({ obj }) => collectRoomContextIds(obj).explicitWebRids.size > 0
         );
         if (hasExplicitRid) return null;
         for (const { obj } of fallbackContexts) {
-          const streams = extractPrimaryStreamUrl(obj);
-          if (streams) return streams;
+          const res = extractFromObject(obj, "paceF");
+          if (res) return res;
         }
         return null;
       }
@@ -4668,37 +5312,20 @@
       }
     } else {
       for (let i = roomInfos.length - 1; i >= 0; i--) {
-        const streams = extractPrimaryStreamUrl(roomInfos[i].obj);
-        if (streams) return streams;
+        const res = extractFromObject(roomInfos[i].obj, "paceF");
+        if (res) return res;
       }
       for (let i = roomStores.length - 1; i >= 0; i--) {
-        const streams = extractPrimaryStreamUrl(roomStores[i].obj);
-        if (streams) return streams;
+        const res = extractFromObject(roomStores[i].obj, "paceF");
+        if (res) return res;
       }
     }
     const allStreams = extractAllJsonObjects(text, "stream_url");
     for (const item of allStreams) {
-      const normalized = normalizeStreamUrl(item.obj);
-      if (normalized) return normalized;
+      const res = extractFromObject(item.obj, "paceF-fallback");
+      if (res) return res;
     }
     return null;
-  }
-  function pickUrl(streams, type = "flv", quality = null) {
-    if (!streams) return null;
-    const map = streams[type] || {};
-    if (quality && map[quality]) return { quality, url: map[quality] };
-    for (const q of QUALITY_ORDER) {
-      if (map[q]) return { quality: q, url: map[q] };
-    }
-    return null;
-  }
-  function listQualities(streams, type = "flv") {
-    const map = streams && streams[type] || {};
-    return QUALITY_ORDER.filter((q) => map[q]).map((q) => ({
-      quality: q,
-      label: QUALITY_LABEL[q],
-      url: map[q]
-    }));
   }
 
   // src/lib/streamData.js
@@ -5156,113 +5783,16 @@
     }
     return null;
   }
-  function convertLegacyStreamsToBundle(legacyStreams, meta = {}) {
-    if (!isPlainObject3(legacyStreams)) return null;
-    const hasFlv = isPlainObject3(legacyStreams.flv) && Object.keys(legacyStreams.flv).length > 0;
-    const hasHls = isPlainObject3(legacyStreams.hls) && Object.keys(legacyStreams.hls).length > 0;
-    if (!hasFlv && !hasHls) return null;
-    return parseStreamUrlObject(
+  function extractRichStreamFromPaceF(chunks, webRid = null) {
+    const rid = normalizeWebRid2(webRid);
+    return resolveScopedPaceFStream(
+      chunks,
+      rid,
+      (obj, source) => parseRoomEnterStreamData(obj, { source, webRid: rid }),
       {
-        flv_pull_url: legacyStreams.flv || {},
-        hls_pull_url_map: legacyStreams.hls || {}
-      },
-      {
-        source: meta.source || "paceF-fallback",
-        webRid: meta.webRid,
-        capturedAt: meta.capturedAt ?? null
+        onDirectObject: (directObj) => parseRoomEnterStreamData(directObj, { webRid: rid })
       }
     );
-  }
-  function collectScopedIds(obj) {
-    const explicitWebRids = /* @__PURE__ */ new Set();
-    const allIds = /* @__PURE__ */ new Set();
-    const add = (set, v) => {
-      const s = normalizeWebRid2(v);
-      if (s) {
-        set.add(s);
-        allIds.add(s);
-      }
-    };
-    const containers = [
-      obj,
-      obj?.roomInfo,
-      obj?.room,
-      obj?.roomInfo?.room,
-      obj?.data,
-      Array.isArray(obj?.data?.data) ? obj.data.data[0] : null
-    ];
-    for (const node of containers) {
-      if (!isPlainObject3(node)) continue;
-      add(explicitWebRids, node.web_rid);
-      add(explicitWebRids, node.webRid);
-      add(explicitWebRids, node.unique_id);
-      add(allIds, node.enter_room_id);
-      add(allIds, node.roomId);
-      add(allIds, node.room_id);
-      add(allIds, node.id_str);
-    }
-    const owners = [
-      obj?.anchor,
-      obj?.owner,
-      obj?.user,
-      obj?.roomInfo?.anchor,
-      obj?.roomInfo?.owner,
-      obj?.room?.owner,
-      obj?.roomInfo?.room?.owner
-    ];
-    for (const owner of owners) {
-      if (!isPlainObject3(owner)) continue;
-      add(explicitWebRids, owner.web_rid);
-      add(explicitWebRids, owner.webRid);
-      add(explicitWebRids, owner.unique_id);
-    }
-    return { explicitWebRids, allIds };
-  }
-  function extractRichStreamFromPaceF(chunks, webRid = null) {
-    if (isPlainObject3(chunks)) {
-      return parseRoomEnterStreamData(chunks, { webRid });
-    }
-    const text = paceToText(chunks);
-    if (!text) return null;
-    const rid = normalizeWebRid2(webRid);
-    const roomInfos = extractAllJsonObjects(text, "roomInfo");
-    const roomStores = extractAllJsonObjects(text, "roomStore");
-    if (rid) {
-      for (let i = roomInfos.length - 1; i >= 0; i--) {
-        const { obj } = roomInfos[i];
-        if (!collectScopedIds(obj).allIds.has(rid)) continue;
-        const bundle = parseRoomEnterStreamData(obj, { source: "paceF", webRid: rid });
-        if (bundle) return bundle;
-      }
-      for (let i = roomStores.length - 1; i >= 0; i--) {
-        const { obj } = roomStores[i];
-        if (!collectScopedIds(obj).allIds.has(rid)) continue;
-        const bundle = parseRoomEnterStreamData(obj, { source: "paceF", webRid: rid });
-        if (bundle) return bundle;
-      }
-      const contexts = [...roomInfos.slice().reverse(), ...roomStores.slice().reverse()];
-      if (contexts.length > 0) {
-        const hasExplicitRid = contexts.some(
-          ({ obj }) => collectScopedIds(obj).explicitWebRids.size > 0
-        );
-        if (hasExplicitRid) return null;
-        for (const { obj } of contexts) {
-          const bundle = parseRoomEnterStreamData(obj, { source: "paceF", webRid: rid });
-          if (bundle) return bundle;
-        }
-      }
-    } else {
-      for (let i = roomInfos.length - 1; i >= 0; i--) {
-        const bundle = parseRoomEnterStreamData(roomInfos[i].obj, { source: "paceF" });
-        if (bundle) return bundle;
-      }
-      for (let i = roomStores.length - 1; i >= 0; i--) {
-        const bundle = parseRoomEnterStreamData(roomStores[i].obj, { source: "paceF" });
-        if (bundle) return bundle;
-      }
-    }
-    const legacy = extractStreamFromPaceF(chunks, rid);
-    return convertLegacyStreamsToBundle(legacy, { source: "paceF-fallback", webRid: rid });
   }
   function resolveStreamBundle({
     liveRoomEnter = null,
@@ -5412,6 +5942,62 @@
       }
     }
     return found;
+  }
+  function normalizeUrlOriginPath(url) {
+    const clean2 = sanitizeStreamUrl(url);
+    if (!clean2) return "";
+    try {
+      const parsed = new URL(clean2);
+      return `${parsed.origin}${parsed.pathname}`;
+    } catch {
+      return clean2.split(/[?#]/)[0];
+    }
+  }
+  function isUrlMatchingAudioOnly(currentUrl, beforeUrl, targetUrl) {
+    const cur = sanitizeStreamUrl(currentUrl);
+    if (!cur) return false;
+    const tgt = sanitizeStreamUrl(targetUrl);
+    const prev = sanitizeStreamUrl(beforeUrl);
+    if (tgt && cur === tgt) return true;
+    if (tgt && normalizeUrlOriginPath(cur) === normalizeUrlOriginPath(tgt)) return true;
+    if (cur !== prev && /(?:^|[/_.-])ao(?:[._/?&#-]|$)/i.test(cur)) return true;
+    return false;
+  }
+  function verifyAudioOnlySwitch(before = {}, after = {}, targetUrl = "") {
+    const b = isPlainObject3(before) ? before : {};
+    const a = isPlainObject3(after) ? after : {};
+    if (a.error) {
+      return { verified: false, healthy: false, reason: "media-error", signals: [] };
+    }
+    const hasReadyState = a.readyState !== null && a.readyState !== void 0 && Number.isFinite(Number(a.readyState));
+    if (hasReadyState && Number(a.readyState) < 2) {
+      return { verified: false, healthy: false, reason: "not-ready", signals: [] };
+    }
+    const signals = [];
+    if (isUrlMatchingAudioOnly(a.proxyUrl, b.proxyUrl, targetUrl)) {
+      signals.push("proxy-url-ao");
+    }
+    const beforeHasDims = (Number(b.videoWidth) || 0) > 0 || (Number(b.videoHeight) || 0) > 0;
+    const afterZeroDims = a.videoWidth !== null && a.videoWidth !== void 0 && Number(a.videoWidth) === 0 && (a.videoHeight === null || a.videoHeight === void 0 || Number(a.videoHeight) === 0);
+    if (afterZeroDims && (beforeHasDims || hasReadyState && Number(a.readyState) >= 2)) {
+      signals.push("video-dimensions-zero");
+    }
+    const beforeTracks = b.videoTrackCount !== null && b.videoTrackCount !== void 0 ? Number(b.videoTrackCount) : NaN;
+    const afterTracks = a.videoTrackCount !== null && a.videoTrackCount !== void 0 ? Number(a.videoTrackCount) : NaN;
+    if (Number.isFinite(beforeTracks) && beforeTracks > 0 && Number.isFinite(afterTracks) && afterTracks === 0) {
+      signals.push("video-tracks-dropped");
+    }
+    const beforeFrames = b.decodedFrames !== null && b.decodedFrames !== void 0 ? Number(b.decodedFrames) : NaN;
+    const afterFrames = a.decodedFrames !== null && a.decodedFrames !== void 0 ? Number(a.decodedFrames) : NaN;
+    const beforeTime = b.currentTime !== null && b.currentTime !== void 0 ? Number(b.currentTime) : NaN;
+    const afterTime = a.currentTime !== null && a.currentTime !== void 0 ? Number(a.currentTime) : NaN;
+    if (!a.paused && Number.isFinite(beforeFrames) && Number.isFinite(afterFrames) && afterFrames <= beforeFrames && Number.isFinite(beforeTime) && Number.isFinite(afterTime) && afterTime - beforeTime >= 0.4) {
+      signals.push("video-frames-stopped");
+    }
+    if (signals.length === 0) {
+      return { verified: false, healthy: true, reason: "unverified-no-change", signals: [] };
+    }
+    return { verified: true, healthy: true, reason: "verified", signals };
   }
   function buildPotPlayerUrl(streamUrl) {
     const clean2 = sanitizeStreamUrl(streamUrl);
@@ -5657,6 +6243,7 @@
   var STYLE_ID = "dyex-audio-line";
   var OVERLAY_ID = "dyex-audio-overlay";
   var ACTIVE_CLASS = "dyex-audio-only-active";
+  var STATIC_AUDIO_ICON_SVG = `<svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>`;
   var AUDIO_LINE_CSS = `
 .${ACTIVE_CLASS} video,
 .${ACTIVE_CLASS} canvas:not(.CanvasDanmakuPlugin canvas):not(#DanmakuLayout canvas) {
@@ -5671,7 +6258,8 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  background: radial-gradient(circle at 50% 42%, rgba(36, 22, 34, 0.94) 0%, rgba(12, 12, 18, 0.98) 72%);
+  background: #0e0e14;
+  contain: strict;
   pointer-events: none;
   user-select: none;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
@@ -5686,45 +6274,24 @@
   max-width: min(420px, 86%);
   padding: 24px 28px;
   border-radius: 16px;
-  background: rgba(24, 24, 32, 0.86);
+  background: #181820;
   border: 1px solid rgba(255, 255, 255, 0.12);
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
   text-align: center;
   color: #f3f4f6;
 }
 
-#${OVERLAY_ID} .dyex-ao-eq {
-  display: flex;
-  align-items: flex-end;
+#${OVERLAY_ID} .dyex-ao-icon {
+  display: inline-flex;
+  align-items: center;
   justify-content: center;
-  gap: 5px;
-  height: 30px;
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  background: rgba(254, 44, 85, 0.14);
+  border: 1px solid rgba(254, 44, 85, 0.35);
+  color: #ff7a96;
   margin-bottom: 2px;
-}
-
-#${OVERLAY_ID} .dyex-ao-eq span {
-  display: block;
-  width: 4px;
-  border-radius: 999px;
-  background: linear-gradient(180deg, #ff7a96 0%, #fe2c55 100%);
-  animation: dyex-ao-pulse 1.15s ease-in-out infinite;
-}
-
-#${OVERLAY_ID} .dyex-ao-eq span:nth-child(1) { height: 12px; animation-delay: 0s; }
-#${OVERLAY_ID} .dyex-ao-eq span:nth-child(2) { height: 24px; animation-delay: 0.18s; }
-#${OVERLAY_ID} .dyex-ao-eq span:nth-child(3) { height: 30px; animation-delay: 0.36s; }
-#${OVERLAY_ID} .dyex-ao-eq span:nth-child(4) { height: 20px; animation-delay: 0.54s; }
-#${OVERLAY_ID} .dyex-ao-eq span:nth-child(5) { height: 14px; animation-delay: 0.72s; }
-
-@keyframes dyex-ao-pulse {
-  0%, 100% { transform: scaleY(0.38); opacity: 0.72; }
-  50% { transform: scaleY(1); opacity: 1; }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  #${OVERLAY_ID} .dyex-ao-eq span { animation: none; }
 }
 
 #${OVERLAY_ID} .dyex-ao-badge {
@@ -5808,9 +6375,12 @@
   var activeRoomCtx = null;
   var latestRoomEnterEntry = null;
   var busy = false;
+  var busyAction = "";
+  var overlayRefs = null;
   var stateListeners = /* @__PURE__ */ new Set();
   var runtimeState = {
     active: false,
+    busy: false,
     mode: "off",
     // "off" | "ao" | "fallback"
     aoStream: null,
@@ -5914,6 +6484,140 @@
     }
     return { ok: true, error: "" };
   }
+  function resolveActiveVideo(ctx) {
+    const fromPlayer = ctx?.player?.getVideo?.();
+    if (fromPlayer) return fromPlayer;
+    if (typeof document !== "undefined" && typeof document.querySelector === "function") {
+      return document.querySelector(".douyin-player video");
+    }
+    return null;
+  }
+  function captureMediaSnapshot(ctx, proxy) {
+    const video = resolveActiveVideo(ctx);
+    const proxyUrl = readProxyCurrentUrl(proxy);
+    if (!video || typeof video !== "object") {
+      return {
+        proxyUrl,
+        videoWidth: null,
+        videoHeight: null,
+        videoTrackCount: null,
+        decodedFrames: null,
+        currentTime: null,
+        readyState: null,
+        paused: false,
+        error: null
+      };
+    }
+    let videoTrackCount = null;
+    try {
+      if (video.srcObject && typeof video.srcObject.getVideoTracks === "function") {
+        const vt = video.srcObject.getVideoTracks() || [];
+        videoTrackCount = vt.filter((t) => t && t.readyState !== "ended").length;
+      }
+    } catch {
+    }
+    let decodedFrames = null;
+    try {
+      const q = typeof video.getVideoPlaybackQuality === "function" ? video.getVideoPlaybackQuality() : null;
+      if (q && Number.isFinite(Number(q.totalVideoFrames))) {
+        decodedFrames = Number(q.totalVideoFrames);
+      } else if (Number.isFinite(Number(video.webkitDecodedFrameCount))) {
+        decodedFrames = Number(video.webkitDecodedFrameCount);
+      }
+    } catch {
+    }
+    const currentTime = Number(video.currentTime);
+    const readyState = Number(video.readyState);
+    return {
+      proxyUrl,
+      videoWidth: Number.isFinite(Number(video.videoWidth)) ? Number(video.videoWidth) : null,
+      videoHeight: Number.isFinite(Number(video.videoHeight)) ? Number(video.videoHeight) : null,
+      videoTrackCount,
+      decodedFrames,
+      currentTime: Number.isFinite(currentTime) ? currentTime : null,
+      readyState: Number.isFinite(readyState) ? readyState : null,
+      paused: Boolean(video.paused),
+      error: video.error || null
+    };
+  }
+  function verifySwitchEffect(ctx, proxy, beforeSnap, targetUrl, { timeoutMs = 1800, pollMs = 300, signal = null } = {}) {
+    const evaluate = () => verifyAudioOnlySwitch(beforeSnap, captureMediaSnapshot(ctx, proxy), targetUrl);
+    const immediate = evaluate();
+    if (immediate.verified || immediate.reason === "media-error") {
+      return Promise.resolve(immediate);
+    }
+    if (signal?.aborted || timeoutMs <= 0) {
+      return Promise.resolve(immediate);
+    }
+    const video = resolveActiveVideo(ctx);
+    return new Promise((resolve) => {
+      let settled = false;
+      let pollTimer = null;
+      let endTimer = null;
+      const cleanup = () => {
+        if (pollTimer !== null) clearInterval(pollTimer);
+        if (endTimer !== null) clearTimeout(endTimer);
+        signal?.removeEventListener?.("abort", onAbort);
+        if (video && typeof video.removeEventListener === "function") {
+          video.removeEventListener("loadedmetadata", onCheck);
+          video.removeEventListener("emptied", onCheck);
+          video.removeEventListener("playing", onCheck);
+          video.removeEventListener("error", onCheck);
+        }
+      };
+      const finish = (res) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(res);
+      };
+      const onAbort = () => finish({ verified: false, healthy: true, reason: "aborted", signals: [] });
+      const onCheck = () => {
+        const res = evaluate();
+        if (res.verified || res.reason === "media-error") {
+          finish(res);
+        }
+      };
+      signal?.addEventListener?.("abort", onAbort, { once: true });
+      if (video && typeof video.addEventListener === "function") {
+        video.addEventListener("loadedmetadata", onCheck);
+        video.addEventListener("emptied", onCheck);
+        video.addEventListener("playing", onCheck);
+        video.addEventListener("error", onCheck);
+      }
+      const stepMs = Math.max(20, Number(pollMs) || 300);
+      pollTimer = setInterval(onCheck, stepMs);
+      endTimer = setTimeout(() => finish(evaluate()), Math.max(stepMs, Number(timeoutMs) || 1800));
+    });
+  }
+  function sleepAbortable(ms, signal = null) {
+    if (signal?.aborted || ms <= 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        signal?.removeEventListener?.("abort", finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, ms);
+      signal?.addEventListener?.("abort", finish, { once: true });
+    });
+  }
+  function dispatchHoverEvent(el2, type) {
+    if (!isElement(el2) || typeof el2.dispatchEvent !== "function") return;
+    try {
+      if (type.startsWith("pointer") && typeof PointerEvent === "function") {
+        el2.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true }));
+      } else if (typeof MouseEvent === "function") {
+        el2.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true }));
+      } else if (typeof Event === "function") {
+        el2.dispatchEvent(new Event(type, { bubbles: true }));
+      }
+    } catch {
+    }
+  }
   function getCurrentQualityLabel() {
     if (typeof document === "undefined") return null;
     const el2 = document.querySelector('[data-e2e="quality"]');
@@ -5931,33 +6635,74 @@
       (el2) => isElement(el2) && el2.children.length === 0 && /原画|蓝光|超清|高清|标清|流畅/.test(el2.textContent || "") && !isLoginGated(el2)
     );
   }
-  function clickQualityOptionByLabel(targetLabel) {
-    if (!targetLabel) return false;
-    const options = getAvailableQualityOptions();
-    const match = options.find((el2) => (el2.textContent || "").trim() === targetLabel);
-    if (match) {
-      try {
-        match.click();
-        return true;
-      } catch {
-      }
+  async function expandQualitySelectorIfNeeded({ timeoutMs = 1500, pollMs = 100, signal = null } = {}) {
+    let options = getAvailableQualityOptions();
+    if (options.length > 0 || typeof document === "undefined" || signal?.aborted) {
+      return options;
     }
-    return false;
+    const qualityBtn = document.querySelector('[data-e2e="quality"]');
+    if (!isElement(qualityBtn)) return [];
+    const triggerTargets = [qualityBtn];
+    if (isElement(qualityBtn.parentElement)) triggerTargets.push(qualityBtn.parentElement);
+    for (const t of triggerTargets) {
+      dispatchHoverEvent(t, "pointerenter");
+      dispatchHoverEvent(t, "mouseenter");
+      dispatchHoverEvent(t, "mouseover");
+    }
+    const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 1500);
+    const step = Math.max(20, Number(pollMs) || 100);
+    while (Date.now() < deadline && !signal?.aborted) {
+      options = getAvailableQualityOptions();
+      if (options.length > 0) return options;
+      await sleepAbortable(step, signal);
+    }
+    return getAvailableQualityOptions();
   }
-  function switchQualityToLowest() {
-    const options = getAvailableQualityOptions();
-    if (!options.length) return null;
-    const current = getCurrentQualityLabel();
-    const lowest = options.find((el2) => /流畅/.test(el2.textContent || "")) || options.find((el2) => /标清/.test(el2.textContent || "")) || options[options.length - 1];
-    if (!lowest) return null;
-    const targetLabel = (lowest.textContent || "").trim();
-    if (targetLabel && targetLabel !== current) {
-      try {
-        lowest.click();
-      } catch {
-      }
+  async function switchQualityAndVerify(pickOptionFn, { expandTimeoutMs = 1500, verifyTimeoutMs = 900, pollMs = 100, signal = null } = {}) {
+    if (typeof document === "undefined" || signal?.aborted) return null;
+    const before = getCurrentQualityLabel();
+    const options = await expandQualitySelectorIfNeeded({
+      timeoutMs: expandTimeoutMs,
+      pollMs,
+      signal
+    });
+    if (!options.length || signal?.aborted) return null;
+    const chosen = pickOptionFn(options);
+    if (!chosen) return null;
+    const targetLabel = (chosen.textContent || "").trim();
+    if (!targetLabel) return null;
+    if (before && targetLabel === before) return targetLabel;
+    try {
+      chosen.click();
+    } catch {
+      return null;
     }
-    return targetLabel || null;
+    const deadline = Date.now() + Math.max(0, Number(verifyTimeoutMs) || 900);
+    const step = Math.max(20, Number(pollMs) || 100);
+    while (Date.now() < deadline && !signal?.aborted) {
+      const after = getCurrentQualityLabel();
+      if (after && after !== before) {
+        return after;
+      }
+      await sleepAbortable(step, signal);
+    }
+    const finalLabel = getCurrentQualityLabel();
+    if (finalLabel && finalLabel !== before) return finalLabel;
+    return null;
+  }
+  async function clickQualityOptionByLabel(targetLabel, opts = {}) {
+    if (!targetLabel) return false;
+    const changed = await switchQualityAndVerify(
+      (options) => options.find((el2) => (el2.textContent || "").trim() === targetLabel),
+      opts
+    );
+    return Boolean(changed);
+  }
+  async function switchQualityToLowest(opts = {}) {
+    return switchQualityAndVerify(
+      (options) => options.find((el2) => /流畅/.test(el2.textContent || "")) || options.find((el2) => /标清/.test(el2.textContent || "")) || options[options.length - 1],
+      opts
+    );
   }
   function readProxyCurrentUrl(proxy) {
     if (!proxy || typeof proxy !== "object") return null;
@@ -5976,6 +6721,7 @@
     return null;
   }
   function removeOverlayFromDom() {
+    overlayRefs = null;
     if (typeof document === "undefined") return;
     document.querySelectorAll(`#${OVERLAY_ID}`).forEach((el2) => {
       try {
@@ -5995,11 +6741,43 @@
       }
     });
   }
+  function buildOverlayViewModel() {
+    const isAo = runtimeState.mode === "ao";
+    const badgeText = isAo ? "\u771F\u7EAF\u97F3\u9891 ao" : "\u4F4E\u6E05\u9690\u753B\u9762\u964D\u7EA7";
+    const titleText = isAo ? "\u7EAF\u97F3\u9891\u542C\u64AD\u6A21\u5F0F \u2014 \u72EC\u7ACB ao \u7EAF\u97F3\u9891\u6D41" : "\u7701\u7535\u542C\u64AD\u6A21\u5F0F \u2014 \u4F4E\u6E05\u9690\u753B\u9762\u964D\u7EA7";
+    const infoParts = [];
+    if (runtimeState.anchorName) infoParts.push(`\u4E3B\u64AD\uFF1A${runtimeState.anchorName}`);
+    if (runtimeState.roomTitle) infoParts.push(runtimeState.roomTitle);
+    const fallbackNote = runtimeState.lastSwitchError ? "\u4EE3\u7406\u5207\u6D41\u672A\u517C\u5BB9\uFF0C\u5DF2\u81EA\u52A8\u56DE\u9000\u4E3A" : "";
+    const qualityPart = runtimeState.switchedQualityTo ? `\u5DF2\u5207\u81F3\u300C${runtimeState.switchedQualityTo}\u300D\u5E76\u9690\u85CF\u89C6\u9891\u753B\u9762` : "\u5DF2\u9690\u85CF\u89C6\u9891\u753B\u9762\uFF08\u5F53\u524D\u672A\u80FD\u81EA\u52A8\u964D\u753B\u8D28\uFF09";
+    const subText = isAo ? infoParts.length ? `${infoParts.join(" \xB7 ")}\uFF08\u5DF2\u9A8C\u8BC1\u901A\u8FC7 ${runtimeState.switchedMethod || "\u4EE3\u7406"} \u5207\u81F3 ao \u7EAF\u97F3\u9891\u6D41\uFF0C\u7701\u6D41\u7EA6 85%\u201390%\uFF09` : `\u5DF2\u9A8C\u8BC1\u901A\u8FC7 ${runtimeState.switchedMethod || "\u4EE3\u7406"} \u5207\u6362\u81F3\u7EAF\u97F3\u9891 ao \u6D41\uFF0C\u5927\u5E45\u964D\u4F4E\u5E26\u5BBD\u4E0E GPU \u5360\u7528` : infoParts.length ? `${infoParts.join(" \xB7 ")}\uFF08${fallbackNote}${qualityPart}\uFF0C\u97F3\u9891\u6301\u7EED\u64AD\u653E\uFF09` : `${fallbackNote}${qualityPart}\uFF0C\u97F3\u9891\u6301\u7EED\u64AD\u653E`;
+    const aoUrl = runtimeState.aoStream?.url || "";
+    const showCopyAo = !isAo && Boolean(aoUrl);
+    const sig = `${isAo ? "1" : "0"}|${badgeText}|${titleText}|${subText}|${showCopyAo ? aoUrl : ""}`;
+    return { isAo, badgeText, titleText, subText, showCopyAo, sig };
+  }
+  function patchOverlayNodes(refs, vm) {
+    if (!refs || refs.lastSig === vm.sig) return;
+    refs.badge.className = `dyex-ao-badge ${vm.isAo ? "is-ao" : "is-fallback"}`;
+    refs.badge.textContent = vm.badgeText;
+    refs.title.textContent = vm.titleText;
+    refs.sub.textContent = vm.subText;
+    refs.copyAoBtn.style.display = vm.showCopyAo ? "" : "none";
+    refs.lastSig = vm.sig;
+  }
   function ensureOverlayInDom(ctx = activeRoomCtx) {
     if (!runtimeState.active || typeof document === "undefined") return;
     const target = ctx || activeRoomCtx;
     const container = target?.player?.getPlayerContainer?.() || document.querySelector(".douyin-player");
     if (!isElement(container)) return;
+    const vm = buildOverlayViewModel();
+    if (overlayRefs && overlayRefs.overlay.isConnected && overlayRefs.container === container) {
+      if (!container.classList.contains(ACTIVE_CLASS)) {
+        container.classList.add(ACTIVE_CLASS);
+      }
+      patchOverlayNodes(overlayRefs, vm);
+      return;
+    }
     target?.styles?.applyStyle?.(document.head, STYLE_ID, AUDIO_LINE_CSS);
     container.classList.add(ACTIVE_CLASS);
     const computedPos = typeof window !== "undefined" && typeof window.getComputedStyle === "function" ? window.getComputedStyle(container).position : "";
@@ -6010,40 +6788,28 @@
       }
       container.style.position = "relative";
     }
-    let overlay = container.querySelector(`#${OVERLAY_ID}`);
-    if (!overlay) {
-      overlay = document.createElement("div");
-      overlay.id = OVERLAY_ID;
-      overlay.setAttribute("role", "region");
-      overlay.setAttribute("aria-label", "\u7EAF\u97F3\u9891\u542C\u64AD\u6A21\u5F0F");
-      container.appendChild(overlay);
+    const stale = container.querySelector(`#${OVERLAY_ID}`);
+    if (stale) {
+      try {
+        stale.remove();
+      } catch {
+      }
     }
-    const isAo = runtimeState.mode === "ao";
-    const badgeText = isAo ? "\u771F\u7EAF\u97F3\u9891 ao" : "\u4F4E\u6E05\u9690\u753B\u9762\u964D\u7EA7";
-    const titleText = isAo ? "\u7EAF\u97F3\u9891\u542C\u64AD\u6A21\u5F0F \u2014 \u72EC\u7ACB ao \u7EAF\u97F3\u9891\u6D41" : "\u7701\u7535\u542C\u64AD\u6A21\u5F0F \u2014 \u4F4E\u6E05\u9690\u753B\u9762\u964D\u7EA7";
-    const infoParts = [];
-    if (runtimeState.anchorName) infoParts.push(`\u4E3B\u64AD\uFF1A${runtimeState.anchorName}`);
-    if (runtimeState.roomTitle) infoParts.push(runtimeState.roomTitle);
-    const fallbackNote = runtimeState.lastSwitchError ? "\u4EE3\u7406\u5207\u6D41\u672A\u517C\u5BB9\uFF0C\u5DF2\u81EA\u52A8\u56DE\u9000\u4E3A" : "";
-    const subText = isAo ? infoParts.length ? `${infoParts.join(" \xB7 ")}\uFF08\u5DF2\u901A\u8FC7 ${runtimeState.switchedMethod || "\u4EE3\u7406"} \u5207\u81F3 ao \u7EAF\u97F3\u9891\u6D41\uFF0C\u7701\u6D41\u7EA6 85%\u201390%\uFF09` : `\u5DF2\u901A\u8FC7 ${runtimeState.switchedMethod || "\u4EE3\u7406"} \u5207\u6362\u81F3\u7EAF\u97F3\u9891 ao \u6D41\uFF0C\u5927\u5E45\u964D\u4F4E\u5E26\u5BBD\u4E0E GPU \u5360\u7528` : infoParts.length ? `${infoParts.join(" \xB7 ")}\uFF08${fallbackNote}${runtimeState.switchedQualityTo ? `\u5DF2\u5207\u81F3\u300C${runtimeState.switchedQualityTo}\u300D\u5E76` : "\u5DF2"}\u9690\u85CF\u89C6\u9891\u753B\u9762\uFF0C\u97F3\u9891\u6301\u7EED\u64AD\u653E\uFF09` : `${fallbackNote}${runtimeState.switchedQualityTo ? `\u5DF2\u5207\u6362\u81F3\u6700\u4F4E\u753B\u8D28\u300C${runtimeState.switchedQualityTo}\u300D\u5E76` : "\u5DF2"}\u9690\u85CF\u89C6\u9891\u753B\u9762\uFF0C\u97F3\u9891\u6301\u7EED\u64AD\u653E`;
-    overlay.replaceChildren();
+    const overlay = document.createElement("div");
+    overlay.id = OVERLAY_ID;
+    overlay.setAttribute("role", "region");
+    overlay.setAttribute("aria-label", "\u7EAF\u97F3\u9891\u542C\u64AD\u6A21\u5F0F");
     const card = document.createElement("div");
     card.className = "dyex-ao-card";
-    const eq = document.createElement("div");
-    eq.className = "dyex-ao-eq";
-    eq.setAttribute("aria-hidden", "true");
-    for (let i = 0; i < 5; i++) {
-      eq.appendChild(document.createElement("span"));
-    }
+    const icon = document.createElement("div");
+    icon.className = "dyex-ao-icon";
+    icon.setAttribute("aria-hidden", "true");
+    icon.innerHTML = STATIC_AUDIO_ICON_SVG;
     const badge = document.createElement("span");
-    badge.className = `dyex-ao-badge ${isAo ? "is-ao" : "is-fallback"}`;
-    badge.textContent = badgeText;
     const title = document.createElement("p");
     title.className = "dyex-ao-title";
-    title.textContent = titleText;
     const sub = document.createElement("p");
     sub.className = "dyex-ao-sub";
-    sub.textContent = subText;
     const actions = document.createElement("div");
     actions.className = "dyex-ao-actions";
     const exitBtn = document.createElement("button");
@@ -6053,28 +6819,40 @@
     exitBtn.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      disableAudioLine(target);
+      disableAudioLine(activeRoomCtx || target);
     });
     actions.appendChild(exitBtn);
-    if (!isAo && runtimeState.aoStream?.url) {
-      const copyAoBtn = document.createElement("button");
-      copyAoBtn.type = "button";
-      copyAoBtn.className = "dyex-ao-btn";
-      copyAoBtn.textContent = "\u590D\u5236 ao \u7EAF\u97F3\u9891\u6D41";
-      copyAoBtn.addEventListener("click", async (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        try {
-          await copyText(runtimeState.aoStream.url);
-          showToast(target, "\u5DF2\u590D\u5236\u7EAF\u97F3\u9891 ao \u6D41\u5730\u5740\uFF08\u53EF\u7528 PotPlayer \u6253\u5F00\uFF09", "success");
-        } catch {
-          showToast(target, "\u526A\u8D34\u677F\u5199\u5165\u5931\u8D25", "error");
-        }
-      });
-      actions.appendChild(copyAoBtn);
-    }
-    card.append(eq, badge, title, sub, actions);
+    const copyAoBtn = document.createElement("button");
+    copyAoBtn.type = "button";
+    copyAoBtn.className = "dyex-ao-btn";
+    copyAoBtn.textContent = "\u590D\u5236 ao \u7EAF\u97F3\u9891\u6D41";
+    copyAoBtn.addEventListener("click", async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const url = runtimeState.aoStream?.url;
+      if (!url) return;
+      try {
+        await copyText(url);
+        showToast(activeRoomCtx || target, "\u5DF2\u590D\u5236\u7EAF\u97F3\u9891 ao \u6D41\u5730\u5740\uFF08\u53EF\u7528 PotPlayer \u6253\u5F00\uFF09", "success");
+      } catch {
+        showToast(activeRoomCtx || target, "\u526A\u8D34\u677F\u5199\u5165\u5931\u8D25", "error");
+      }
+    });
+    actions.appendChild(copyAoBtn);
+    card.append(icon, badge, title, sub, actions);
     overlay.appendChild(card);
+    container.appendChild(overlay);
+    overlayRefs = {
+      overlay,
+      container,
+      badge,
+      title,
+      sub,
+      exitBtn,
+      copyAoBtn,
+      lastSig: ""
+    };
+    patchOverlayNodes(overlayRefs, vm);
   }
   async function enableAudioLine(triggerCtx = null) {
     if (busy) return false;
@@ -6082,6 +6860,9 @@
     if (!ctx) return false;
     if (runtimeState.active) return true;
     busy = true;
+    busyAction = "entering";
+    runtimeState.busy = true;
+    notifyState(ctx);
     try {
       const { bundle, aoStream, proxy, switchMethods } = probeCapabilities(ctx);
       const prevQuality = getCurrentQualityLabel();
@@ -6097,46 +6878,77 @@
       runtimeState.switchedQualityTo = null;
       const attemptedNames = [];
       let lastSwitchError = "";
+      const verifyTimeoutMs = ctx?.aoVerifyTimeoutMs ?? 1800;
+      const verifyPollMs = ctx?.aoVerifyPollMs ?? 300;
       if (aoStream?.url && switchMethods.length > 0) {
         for (const candidate of switchMethods) {
+          if (ctx.signal?.aborted) return false;
           attemptedNames.push(candidate.name);
+          const beforeSnap = captureMediaSnapshot(ctx, proxy);
           const attempt = await tryInvokeSwitchMethod(candidate, aoStream.url);
           if (attempt.ok) {
-            runtimeState.active = true;
-            runtimeState.mode = "ao";
-            runtimeState.switchedMethod = candidate.name;
-            runtimeState.switchVerified = true;
-            runtimeState.lastSwitchError = "";
-            runtimeState.reason = `\u5DF2\u901A\u8FC7 ${candidate.name} \u5207\u81F3\u7EAF\u97F3\u9891 ao (${aoStream.line}/${aoStream.protocol.toUpperCase()})`;
-            ensureOverlayInDom(ctx);
-            notifyState(ctx);
-            showToast(
-              triggerCtx || ctx,
-              `\u5DF2\u5F00\u542F\u7EAF\u97F3\u9891\u542C\u64AD\uFF08\u771F\u7EAF\u97F3\u9891 ao \xB7 ${candidate.name}\uFF0C\u7701\u6D41\u7EA6 85%\u201390%\uFF09`,
-              "success"
-            );
-            return true;
+            const check = await verifySwitchEffect(ctx, proxy, beforeSnap, aoStream.url, {
+              timeoutMs: verifyTimeoutMs,
+              pollMs: verifyPollMs,
+              signal: ctx.signal
+            });
+            if (check.verified) {
+              runtimeState.active = true;
+              runtimeState.mode = "ao";
+              runtimeState.switchedMethod = candidate.name;
+              runtimeState.switchVerified = true;
+              runtimeState.lastSwitchError = "";
+              runtimeState.reason = `\u5DF2\u9A8C\u8BC1\u901A\u8FC7 ${candidate.name} \u5207\u81F3\u7EAF\u97F3\u9891 ao (${aoStream.line}/${aoStream.protocol.toUpperCase()})`;
+              ensureOverlayInDom(ctx);
+              showToast(
+                triggerCtx || ctx,
+                `\u5DF2\u5F00\u542F\u7EAF\u97F3\u9891\u542C\u64AD\uFF08\u5DF2\u9A8C\u8BC1\u771F\u7EAF\u97F3\u9891 ao \xB7 ${candidate.name}\uFF0C\u7701\u6D41\u7EA6 85%\u201390%\uFF09`,
+                "success"
+              );
+              return true;
+            }
+            lastSwitchError = `${candidate.name}: ${check.reason}`;
+            if (!check.healthy) {
+              if (prevUrl) {
+                await tryInvokeSwitchMethod(candidate, prevUrl, 2e3);
+              } else if (proxy && typeof proxy.refresh === "function") {
+                try {
+                  proxy.refresh();
+                } catch {
+                }
+              }
+            }
+          } else {
+            lastSwitchError = `${candidate.name}: ${attempt.error}`;
           }
-          lastSwitchError = `${candidate.name}: ${attempt.error}`;
         }
       }
-      const lowestLabel = switchQualityToLowest();
+      if (ctx.signal?.aborted) return false;
+      const lowestLabel = await switchQualityToLowest({
+        expandTimeoutMs: ctx?.qualityExpandTimeoutMs ?? 1500,
+        verifyTimeoutMs: ctx?.qualityVerifyTimeoutMs ?? 900,
+        pollMs: ctx?.qualityPollMs ?? 100,
+        signal: ctx.signal
+      });
+      if (ctx.signal?.aborted) return false;
       runtimeState.active = true;
       runtimeState.mode = "fallback";
       runtimeState.switchVerified = false;
       runtimeState.lastSwitchError = lastSwitchError;
       runtimeState.switchedQualityTo = lowestLabel;
-      runtimeState.reason = !aoStream?.url ? "\u623F\u95F4\u6D41\u672A\u8FD4\u56DE ao \u6863\u4F4D\uFF0C\u5DF2\u964D\u7EA7\u4E3A\u4F4E\u6E05\u9690\u753B\u9762" : attemptedNames.length > 0 ? `\u4EE3\u7406\u5207\u6D41\u672A\u517C\u5BB9\uFF08${attemptedNames.join("/")}\uFF09\uFF0C\u5DF2\u81EA\u52A8\u964D\u7EA7\u4E3A\u4F4E\u6E05\u9690\u753B\u9762` : "\u64AD\u653E\u5668\u672A\u66B4\u9732\u5207\u6D41\u63A5\u53E3\uFF0C\u5DF2\u964D\u7EA7\u4E3A\u4F4E\u6E05\u9690\u753B\u9762";
+      runtimeState.reason = !aoStream?.url ? "\u623F\u95F4\u6D41\u672A\u8FD4\u56DE ao \u6863\u4F4D\uFF0C\u5DF2\u964D\u7EA7\u4E3A\u4F4E\u6E05\u9690\u753B\u9762" : attemptedNames.length > 0 ? `\u4EE3\u7406\u5207\u6D41\u672A\u9A8C\u8BC1\u751F\u6548\uFF08${attemptedNames.join("/")}\uFF09\uFF0C\u5DF2\u81EA\u52A8\u964D\u7EA7\u4E3A\u4F4E\u6E05\u9690\u753B\u9762` : "\u64AD\u653E\u5668\u672A\u66B4\u9732\u5207\u6D41\u63A5\u53E3\uFF0C\u5DF2\u964D\u7EA7\u4E3A\u4F4E\u6E05\u9690\u753B\u9762";
       ensureOverlayInDom(ctx);
-      notifyState(ctx);
       showToast(
         triggerCtx || ctx,
-        attemptedNames.length > 0 ? lowestLabel ? `\u4EE3\u7406\u5207\u6D41\u672A\u517C\u5BB9\uFF0C\u5DF2\u81EA\u52A8\u964D\u7EA7\u4E3A\u4F4E\u6E05\u300C${lowestLabel}\u300D\u9690\u753B\u9762\u542C\u64AD` : "\u4EE3\u7406\u5207\u6D41\u672A\u517C\u5BB9\uFF0C\u5DF2\u81EA\u52A8\u964D\u7EA7\u4E3A\u4F4E\u6E05\u9690\u753B\u9762\u542C\u64AD" : lowestLabel ? `\u5DF2\u5F00\u542F\u7701\u7535\u542C\u64AD\u6A21\u5F0F\uFF08\u4F4E\u6E05\u300C${lowestLabel}\u300D\u9690\u753B\u9762\u964D\u7EA7\uFF09` : "\u5DF2\u5F00\u542F\u7701\u7535\u542C\u64AD\u6A21\u5F0F\uFF08\u4F4E\u6E05\u9690\u753B\u9762\u964D\u7EA7\uFF09",
+        attemptedNames.length > 0 ? lowestLabel ? `\u4EE3\u7406\u5207\u6D41\u672A\u751F\u6548\uFF0C\u5DF2\u81EA\u52A8\u964D\u7EA7\u4E3A\u4F4E\u6E05\u300C${lowestLabel}\u300D\u9690\u753B\u9762\u542C\u64AD` : "\u4EE3\u7406\u5207\u6D41\u672A\u751F\u6548\uFF0C\u5DF2\u9690\u85CF\u89C6\u9891\u753B\u9762\u542C\u64AD\uFF08\u672A\u80FD\u81EA\u52A8\u964D\u753B\u8D28\uFF09" : lowestLabel ? `\u5DF2\u5F00\u542F\u7701\u7535\u542C\u64AD\u6A21\u5F0F\uFF08\u4F4E\u6E05\u300C${lowestLabel}\u300D\u9690\u753B\u9762\u964D\u7EA7\uFF09` : "\u5DF2\u5F00\u542F\u7701\u7535\u542C\u64AD\u6A21\u5F0F\uFF08\u5DF2\u9690\u85CF\u753B\u9762\uFF0C\u672A\u80FD\u81EA\u52A8\u964D\u753B\u8D28\uFF09",
         "success"
       );
       return true;
     } finally {
       busy = false;
+      busyAction = "";
+      runtimeState.busy = false;
+      notifyState(ctx);
     }
   }
   async function disableAudioLine(triggerCtx = null, { silent = false } = {}) {
@@ -6162,6 +6974,9 @@
       return true;
     }
     busy = true;
+    busyAction = "exiting";
+    runtimeState.busy = true;
+    notifyState(ctx);
     try {
       if (prevMode === "ao") {
         const proxy = ctx?.player?.getPlayerProxy?.() || null;
@@ -6173,7 +6988,12 @@
           restored = res.ok;
         }
         if (!restored && prevQuality) {
-          restored = clickQualityOptionByLabel(prevQuality);
+          restored = await clickQualityOptionByLabel(prevQuality, {
+            expandTimeoutMs: ctx?.qualityExpandTimeoutMs ?? 1500,
+            verifyTimeoutMs: ctx?.qualityVerifyTimeoutMs ?? 900,
+            pollMs: ctx?.qualityPollMs ?? 100,
+            signal: ctx?.signal
+          });
         }
         if (!restored && proxy && typeof proxy.refresh === "function") {
           try {
@@ -6184,13 +7004,20 @@
       } else if (prevMode === "fallback" && prevQuality) {
         const current = getCurrentQualityLabel();
         if (current !== prevQuality) {
-          clickQualityOptionByLabel(prevQuality);
+          await clickQualityOptionByLabel(prevQuality, {
+            expandTimeoutMs: ctx?.qualityExpandTimeoutMs ?? 1500,
+            verifyTimeoutMs: ctx?.qualityVerifyTimeoutMs ?? 900,
+            pollMs: ctx?.qualityPollMs ?? 100,
+            signal: ctx?.signal
+          });
         }
       }
     } finally {
       busy = false;
+      busyAction = "";
+      runtimeState.busy = false;
+      notifyState(ctx);
     }
-    notifyState(ctx);
     if (!silent) {
       showToast(
         triggerCtx || ctx,
@@ -6297,8 +7124,10 @@
           btnRow.className = "dyex-row-inline";
           const toggleBtn = document.createElement("button");
           toggleBtn.type = "button";
+          const isBusy = !!runtimeState.busy;
+          toggleBtn.disabled = isBusy;
           toggleBtn.className = isActive ? "dyex-btn dyex-btn-danger" : "dyex-btn dyex-btn-primary";
-          toggleBtn.textContent = isActive ? "\u9000\u51FA\u542C\u64AD\u6A21\u5F0F\uFF08\u6062\u590D\u753B\u8D28\uFF09" : "\u5F00\u542F\u7EAF\u97F3\u9891\u542C\u64AD";
+          toggleBtn.textContent = isBusy ? busyAction === "exiting" ? "\u6B63\u5728\u9000\u51FA..." : "\u63A2\u6D4B / \u5207\u6362\u4E2D..." : isActive ? "\u9000\u51FA\u542C\u64AD\u6A21\u5F0F\uFF08\u6062\u590D\u753B\u8D28\uFF09" : "\u5F00\u542F\u7EAF\u97F3\u9891\u542C\u64AD";
           toggleBtn.addEventListener("click", () => toggleAudioLine(ctx));
           btnRow.appendChild(toggleBtn);
           if (caps.aoStream?.url) {
@@ -6371,9 +7200,9 @@
         ctx.onCleanup(offEnter);
       }
       ctx.setInterval(() => {
-        if (runtimeState.active) {
-          ensureOverlayInDom(ctx);
-        }
+        if (!runtimeState.active) return;
+        if (overlayRefs && overlayRefs.overlay.isConnected) return;
+        ensureOverlayInDom(ctx);
       }, 1500);
       ctx.onCleanup(() => {
         removeOverlayFromDom();
@@ -6427,7 +7256,8 @@
       if (typeof location !== "undefined" && typeof location.reload === "function") {
         location.reload();
       }
-    } catch {
+    } catch (err) {
+      warnOncePerKey("blockP2P:reload", "failed to reload page", err);
     }
   }
   var module_default3 = defineModule({
@@ -6525,6 +7355,16 @@
   var RECORD_MIN_SECONDS = 10;
   var RECORD_MAX_SECONDS = 300;
   var RECORD_DEFAULT_SECONDS = 60;
+  var RECORD_MAX_BYTES_DEFAULT = 200 * 1024 * 1024;
+  var RECORD_AUDIO_BITRATE_DEFAULT = 128e3;
+  var RECORD_VIDEO_BITRATE_TIERS = Object.freeze({
+    sd720: 3e6,
+    hd1080: 5e6,
+    uhd: 8e6
+  });
+  var RECORD_FPS_MIN = 24;
+  var RECORD_FPS_MAX = 60;
+  var RECORD_FPS_DEFAULT = 30;
   var CAPTURE_FORMATS = Object.freeze({
     png: Object.freeze({
       format: "png",
@@ -6667,6 +7507,64 @@
     }
     return "";
   }
+  function computeRecordingOptions({
+    mimeType = "",
+    width = 0,
+    height = 0,
+    fps = RECORD_FPS_DEFAULT,
+    videoBitsPerSecond = null,
+    audioBitsPerSecond = null,
+    hasAudio = true
+  } = {}) {
+    const w = Math.max(0, Math.round(Number(width) || 0));
+    const h = Math.max(0, Math.round(Number(height) || 0));
+    let videoBps = Number(videoBitsPerSecond);
+    if (!Number.isFinite(videoBps) || videoBps <= 0) {
+      if (w <= 0 || h <= 0) {
+        videoBps = RECORD_VIDEO_BITRATE_TIERS.hd1080;
+      } else {
+        const shortSide = Math.min(w, h);
+        const longSide = Math.max(w, h);
+        if (shortSide <= 720 && longSide <= 1280) {
+          videoBps = RECORD_VIDEO_BITRATE_TIERS.sd720;
+        } else if (shortSide <= 1080 && longSide <= 1920) {
+          videoBps = RECORD_VIDEO_BITRATE_TIERS.hd1080;
+        } else {
+          videoBps = RECORD_VIDEO_BITRATE_TIERS.uhd;
+        }
+      }
+    } else {
+      videoBps = Math.round(videoBps);
+    }
+    const opts = {
+      videoBitsPerSecond: videoBps
+    };
+    if (typeof mimeType === "string" && mimeType.trim()) {
+      opts.mimeType = mimeType.trim();
+    }
+    if (hasAudio) {
+      const rawAudioBps = Number(audioBitsPerSecond);
+      opts.audioBitsPerSecond = Number.isFinite(rawAudioBps) && rawAudioBps > 0 ? Math.round(rawAudioBps) : RECORD_AUDIO_BITRATE_DEFAULT;
+    }
+    void fps;
+    return opts;
+  }
+  function resolveTargetRecordingFps(videoTrack = null, fallbackFps = RECORD_FPS_DEFAULT) {
+    let raw = NaN;
+    try {
+      raw = Number(videoTrack?.getSettings?.()?.frameRate);
+    } catch {
+      raw = NaN;
+    }
+    if (Number.isFinite(raw) && raw > 0) {
+      return Math.min(RECORD_FPS_MAX, Math.max(RECORD_FPS_MIN, Math.round(raw)));
+    }
+    const fb = Number(fallbackFps);
+    if (Number.isFinite(fb) && fb > 0) {
+      return Math.min(RECORD_FPS_MAX, Math.max(RECORD_FPS_MIN, Math.round(fb)));
+    }
+    return RECORD_FPS_DEFAULT;
+  }
   var SURFACE_MODE_LABELS = Object.freeze({
     mediastream: "WebCodecs \u5B9E\u65F6\u6D41 (MediaStream)",
     mse: "MSE \u89C6\u9891",
@@ -6737,20 +7635,21 @@
       ready: width > 0 && height > 0
     };
   }
-  function isPixelSampleBlank(rgbaData, { treatOpaqueBlackAsBlank = true } = {}) {
+  function classifyPixelSample(rgbaData) {
     if (!rgbaData || typeof rgbaData.length !== "number" || rgbaData.length < 4) {
-      return true;
+      return "transparent-blank";
     }
     const len = rgbaData.length - rgbaData.length % 4;
+    let hasOpaquePixel = false;
     for (let i = 0; i < len; i += 4) {
       const a = rgbaData[i + 3];
       if (a === 0) continue;
-      if (!treatOpaqueBlackAsBlank) return false;
+      hasOpaquePixel = true;
       if (rgbaData[i] > 2 || rgbaData[i + 1] > 2 || rgbaData[i + 2] > 2) {
-        return false;
+        return "content";
       }
     }
-    return true;
+    return hasOpaquePixel ? "opaque-black" : "transparent-blank";
   }
   function computeDisplayCaptureCropRect(elementRect, viewport, frameSize, { devicePixelRatio = 1 } = {}) {
     const frameW = Math.floor(Number(frameSize?.width) || 0);
@@ -6970,10 +7869,11 @@
     return candidate;
   }
   function createOffscreenVideoCanvasCapture(videoEl, {
-    fps = 30,
+    fps = RECORD_FPS_DEFAULT,
     createCanvas = null,
     setIntervalFn = setInterval,
-    clearIntervalFn = clearInterval
+    clearIntervalFn = clearInterval,
+    preferPushMode = null
   } = {}) {
     if (!videoEl || typeof videoEl !== "object") return null;
     const width = Math.max(0, Math.round(Number(videoEl.videoWidth) || Number(videoEl.width) || 0));
@@ -7004,36 +7904,83 @@
     } catch {
       return null;
     }
-    const safeFps = Number.isFinite(Number(fps)) && Number(fps) > 0 ? Number(fps) : 30;
+    const safeFps = Number.isFinite(Number(fps)) && Number(fps) > 0 ? Math.min(RECORD_FPS_MAX, Math.max(RECORD_FPS_MIN, Math.round(Number(fps)))) : RECORD_FPS_DEFAULT;
     const intervalMs = Math.max(16, Math.round(1e3 / safeFps));
+    const minFrameIntervalMs = Math.max(12, Math.floor(1e3 / safeFps) - 1);
+    const hasRvfc = typeof videoEl.requestVideoFrameCallback === "function";
+    const envHasRequestFrame = typeof CanvasCaptureMediaStreamTrack === "function" && typeof CanvasCaptureMediaStreamTrack.prototype?.requestFrame === "function";
+    const wantPushMode = hasRvfc && typeof canvas.captureStream === "function" && (preferPushMode === true || preferPushMode === null && envHasRequestFrame);
     let stream = null;
-    try {
-      stream = typeof canvas.captureStream === "function" ? canvas.captureStream(safeFps) : canvas.mozCaptureStream(safeFps);
-    } catch {
-      return null;
+    let pushTrack = null;
+    let tracks = [];
+    let videoTracks = [];
+    if (wantPushMode) {
+      try {
+        const candidateStream = canvas.captureStream(0);
+        const candidateTracks = extractStreamTracks(candidateStream);
+        const candidateVideos = candidateTracks.filter((t) => isLiveTrack(t) && t.kind === "video");
+        if (candidateVideos.length > 0 && typeof candidateVideos[0].requestFrame === "function") {
+          stream = candidateStream;
+          tracks = candidateTracks;
+          videoTracks = candidateVideos;
+          pushTrack = candidateVideos[0];
+          try {
+            pushTrack.requestFrame();
+          } catch {
+          }
+        } else {
+          stopOwnedTracksSafely(candidateTracks);
+        }
+      } catch {
+      }
     }
-    const tracks = extractStreamTracks(stream);
-    const videoTracks = tracks.filter((t) => isLiveTrack(t) && t.kind === "video");
-    if (videoTracks.length === 0) {
-      stopOwnedTracksSafely(tracks);
-      return null;
+    if (!stream) {
+      try {
+        stream = typeof canvas.captureStream === "function" ? canvas.captureStream(safeFps) : canvas.mozCaptureStream(safeFps);
+      } catch {
+        return null;
+      }
+      tracks = extractStreamTracks(stream);
+      videoTracks = tracks.filter((t) => isLiveTrack(t) && t.kind === "video");
+      if (videoTracks.length === 0) {
+        stopOwnedTracksSafely(tracks);
+        return null;
+      }
     }
     let stopped = false;
     let rvfcId = null;
     let intervalId = null;
+    let lastRvfcTs = null;
     const drawFrame = () => {
       if (stopped) return;
       try {
+        const nextW = Math.max(0, Math.round(Number(videoEl.videoWidth) || Number(videoEl.width) || 0));
+        const nextH = Math.max(0, Math.round(Number(videoEl.videoHeight) || Number(videoEl.height) || 0));
+        if (nextW > 0 && nextH > 0 && (nextW !== canvas.width || nextH !== canvas.height)) {
+          canvas.width = nextW;
+          canvas.height = nextH;
+        }
         ctx2d.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+        if (pushTrack && typeof pushTrack.requestFrame === "function") {
+          pushTrack.requestFrame();
+        }
       } catch {
       }
     };
     const scheduleRvfc = () => {
       if (stopped) return;
       try {
-        rvfcId = videoEl.requestVideoFrameCallback(() => {
+        rvfcId = videoEl.requestVideoFrameCallback((now) => {
           rvfcId = null;
           if (stopped) return;
+          const ts = Number(now);
+          if (Number.isFinite(ts)) {
+            if (lastRvfcTs !== null && ts - lastRvfcTs < minFrameIntervalMs) {
+              scheduleRvfc();
+              return;
+            }
+            lastRvfcTs = ts;
+          }
           drawFrame();
           scheduleRvfc();
         });
@@ -7044,7 +7991,7 @@
         }
       }
     };
-    if (typeof videoEl.requestVideoFrameCallback === "function") {
+    if (hasRvfc) {
       scheduleRvfc();
     } else {
       intervalId = setIntervalFn(drawFrame, intervalMs);
@@ -7072,6 +8019,8 @@
       stream,
       tracks,
       videoTracks,
+      pushMode: Boolean(pushTrack),
+      fps: safeFps,
       cleanup
     };
   }
@@ -7080,10 +8029,11 @@
     video = null,
     isCanvas = false,
     enhancedAudioTracks = [],
-    fps = 30,
+    fps = RECORD_FPS_DEFAULT,
     createCanvas = null,
     setIntervalFn = setInterval,
-    clearIntervalFn = clearInterval
+    clearIntervalFn = clearInterval,
+    preferPushMode = null
   } = {}) {
     const noop = () => {
     };
@@ -7148,11 +8098,13 @@
           cleanup: noop
         };
       }
+      const effectiveFps = resolveTargetRecordingFps(liveSrcVideo[0], fps);
       const fallback = createOffscreenVideoCanvasCapture(element, {
-        fps,
+        fps: effectiveFps,
         createCanvas,
         setIntervalFn,
-        clearIntervalFn
+        clearIntervalFn,
+        preferPushMode
       });
       if (fallback && fallback.videoTracks.length > 0) {
         const surfaceTracks = [...fallback.videoTracks, ...clonedAudioTracks, ...unclonedAudioTracks];
@@ -7169,6 +8121,8 @@
           ownedTracks: ownedTracks2,
           sourceVideoTrack: liveSrcVideo[0],
           protectedTracks,
+          fps: fallback.fps,
+          pushMode: fallback.pushMode,
           cleanup: fallback.cleanup
         };
       }
@@ -7278,7 +8232,7 @@
       audioSource = "surface";
     }
     const hasAudio = audioTracks.length > 0;
-    const warnNoAudio = isCanvas && !hasAudio;
+    const warnNoAudio = !hasAudio;
     return {
       ok: true,
       reason: null,
@@ -7390,17 +8344,24 @@
     const msg = String(err.message || "");
     return name === "SecurityError" || msg === "BLANK_WEBGL_FRAME" || /tainted|cross-origin|insecure|security/i.test(msg);
   }
-  function checkCanvasFrameNotBlank(sourceCanvas) {
+  function probeCanvasFrameKind(sourceCanvas) {
     const probe = document.createElement("canvas");
     probe.width = 16;
     probe.height = 16;
     const pCtx = probe.getContext("2d", { willReadFrequently: true });
-    if (!pCtx) return;
+    if (!pCtx) return "content";
     pCtx.drawImage(sourceCanvas, 0, 0, 16, 16);
     const imgData = pCtx.getImageData(0, 0, 16, 16);
-    if (isPixelSampleBlank(imgData.data, { treatOpaqueBlackAsBlank: true })) {
-      throw new Error("BLANK_WEBGL_FRAME");
-    }
+    return classifyPixelSample(imgData.data);
+  }
+  function waitOneAnimationFrame() {
+    return new Promise((resolve) => {
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => resolve());
+      } else {
+        setTimeout(resolve, 16);
+      }
+    });
   }
   function waitForOneVideoFrame(video) {
     return new Promise((resolve) => {
@@ -7576,37 +8537,44 @@
     let disposed = false;
     let capturing = false;
     let recSession = null;
+    let lastCaptureRestriction = null;
     let badgeEl = null;
     let badgeTimeEl = null;
     let badgeTagEl = null;
     let unsubFs = () => {
     };
-    const stateListeners3 = /* @__PURE__ */ new Set();
+    const stateListeners2 = /* @__PURE__ */ new Set();
     function getRecordingState() {
       if (!recSession) {
         return {
           recording: false,
           elapsedSeconds: 0,
           maxSeconds: clampRecordMaxSeconds(getSettingsFromCtx(ctx).recordMaxSeconds),
+          totalBytes: 0,
+          maxBytes: RECORD_MAX_BYTES_DEFAULT,
           mimeType: "",
           audioSource: "none",
           warnNoAudio: false,
-          webRid: getCurrentWebRid(ctx)
+          webRid: getCurrentWebRid(ctx),
+          lastCaptureRestriction
         };
       }
       return {
         recording: true,
         elapsedSeconds: recSession.elapsedSeconds,
         maxSeconds: recSession.maxSeconds,
+        totalBytes: recSession.totalBytes,
+        maxBytes: recSession.maxBytes,
         mimeType: recSession.mimeType,
         audioSource: recSession.audioSource,
         warnNoAudio: recSession.warnNoAudio,
-        webRid: recSession.webRid
+        webRid: recSession.webRid,
+        lastCaptureRestriction
       };
     }
-    function emitState2() {
+    function emitState() {
       const snap = getRecordingState();
-      stateListeners3.forEach((fn) => {
+      stateListeners2.forEach((fn) => {
         try {
           fn(snap);
         } catch {
@@ -7617,8 +8585,8 @@
     function subscribe(fn) {
       if (typeof fn !== "function") return () => {
       };
-      stateListeners3.add(fn);
-      return () => stateListeners3.delete(fn);
+      stateListeners2.add(fn);
+      return () => stateListeners2.delete(fn);
     }
     function getSurfaceDiagnostics() {
       const surface = ctx?.player?.getMediaSurface?.();
@@ -7660,13 +8628,29 @@
         try {
           c2d.drawImage(info.element, 0, 0, info.width, info.height);
           if (info.isCanvas) {
-            checkCanvasFrameNotBlank(offscreen);
+            const preserveBuf = settings.preserveDrawingBuffer !== false;
+            let frameKind = probeCanvasFrameKind(offscreen);
+            if (frameKind === "transparent-blank") {
+              throw new Error("BLANK_WEBGL_FRAME");
+            }
+            if (frameKind === "opaque-black" && !preserveBuf) {
+              await waitOneAnimationFrame();
+              c2d.drawImage(info.element, 0, 0, info.width, info.height);
+              frameKind = probeCanvasFrameKind(offscreen);
+              if (frameKind === "transparent-blank" || frameKind === "opaque-black") {
+                throw new Error("BLANK_WEBGL_FRAME");
+              }
+            }
           }
           const res = await exportCanvasAndDeliver(offscreen, {
             formatSpec,
             copyClipboard,
             webRid
           });
+          if (lastCaptureRestriction) {
+            lastCaptureRestriction = null;
+            emitState();
+          }
           const clipSuffix = copyClipboard ? res.copied ? "\uFF08\u5DF2\u590D\u5236\u526A\u8D34\u677F\uFF09" : "\uFF08\u526A\u8D34\u677F\u672A\u6388\u6743\uFF0C\u5DF2\u4E0B\u8F7D\u6587\u4EF6\uFF09" : "";
           notify(
             activeCtx,
@@ -7676,17 +8660,58 @@
           );
           return { ...res, fallback: false };
         } catch (err) {
-          if (isSecurityOrBlankError(err) || /toBlob returned null/i.test(String(err?.message || ""))) {
-            return await captureViaDisplayMedia(info.element, {
-              formatSpec,
-              copyClipboard,
-              webRid,
-              ctx: activeCtx
-            });
+          if (isSecurityOrBlankError(err)) {
+            const isBlank = String(err?.message || "") === "BLANK_WEBGL_FRAME";
+            const detailMsg = isBlank ? "WebGL \u753B\u5E03\u7F13\u51B2\u4E3A\u7A7A\uFF08\u5EFA\u8BAE\u5F00\u542F\u300C\u4FDD\u7559 WebGL \u7ED8\u56FE\u7F13\u51B2\u300D\u5E76\u5237\u65B0\uFF09\uFF0C\u6216\u5728\u9762\u677F\u70B9\u51FB\u300C\u6807\u7B7E\u9875\u6355\u83B7\u622A\u56FE\u300D\u624B\u52A8\u515C\u5E95" : "\u753B\u9762\u53D7\u8DE8\u57DF (CORS) \u4FDD\u62A4\u65E0\u6CD5\u76F4\u63A5\u6293\u5E27\uFF0C\u53EF\u5728\u300C\u622A\u56FE\u4E0E\u77ED\u89C6\u9891\u5F55\u5236\u300D\u9762\u677F\u70B9\u51FB\u300C\u6807\u7B7E\u9875\u6355\u83B7\u622A\u56FE\u300D\u624B\u52A8\u515C\u5E95";
+            lastCaptureRestriction = {
+              reason: isBlank ? "blank-webgl-frame" : "cors-tainted",
+              message: detailMsg,
+              at: Date.now()
+            };
+            emitState();
+            notify(activeCtx, detailMsg, "warn", 3800);
+            return {
+              ok: false,
+              reason: "capture-restricted",
+              detail: lastCaptureRestriction.reason,
+              canManualDisplayCapture: true
+            };
           }
           notify(activeCtx, `\u622A\u56FE\u5931\u8D25\uFF1A${err?.message || String(err)}`, "error", 3e3);
           return { ok: false, reason: "capture-error" };
         }
+      } finally {
+        capturing = false;
+      }
+    }
+    async function captureViaDisplayMediaManual(callerCtx = null) {
+      const activeCtx = callerCtx || ctx;
+      if (typeof document === "undefined") {
+        return { ok: false, reason: "no-document" };
+      }
+      if (capturing) {
+        notify(activeCtx, "\u6B63\u5728\u5904\u7406\u4E0A\u4E00\u5F20\u622A\u56FE\uFF0C\u8BF7\u7A0D\u5019...", "info", 1600);
+        return { ok: false, reason: "busy" };
+      }
+      const settings = getSettingsFromCtx(activeCtx);
+      const formatSpec = getCaptureFormatSpec(settings.captureFormat);
+      const copyClipboard = settings.captureCopyClipboard !== false;
+      const webRid = getCurrentWebRid(activeCtx);
+      const surface = activeCtx?.player?.getMediaSurface?.() || ctx?.player?.getMediaSurface?.();
+      const info = resolveSurfaceInfo(surface);
+      capturing = true;
+      try {
+        const res = await captureViaDisplayMedia(info.element || null, {
+          formatSpec,
+          copyClipboard,
+          webRid,
+          ctx: activeCtx
+        });
+        if (res?.ok && lastCaptureRestriction) {
+          lastCaptureRestriction = null;
+          emitState();
+        }
+        return res;
       } finally {
         capturing = false;
       }
@@ -7817,15 +8842,17 @@
         session.elapsedSeconds || Math.round((Date.now() - session.startedAt) / 1e3)
       );
       const chunks = session.chunks;
+      session.chunks = [];
       const mimeType = session.recorder?.mimeType || session.mimeType || "video/webm";
       const webRid = session.webRid;
       const maxSeconds = session.maxSeconds;
+      const maxBytes = session.maxBytes || RECORD_MAX_BYTES_DEFAULT;
       const activeCtx = session.ctx || ctx;
       cleanupSessionResources(session);
       if (recSession === session) {
         recSession = null;
         removeBadge();
-        emitState2();
+        emitState();
       }
       if (reason === "unload") {
         return;
@@ -7837,6 +8864,7 @@
         return;
       }
       const blob = new Blob(chunks, { type: mimeType });
+      chunks.length = 0;
       if (blob.size <= 0) {
         if (reason !== "error") {
           notify(activeCtx, "\u5F55\u5236\u6570\u636E\u4E3A\u7A7A\uFF0C\u672A\u751F\u6210\u89C6\u9891\u6587\u4EF6", "warn");
@@ -7846,7 +8874,14 @@
       const filename = buildCaptureFilename({ webRid, ext: "webm" });
       triggerBlobDownload(blob, filename);
       const sizeText = formatByteSize(blob.size);
-      if (reason === "max-duration") {
+      if (reason === "max-size") {
+        notify(
+          activeCtx,
+          `\u5DF2\u8FBE\u5230\u5355\u6B21\u5F55\u5236\u5185\u5B58\u4E0A\u9650\uFF08${formatByteSize(maxBytes)}\uFF09\uFF0C\u81EA\u52A8\u4FDD\u5B58\u89C6\u9891\uFF08${sizeText}\uFF09`,
+          "warn",
+          3400
+        );
+      } else if (reason === "max-duration") {
         notify(
           activeCtx,
           `\u5DF2\u8FBE\u5230\u6700\u957F\u5F55\u5236\u65F6\u957F\uFF08${maxSeconds}\u79D2\uFF09\uFF0C\u81EA\u52A8\u4FDD\u5B58\u89C6\u9891\uFF08${sizeText}\uFF09`,
@@ -7923,13 +8958,16 @@
       const videoEl = info.video || ctx?.player?.getVideo?.() || null;
       const enhancedStream = videoEl ? ctx?.player?.getEnhancedAudioStream?.(videoEl) : null;
       const enhancedAudioTracks = enhancedStream && typeof enhancedStream.getAudioTracks === "function" ? enhancedStream.getAudioTracks() : [];
+      const srcVideoTrack = !info.isCanvas && typeof videoEl?.srcObject?.getVideoTracks === "function" ? videoEl.srcObject.getVideoTracks().find((t) => t && t.readyState !== "ended") || null : null;
+      const targetFps = resolveTargetRecordingFps(srcVideoTrack, 30);
       const acquired = acquireSafeRecordingTracks({
         element: info.element,
         video: videoEl,
         isCanvas: info.isCanvas,
         enhancedAudioTracks,
-        fps: 30,
-        createCanvas: typeof activeCtx?.createCanvas === "function" ? activeCtx.createCanvas : null
+        fps: targetFps,
+        createCanvas: typeof activeCtx?.createCanvas === "function" ? activeCtx.createCanvas : null,
+        preferPushMode: activeCtx?.preferPushMode ?? null
       });
       if (!acquired.ok) {
         if (acquired.reason === "unsupported") {
@@ -7983,28 +9021,41 @@
         typeof MediaRecorder.isTypeSupported === "function" ? (m) => MediaRecorder.isTypeSupported(m) : null,
         { hasAudio: plan.hasAudio }
       );
+      const recorderOpts = computeRecordingOptions({
+        mimeType: preferredMime,
+        width: info.width,
+        height: info.height,
+        fps: acquired.fps || targetFps,
+        hasAudio: plan.hasAudio
+      });
       let recorder = null;
       try {
-        recorder = preferredMime ? new MediaRecorder(combinedStream, { mimeType: preferredMime }) : new MediaRecorder(combinedStream);
+        recorder = new MediaRecorder(combinedStream, recorderOpts);
       } catch {
         try {
-          recorder = new MediaRecorder(combinedStream);
-        } catch (err) {
+          recorder = preferredMime ? new MediaRecorder(combinedStream, { mimeType: preferredMime }) : new MediaRecorder(combinedStream);
+        } catch {
           try {
-            acquired.cleanup();
-          } catch {
+            recorder = new MediaRecorder(combinedStream);
+          } catch (err) {
+            try {
+              acquired.cleanup();
+            } catch {
+            }
+            stopOwnedTracksSafely(sessionOwnedTracks, acquired.protectedTracks, {
+              element: info.element,
+              video: videoEl,
+              enhancedAudioTracks
+            });
+            notify(activeCtx, `\u521D\u59CB\u5316 MediaRecorder \u5931\u8D25\uFF1A${err?.message || String(err)}`, "error", 3200);
+            return false;
           }
-          stopOwnedTracksSafely(sessionOwnedTracks, acquired.protectedTracks, {
-            element: info.element,
-            video: videoEl,
-            enhancedAudioTracks
-          });
-          notify(activeCtx, `\u521D\u59CB\u5316 MediaRecorder \u5931\u8D25\uFF1A${err?.message || String(err)}`, "error", 3200);
-          return false;
         }
       }
       const settings = getSettingsFromCtx(activeCtx);
       const maxSeconds = clampRecordMaxSeconds(settings.recordMaxSeconds);
+      const rawMaxBytes = Number(activeCtx?.recordMaxBytes);
+      const maxBytes = Number.isFinite(rawMaxBytes) && rawMaxBytes > 0 ? Math.round(rawMaxBytes) : RECORD_MAX_BYTES_DEFAULT;
       const webRid = getCurrentWebRid(activeCtx);
       const session = {
         ctx: activeCtx,
@@ -8017,6 +9068,8 @@
         acquireCleanup: acquired.cleanup,
         acquireStrategy: acquired.strategy,
         chunks: [],
+        totalBytes: 0,
+        maxBytes,
         startedAt: Date.now(),
         elapsedSeconds: 0,
         maxSeconds,
@@ -8035,6 +9088,10 @@
       recorder.ondataavailable = (e) => {
         if (e?.data && e.data.size > 0) {
           session.chunks.push(e.data);
+          session.totalBytes += e.data.size;
+          if (session.totalBytes >= session.maxBytes && !session.stopping) {
+            stopRecording({ reason: "max-size" });
+          }
         }
       };
       recorder.onerror = (e) => {
@@ -8081,7 +9138,7 @@
           Math.floor((Date.now() - session.startedAt) / 1e3)
         );
         mountOrUpdateBadge();
-        emitState2();
+        emitState();
         if (session.elapsedSeconds >= session.maxSeconds) {
           stopRecording({ reason: "max-duration" });
         }
@@ -8093,11 +9150,11 @@
         }
       }, maxSeconds * 1e3 + 250);
       mountOrUpdateBadge();
-      emitState2();
+      emitState();
       if (plan.warnNoAudio) {
         notify(
           activeCtx,
-          "\u5F53\u524D\u4E3A H.265 WASM \u753B\u5E03\u6E32\u67D3\uFF0C\u672A\u68C0\u6D4B\u5230\u97F3\u9891\u589E\u5F3A\u6D41\uFF0C\u672C\u6B21\u5F55\u5236\u5C06\u4EC5\u5305\u542B\u753B\u9762\uFF08\u65E0\u58F0\uFF09",
+          info.isCanvas ? "\u5F53\u524D\u4E3A H.265 WASM \u753B\u5E03\u6E32\u67D3\uFF0C\u672A\u68C0\u6D4B\u5230\u97F3\u9891\u589E\u5F3A\u6D41\uFF0C\u672C\u6B21\u5F55\u5236\u5C06\u4EC5\u5305\u542B\u753B\u9762\uFF08\u65E0\u58F0\uFF09" : "\u5F53\u524D\u76F4\u64AD\u6D41\u672A\u66B4\u9732\u72EC\u7ACB\u97F3\u9891\u8F68\uFF0C\u672C\u6B21\u5F55\u5236\u5C06\u4EC5\u5305\u542B\u753B\u9762\uFF08\u65E0\u58F0\uFF09",
           "warn",
           3800
         );
@@ -8194,10 +9251,11 @@
       if (typeof document !== "undefined" && document.head) {
         ctx?.styles?.removeStyle?.(document.head, STYLE_ID2);
       }
-      stateListeners3.clear();
+      stateListeners2.clear();
     }
     return {
       captureScreenshot,
+      captureViaDisplayMediaManual,
       startRecording,
       stopRecording,
       toggleRecording,
@@ -8240,6 +9298,18 @@
     const temp = createCaptureController(callerCtx);
     return temp.captureScreenshot(callerCtx).finally(() => temp.dispose());
   }
+  function triggerManualDisplayCapture(callerCtx) {
+    if (activeController2) {
+      return activeController2.captureViaDisplayMediaManual(callerCtx);
+    }
+    const route = callerCtx?.router?.getCurrentRoute?.() || callerCtx?.route;
+    if (!route?.isRoom) {
+      notify(callerCtx, "\u8BF7\u5148\u8FDB\u5165\u76F4\u64AD\u95F4\u540E\u518D\u4F7F\u7528\u6807\u7B7E\u9875\u6355\u83B7\u622A\u56FE", "info");
+      return Promise.resolve({ ok: false, reason: "not-in-room" });
+    }
+    const temp = createCaptureController(callerCtx);
+    return temp.captureViaDisplayMediaManual(callerCtx).finally(() => temp.dispose());
+  }
   function triggerToggleRecording(callerCtx) {
     if (activeController2) {
       return activeController2.toggleRecording(callerCtx);
@@ -8280,6 +9350,21 @@
     });
     actionRow.append(shotBtn, recBtn);
     container.appendChild(actionRow);
+    const fallbackRow = ui.el("div", { className: "dyex-row" });
+    const fallbackHint = ui.el("span", {
+      className: "dyex-desc",
+      text: "\u8DE8\u57DF/WebGL \u53D7\u9650\u65F6\u53EF\u624B\u52A8\u89E6\u53D1\u6807\u7B7E\u9875\u6355\u83B7\u622A\u56FE"
+    });
+    const displayCaptureBtn = ui.createButton({
+      label: "\u{1F5A5} \u6807\u7B7E\u9875\u6355\u83B7\u622A\u56FE",
+      size: "sm",
+      variant: "ghost",
+      disabled: !inRoom,
+      title: "\u624B\u52A8\u8C03\u7528\u6D4F\u89C8\u5668\u6807\u7B7E\u9875\u6355\u83B7\u6309\u753B\u9762\u533A\u57DF\u88C1\u526A 1 \u5E27",
+      onClick: () => triggerManualDisplayCapture(ctx)
+    });
+    fallbackRow.append(fallbackHint, displayCaptureBtn);
+    container.appendChild(fallbackRow);
     const statusRow = ui.el("div", { className: "dyex-row" });
     const surfaceText = ui.el("span", { className: "dyex-desc", text: "\u68C0\u6D4B\u76F4\u64AD\u753B\u9762\u4E2D..." });
     const statusBadge = ui.el("span", { className: "dyex-badge", text: inRoom ? "\u5C31\u7EEA" : "\u975E\u623F\u95F4\u9875" });
@@ -8300,6 +9385,13 @@
         recBtn.textContent = "\u23FA \u5F00\u59CB\u5F55\u5236";
         recBtn.className = "dyex-btn";
         statusBadge.textContent = inRoom ? "\u5C31\u7EEA" : "\u975E\u623F\u95F4\u9875";
+      }
+      if (recState.lastCaptureRestriction) {
+        fallbackHint.textContent = "\u4E0A\u6B21\u76F4\u63A5\u6293\u5E27\u53D7\u9650\uFF0C\u53EF\u70B9\u51FB\u53F3\u4FA7\u6309\u94AE\u624B\u52A8\u6807\u7B7E\u9875\u6355\u83B7";
+        displayCaptureBtn.className = "dyex-btn dyex-btn-sm dyex-btn-primary";
+      } else {
+        fallbackHint.textContent = "\u8DE8\u57DF/WebGL \u53D7\u9650\u65F6\u53EF\u624B\u52A8\u89E6\u53D1\u6807\u7B7E\u9875\u6355\u83B7\u622A\u56FE";
+        displayCaptureBtn.className = "dyex-btn dyex-btn-sm dyex-btn-ghost";
       }
       if (!inRoom) {
         surfaceText.textContent = "\u8FDB\u5165\u76F4\u64AD\u95F4\u540E\u5373\u53EF\u4F7F\u7528\u622A\u56FE\u4E0E\u77ED\u89C6\u9891\u5F55\u5236";
@@ -8362,7 +9454,7 @@
     );
     container.appendChild(
       ui.createHint(
-        "WebM \u77ED\u89C6\u9891\u4F7F\u7528\u539F\u751F MediaRecorder \u5F55\u5236\uFF0C\u5207\u623F\u6216\u5173\u95ED\u9875\u9762\u524D\u4F1A\u81EA\u52A8\u505C\u6B62\u5E76\u4FDD\u5B58\u5DF2\u5B8C\u6210\u7247\u6BB5\uFF1B\u5982\u9047\u8DE8\u57DF\u6216 WebGL \u7A7A\u5E27\u5C06\u81EA\u52A8\u5207\u6362\u6807\u7B7E\u9875\u6355\u83B7\u515C\u5E95\u3002"
+        "WebM \u77ED\u89C6\u9891\u4F7F\u7528\u539F\u751F MediaRecorder \u5F55\u5236\uFF0C\u5185\u7F6E\u81EA\u9002\u5E94\u7801\u7387\u4E0A\u9650\u4E0E 200 MB \u5355\u6B21\u5185\u5B58\u4FDD\u62A4\uFF0C\u5207\u623F\u6216\u5173\u95ED\u9875\u9762\u524D\u4F1A\u81EA\u52A8\u505C\u6B62\u4FDD\u5B58\uFF1B\u5982\u9047\u8DE8\u57DF\u6216 WebGL \u7A7A\u5E27\u4E0D\u4F1A\u81EA\u52A8\u5F39\u7A97\uFF0C\u53EF\u624B\u52A8\u70B9\u51FB\u4E0A\u65B9\u300C\u6807\u7B7E\u9875\u6355\u83B7\u622A\u56FE\u300D\u515C\u5E95\u3002"
       )
     );
   }
@@ -8583,6 +9675,15 @@
     const resultListeners = /* @__PURE__ */ new Set();
     let historyRecorder = null;
     let seq = 0;
+    let sendQueueTail = Promise.resolve();
+    function enqueueSend(task) {
+      const next = sendQueueTail.then(task, task);
+      sendQueueTail = next.then(
+        () => void 0,
+        () => void 0
+      );
+      return next;
+    }
     let manualBucket = rateLimiter || createTokenBucket({ capacity: 6, refillIntervalMs: 600, minGapMs: 0, now });
     let autoBucket = autoRateLimiter || createTokenBucket({
       capacity: 3,
@@ -8700,103 +9801,106 @@
       }
       const isAuto = isAutomatedSource(automated, source);
       const shouldRespectDraft = respectDraft !== void 0 ? !!respectDraft : isAuto;
-      const d = resolveDoc3();
-      if (shouldRespectDraft && isInputFocusedOrHasDraft(d)) {
-        const res2 = { ok: false, text: initialText, tier: null, reason: "draft_active", source };
-        notifyResult(res2);
-        return res2;
-      }
-      const effectiveAllowExpand = isAuto ? false : !!allowExpand;
-      const collapsed = isChatCollapsed(d);
-      if (isAuto && collapsed && !effectiveAllowExpand) {
-        const res2 = { ok: false, text: initialText, tier: null, reason: "chat_collapsed", source };
-        notifyResult(res2);
-        return res2;
-      }
-      let text = initialText;
-      if (!bypassHooks) {
-        const hookCtx = {
-          source,
-          record: !!record,
-          allowExpand: effectiveAllowExpand,
-          automated: isAuto,
-          meta
-        };
-        for (const hook of getSortedHooks()) {
-          try {
-            const out = await hook.fn(text, hookCtx);
-            if (typeof out === "string") {
-              text = out.trim();
-            } else if (out && typeof out === "object") {
-              if (out.cancel) {
-                const res2 = {
-                  ok: false,
-                  text,
-                  tier: null,
-                  reason: out.reason || "cancelled",
-                  source
-                };
-                notifyResult(res2);
-                return res2;
+      return enqueueSend(async () => {
+        const d = resolveDoc3();
+        if (shouldRespectDraft && isInputFocusedOrHasDraft(d)) {
+          const res2 = { ok: false, text: initialText, tier: null, reason: "draft_active", source };
+          notifyResult(res2);
+          return res2;
+        }
+        const effectiveAllowExpand = isAuto ? false : !!allowExpand;
+        const collapsed = isChatCollapsed(d);
+        if (isAuto && collapsed && !effectiveAllowExpand) {
+          const res2 = { ok: false, text: initialText, tier: null, reason: "chat_collapsed", source };
+          notifyResult(res2);
+          return res2;
+        }
+        let text = initialText;
+        if (!bypassHooks) {
+          const hookCtx = {
+            source,
+            record: !!record,
+            allowExpand: effectiveAllowExpand,
+            automated: isAuto,
+            meta
+          };
+          for (const hook of getSortedHooks()) {
+            try {
+              const out = await hook.fn(text, hookCtx);
+              if (typeof out === "string") {
+                text = out.trim();
+              } else if (out && typeof out === "object") {
+                if (out.cancel) {
+                  const res2 = {
+                    ok: false,
+                    text,
+                    tier: null,
+                    reason: out.reason || "cancelled",
+                    source
+                  };
+                  notifyResult(res2);
+                  return res2;
+                }
+                if (typeof out.text === "string") {
+                  text = out.text.trim();
+                }
               }
-              if (typeof out.text === "string") {
-                text = out.text.trim();
-              }
+            } catch {
             }
-          } catch {
           }
         }
-      }
-      if (!text) {
-        const res2 = { ok: false, text: "", tier: null, reason: "empty_after_hooks", source };
-        notifyResult(res2);
-        return res2;
-      }
-      if (respectRateLimit) {
-        const { bucket, gapMs } = resolveRateLimit(isAuto, source, minGapMs);
-        if (!bucket.tryConsume(gapMs)) {
+        if (!text) {
+          const res2 = { ok: false, text: "", tier: null, reason: "empty_after_hooks", source };
+          notifyResult(res2);
+          return res2;
+        }
+        const rateLimitInfo = respectRateLimit ? resolveRateLimit(isAuto, source, minGapMs) : null;
+        if (rateLimitInfo && !rateLimitInfo.bucket.canConsume(rateLimitInfo.gapMs)) {
           const res2 = { ok: false, text, tier: null, reason: "rate_limited", source };
           notifyResult(res2);
           return res2;
         }
-      }
-      const activeTiers = getSortedTiers();
-      if (!activeTiers.length) {
-        const res2 = { ok: false, text, tier: null, reason: "no_tier", source };
-        notifyResult(res2);
-        return res2;
-      }
-      const sendCtx = {
-        text,
-        originalText: initialText,
-        record: !!record,
-        source,
-        allowExpand: effectiveAllowExpand,
-        automated: isAuto,
-        collapsed,
-        doc: d,
-        meta
-      };
-      for (const tier of activeTiers) {
-        try {
-          const ok = await tier.fn(text, sendCtx);
-          if (ok) {
-            if (record && typeof historyRecorder === "function") {
-              try {
-                historyRecorder(text, sendCtx);
-              } catch {
-              }
-            }
-            const res2 = { ok: true, text, tier: tier.name, reason: null, source };
-            notifyResult(res2);
-            return res2;
-          }
-        } catch {
+        const activeTiers = getSortedTiers();
+        if (!activeTiers.length) {
+          const res2 = { ok: false, text, tier: null, reason: "no_tier", source };
+          notifyResult(res2);
+          return res2;
         }
-      }
-      const res = { ok: false, text, tier: null, reason: "all_tiers_failed", source };
-      notifyResult(res);
-      return res;
+        const sendCtx = {
+          text,
+          originalText: initialText,
+          record: !!record,
+          source,
+          allowExpand: effectiveAllowExpand,
+          automated: isAuto,
+          collapsed,
+          doc: d,
+          meta
+        };
+        for (const tier of activeTiers) {
+          try {
+            const ok = await tier.fn(text, sendCtx);
+            if (ok) {
+              if (rateLimitInfo) {
+                rateLimitInfo.bucket.tryConsume(rateLimitInfo.gapMs);
+              }
+              if (record && typeof historyRecorder === "function") {
+                try {
+                  historyRecorder(text, sendCtx);
+                } catch {
+                }
+              }
+              const res2 = { ok: true, text, tier: tier.name, reason: null, source };
+              notifyResult(res2);
+              return res2;
+            }
+          } catch {
+          }
+        }
+        const res = { ok: false, text, tier: null, reason: "all_tiers_failed", source };
+        notifyResult(res);
+        return res;
+      });
     }
     async function sendChat(text, opts = {}) {
       const res = await sendChatDetailed(text, opts);
@@ -8822,7 +9926,7 @@
 
   // src/packages/Chat/historyStore.js
   var HISTORY_CAPACITY_MIN = 10;
-  var HISTORY_CAPACITY_MAX = 200;
+  var HISTORY_CAPACITY_MAX2 = 200;
   var selfSendAt = 0;
   function resolveStorage(storeOrCtx) {
     if (!storeOrCtx) return storage;
@@ -8841,8 +9945,8 @@
   function getHistoryLimit(storeOrCtx) {
     const store = resolveStorage(storeOrCtx);
     const raw = Number(store.getSettings?.().chatHistoryMax);
-    if (!Number.isFinite(raw) || raw <= 0) return HISTORY_CAPACITY_MAX;
-    return Math.min(HISTORY_CAPACITY_MAX, Math.max(HISTORY_CAPACITY_MIN, Math.round(raw)));
+    if (!Number.isFinite(raw) || raw <= 0) return HISTORY_CAPACITY_MAX2;
+    return Math.min(HISTORY_CAPACITY_MAX2, Math.max(HISTORY_CAPACITY_MIN, Math.round(raw)));
   }
   function getChatHistory(storeOrCtx) {
     const store = resolveStorage(storeOrCtx);
@@ -9002,7 +10106,37 @@
   function placeCaretAtEnd(el2, doc) {
     selectEditorContents(el2, doc, { collapseToEnd: true });
   }
-  function focusEditor(el2, doc) {
+  function isByteDanceEditorKit(editor) {
+    if (!editor) return false;
+    const isExplicitSlate = typeof editor.getAttribute === "function" && editor.getAttribute("data-slate-editor") === "true";
+    if (isExplicitSlate) return false;
+    if (editor.classList?.contains?.("editor-kit-container")) return true;
+    if (typeof editor.matches === "function") {
+      try {
+        if (editor.matches(".editor-kit-container")) return true;
+      } catch {
+      }
+    }
+    if (typeof editor.querySelector === "function") {
+      try {
+        if (editor.querySelector('.ace-line, [data-string="true"][data-leaf="true"]')) {
+          return true;
+        }
+      } catch {
+      }
+    }
+    return false;
+  }
+  function hasEditorContent(el2) {
+    if (!el2) return false;
+    if (getEditorText(el2).length > 0) return true;
+    try {
+      return typeof el2.querySelector === "function" && !!el2.querySelector("img");
+    } catch {
+      return false;
+    }
+  }
+  function focusEditor(el2, doc, { editorKit = isByteDanceEditorKit(el2) } = {}) {
     if (!el2 || !doc) return false;
     const active = doc.activeElement;
     if (active && active !== el2 && !(typeof el2.contains === "function" && el2.contains(active))) {
@@ -9027,7 +10161,7 @@
       }
     }
     if (!editorFocused(el2, doc)) {
-      selectEditorContents(el2, doc, { collapseToEnd: true });
+      if (!editorKit) selectEditorContents(el2, doc, { collapseToEnd: true });
       try {
         el2.focus();
       } catch {
@@ -9077,7 +10211,8 @@
     const doc = target.ownerDocument || getDoc(overrideDoc);
     if (!doc) return false;
     const value = text == null ? "" : String(text);
-    if (!focusEditor(target, doc)) {
+    const editorKit = isByteDanceEditorKit(target);
+    if (!focusEditor(target, doc, { editorKit })) {
       clearPageSelection(target, doc);
       return false;
     }
@@ -9087,16 +10222,19 @@
     const hasExec = typeof doc.execCommand === "function";
     const tryExecReplace = (useExplicitSelectAll) => {
       if (!hasExec) return false;
-      if (!focusEditor(target, doc)) return false;
+      if (!focusEditor(target, doc, { editorKit })) return false;
       if (useExplicitSelectAll) {
         try {
           doc.execCommand("selectAll", false);
         } catch {
         }
-        if (value && getEditorText(target)) {
+        if (hasEditorContent(target)) {
           try {
             doc.execCommand("delete", false);
           } catch {
+          }
+          if (editorKit && value && hasEditorContent(target)) {
+            return false;
           }
         }
       } else {
@@ -9104,7 +10242,9 @@
       }
       try {
         if (!value) {
-          doc.execCommand("delete", false);
+          if (!useExplicitSelectAll || hasEditorContent(target)) {
+            doc.execCommand("delete", false);
+          }
           return matchesEditorText(target, "");
         }
         const cmdOk = doc.execCommand("insertText", false, value);
@@ -9113,17 +10253,35 @@
         return false;
       }
     };
-    let ok = tryExecReplace(false);
-    if (!ok) ok = tryExecReplace(true);
-    if (!ok && focusEditor(target, doc)) {
-      ok = dispatchInputFallback(target, value, doc);
+    let ok = false;
+    if (editorKit) {
+      ok = tryExecReplace(true);
+    } else {
+      ok = tryExecReplace(false);
+      if (!ok) ok = tryExecReplace(true);
+      if (!ok && focusEditor(target, doc, { editorKit })) {
+        ok = dispatchInputFallback(target, value, doc);
+      }
     }
     if (ok) {
-      if (value) placeCaretAtEnd(target, doc);
+      if (value && !editorKit) placeCaretAtEnd(target, doc);
       return true;
     }
     clearPageSelection(target, doc);
     return false;
+  }
+  function tryClearEditorKit(el2, doc) {
+    const target = resolveEditableTarget(el2);
+    if (!target || !doc || typeof doc.execCommand !== "function") return false;
+    if (!hasEditorContent(target)) return true;
+    if (!focusEditor(target, doc, { editorKit: true })) return false;
+    try {
+      doc.execCommand("selectAll", false);
+      doc.execCommand("delete", false);
+    } catch {
+      return false;
+    }
+    return !hasEditorContent(target);
   }
   async function setEditorTextWithRetry(el2, text, { doc = getDoc(), signal = null } = {}) {
     if (setEditorText(el2, text, doc)) return true;
@@ -9131,11 +10289,27 @@
     await Promise.resolve();
     if (signal?.aborted) return false;
     const latest1 = el2?.isConnected ? el2 : findChatInput(doc);
-    if (isChatInputReady(latest1) && setEditorText(latest1, text, doc)) return true;
+    if (isChatInputReady(latest1)) {
+      const resolvedDoc = latest1.ownerDocument || doc;
+      if (isByteDanceEditorKit(latest1) && text && hasEditorContent(latest1)) {
+        tryClearEditorKit(latest1, resolvedDoc);
+        await Promise.resolve();
+        if (signal?.aborted) return false;
+      }
+      if (setEditorText(latest1, text, doc)) return true;
+    }
     await sleep(16, signal);
     if (signal?.aborted) return false;
     const latest2 = el2?.isConnected ? el2 : findChatInput(doc);
-    if (isChatInputReady(latest2) && setEditorText(latest2, text, doc)) return true;
+    if (isChatInputReady(latest2)) {
+      const resolvedDoc = latest2.ownerDocument || doc;
+      if (isByteDanceEditorKit(latest2) && text && hasEditorContent(latest2)) {
+        tryClearEditorKit(latest2, resolvedDoc);
+        await sleep(16, signal);
+        if (signal?.aborted) return false;
+      }
+      if (setEditorText(latest2, text, doc)) return true;
+    }
     return false;
   }
   function isChatPanelFolded(doc = getDoc()) {
@@ -9337,8 +10511,540 @@
     return dispose;
   }
 
-  // src/packages/Chat/Shield.css
-  var Shield_default = "/* \u804A\u5929\u6761\u76EE\u7684\u60AC\u505C\u6309\u94AE\uFF08Light DOM\uFF0C\u4EC5\u5728 legacy-chat-hover-btns \u6FC0\u6D3B\u65F6\u6CE8\u5165 document.head\uFF09\uFF1A\n   \u7EDD\u5BF9\u5B9A\u4F4D\uFF0C\u4E0D\u53C2\u4E0E\u6761\u76EE\u6392\u7248\u3002\n   \u82E5\u6309\u884C\u5185\u5143\u7D20\u63D2\u5165\uFF0C\u6BCF\u6761\u6D88\u606F\u4F1A\u88AB\u6491\u9AD8\u4E00\u884C\uFF08\u5B9E\u6D4B\u5355\u884C\u6761\u76EE 34px \u2192 56px\uFF09\uFF0C\n   \u811A\u672C\u9010\u6761\u6CE8\u5165\u65F6\u5217\u8868\u5185\u5BB9\u4F1A\u6301\u7EED\u8DF3\u52A8\uFF0C\u53EF\u89C6\u6761\u6570\u4E5F\u51E0\u4E4E\u5C11\u4E00\u534A\u3002 */\n.webcast-chatroom___item {\n  position: relative;\n}\n\n.dyex-plus1,\n.dyex-fav {\n  position: absolute;\n  top: 50%;\n  transform: translateY(-50%);\n  margin: 0;\n  padding: 0 6px;\n  border-radius: 8px;\n  font-size: 12px;\n  line-height: 18px;\n  white-space: nowrap;\n  background: #fff;\n  border: 1px solid #fe2c55;\n  color: #fe2c55;\n  cursor: pointer;\n  opacity: 0;\n  transition: opacity .15s;\n  user-select: none;\n}\n\n.dyex-plus1 {\n  right: 48px;\n}\n\n.dyex-fav {\n  right: 4px;\n  border-color: #f5a623;\n  color: #f5a623;\n}\n\n.webcast-chatroom___item:hover .dyex-plus1,\n.webcast-chatroom___item:hover .dyex-fav {\n  opacity: 1;\n}\n";
+  // src/core/styles.js
+  var styles_exports = {};
+  __export(styles_exports, {
+    applyStyle: () => applyStyle,
+    removeStyle: () => removeStyle
+  });
+  var adoptedStore = /* @__PURE__ */ new WeakMap();
+  function resolveTarget(target) {
+    if (target) return target;
+    if (typeof document !== "undefined" && document.head) return document.head;
+    return null;
+  }
+  function getSheetOwner(target) {
+    if (!target) return null;
+    if ("adoptedStyleSheets" in target) return target;
+    if (target.ownerDocument && "adoptedStyleSheets" in target.ownerDocument) {
+      return target.ownerDocument;
+    }
+    return null;
+  }
+  function getStyleContainer(target) {
+    if (!target) return null;
+    if (target.nodeType === 9) return target.head || target.documentElement || null;
+    return target;
+  }
+  function canUseAdoptedStyleSheets(owner) {
+    if (!owner || !("adoptedStyleSheets" in owner)) return false;
+    const Ctor = owner.defaultView?.CSSStyleSheet || owner.ownerDocument?.defaultView?.CSSStyleSheet || (typeof CSSStyleSheet !== "undefined" ? CSSStyleSheet : null);
+    if (typeof Ctor !== "function") return false;
+    return typeof Ctor.prototype?.replaceSync === "function";
+  }
+  function getCssStyleSheetCtor(owner) {
+    return owner?.defaultView?.CSSStyleSheet || owner?.ownerDocument?.defaultView?.CSSStyleSheet || CSSStyleSheet;
+  }
+  function findFallbackStyleEl(container, id) {
+    if (!container) return null;
+    if (typeof container.querySelector === "function") {
+      const byAttr = container.querySelector(`style[data-dyex-style-id="${id}"]`);
+      if (byAttr) return byAttr;
+    }
+    if (typeof container.getElementById === "function") {
+      const byId = container.getElementById(id);
+      if (byId && byId.tagName?.toLowerCase() === "style") return byId;
+    } else if (container.ownerDocument && typeof container.ownerDocument.getElementById === "function") {
+      const byId = container.ownerDocument.getElementById(id);
+      if (byId && byId.parentNode === container) return byId;
+    }
+    return null;
+  }
+  function applyStyle(target, id, cssText) {
+    const resolved = resolveTarget(target);
+    if (!resolved || !id) return null;
+    const text = cssText == null ? "" : String(cssText);
+    if (!text) {
+      removeStyle(resolved, id);
+      return null;
+    }
+    const owner = getSheetOwner(resolved);
+    if (canUseAdoptedStyleSheets(owner)) {
+      try {
+        let map = adoptedStore.get(owner);
+        if (!map) {
+          map = /* @__PURE__ */ new Map();
+          adoptedStore.set(owner, map);
+        }
+        let sheet = map.get(id);
+        if (!sheet) {
+          const Ctor = getCssStyleSheetCtor(owner);
+          sheet = new Ctor();
+          map.set(id, sheet);
+        }
+        sheet.replaceSync(text);
+        const currentSheets = Array.isArray(owner.adoptedStyleSheets) ? owner.adoptedStyleSheets : Array.from(owner.adoptedStyleSheets || []);
+        if (!currentSheets.includes(sheet)) {
+          owner.adoptedStyleSheets = [...currentSheets, sheet];
+        }
+        return { mode: "adopted", sheet };
+      } catch {
+      }
+    }
+    const container = getStyleContainer(resolved);
+    if (!container) return null;
+    const doc = container.ownerDocument || (resolved.nodeType === 9 ? resolved : document);
+    if (!doc || typeof doc.createElement !== "function") return null;
+    let el2 = findFallbackStyleEl(container, id);
+    if (!el2) {
+      el2 = doc.createElement("style");
+      el2.id = id;
+      el2.setAttribute("data-dyex-style-id", id);
+      container.appendChild(el2);
+    }
+    el2.textContent = text;
+    return { mode: "style", element: el2 };
+  }
+  function removeStyle(target, id) {
+    const resolved = resolveTarget(target);
+    if (!resolved || !id) return false;
+    let removed = false;
+    const owner = getSheetOwner(resolved);
+    if (owner && adoptedStore.has(owner)) {
+      const map = adoptedStore.get(owner);
+      const sheet = map.get(id);
+      if (sheet) {
+        map.delete(id);
+        try {
+          const currentSheets = Array.isArray(owner.adoptedStyleSheets) ? owner.adoptedStyleSheets : Array.from(owner.adoptedStyleSheets || []);
+          owner.adoptedStyleSheets = currentSheets.filter((s) => s !== sheet);
+          removed = true;
+        } catch {
+        }
+      }
+    }
+    const container = getStyleContainer(resolved);
+    const el2 = findFallbackStyleEl(container, id);
+    if (el2) {
+      try {
+        el2.remove();
+        removed = true;
+      } catch {
+      }
+    }
+    return removed;
+  }
+
+  // src/core/chatObserver.js
+  function isDomElement(node) {
+    return !!node && typeof node === "object" && node.nodeType === 1;
+  }
+  var DEFAULT_CHAT_LIST_SELECTOR = ".webcast-chatroom___list";
+  var DEFAULT_CHAT_ITEM_SELECTOR = ".webcast-chatroom___item";
+  var DEFAULT_CHAT_OBSERVER_POLL_MS = 1500;
+  function getDefaultDoc3() {
+    return typeof document !== "undefined" ? document : null;
+  }
+  function getDefaultMutationObserver() {
+    return typeof MutationObserver === "function" ? MutationObserver : null;
+  }
+  function collectChatItemsFromNode(node, outSet, itemSelector = DEFAULT_CHAT_ITEM_SELECTOR) {
+    if (!node || !outSet) return;
+    if (isDomElement(node)) {
+      try {
+        if (typeof node.matches === "function" && node.matches(itemSelector)) {
+          outSet.add(node);
+        }
+      } catch {
+      }
+      try {
+        const ancestor = typeof node.closest === "function" ? node.closest(itemSelector) : null;
+        if (isDomElement(ancestor)) outSet.add(ancestor);
+      } catch {
+      }
+      try {
+        node.querySelectorAll?.(itemSelector).forEach((el2) => {
+          if (isDomElement(el2)) outSet.add(el2);
+        });
+      } catch {
+      }
+      return;
+    }
+    const parent = node.parentElement;
+    if (isDomElement(parent)) {
+      try {
+        const ancestor = typeof parent.closest === "function" ? parent.closest(itemSelector) : null;
+        if (isDomElement(ancestor)) outSet.add(ancestor);
+      } catch {
+      }
+    }
+  }
+  function createChatObserver({
+    doc = null,
+    MutationObserverCtor = void 0,
+    setIntervalFn = (fn, ms) => setInterval(fn, ms),
+    clearIntervalFn = (id) => clearInterval(id),
+    listSelector = DEFAULT_CHAT_LIST_SELECTOR,
+    itemSelector = DEFAULT_CHAT_ITEM_SELECTOR,
+    pollMs = DEFAULT_CHAT_OBSERVER_POLL_MS
+  } = {}) {
+    const resolveDoc3 = () => doc || getDefaultDoc3();
+    const resolveMO = () => MutationObserverCtor !== void 0 ? MutationObserverCtor : getDefaultMutationObserver();
+    const subscribers = /* @__PURE__ */ new Map();
+    const listListeners = /* @__PURE__ */ new Set();
+    const secondaryObservers = /* @__PURE__ */ new Map();
+    let seq = 0;
+    let listEl = null;
+    let observer = null;
+    let pollTimer = null;
+    let destroyed = false;
+    let attachCount = 0;
+    let batchCount = 0;
+    function isNodeConnected(el2) {
+      return isDomElement(el2) && el2.isConnected !== false;
+    }
+    function safeIsActive(sub) {
+      if (!sub) return false;
+      if (sub.signal?.aborted) return false;
+      if (typeof sub.isActive !== "function") return true;
+      try {
+        return !!sub.isActive();
+      } catch {
+        return false;
+      }
+    }
+    function countActiveSubscribers() {
+      let count = 0;
+      for (const sub of subscribers.values()) {
+        if (safeIsActive(sub)) count += 1;
+      }
+      return count;
+    }
+    function countActiveSecondarySubscribers() {
+      let count = 0;
+      for (const sub of subscribers.values()) {
+        if (sub.includeSecondaryLists && safeIsActive(sub)) count += 1;
+      }
+      return count;
+    }
+    function disconnectObserver() {
+      if (observer) {
+        try {
+          observer.disconnect();
+        } catch {
+        }
+        observer = null;
+      }
+    }
+    function disconnectSecondaryObserver(el2) {
+      const mo = secondaryObservers.get(el2);
+      if (!mo) return;
+      try {
+        mo.disconnect();
+      } catch {
+      }
+      secondaryObservers.delete(el2);
+    }
+    function disconnectAllSecondaryObservers() {
+      for (const mo of secondaryObservers.values()) {
+        try {
+          mo.disconnect();
+        } catch {
+        }
+      }
+      secondaryObservers.clear();
+    }
+    function stopPoller() {
+      if (pollTimer !== null && pollTimer !== void 0) {
+        try {
+          clearIntervalFn(pollTimer);
+        } catch {
+        }
+        pollTimer = null;
+      }
+    }
+    function notifyListChanged(nextList) {
+      for (const cb of Array.from(listListeners)) {
+        try {
+          cb(nextList);
+        } catch {
+        }
+      }
+      for (const sub of Array.from(subscribers.values())) {
+        if (sub.signal?.aborted || typeof sub.onListChange !== "function") continue;
+        try {
+          sub.onListChange(nextList);
+        } catch {
+        }
+      }
+    }
+    function dispatchItems(touched, sourceList, { secondaryOnly = false } = {}) {
+      if (!touched || touched.size === 0) return;
+      batchCount += 1;
+      for (const sub of Array.from(subscribers.values())) {
+        if (!safeIsActive(sub) || typeof sub.onItems !== "function") continue;
+        if (secondaryOnly && !sub.includeSecondaryLists) continue;
+        try {
+          sub.onItems(touched, sourceList);
+        } catch {
+        }
+      }
+    }
+    function handleMutations(mutations, { sourceList = listEl, isSecondary = false } = {}) {
+      if (destroyed) return;
+      if (isSecondary) {
+        if (countActiveSecondarySubscribers() === 0) {
+          disconnectAllSecondaryObservers();
+          return;
+        }
+      } else if (countActiveSubscribers() === 0) {
+        disconnectObserver();
+        disconnectAllSecondaryObservers();
+        return;
+      }
+      const touched = /* @__PURE__ */ new Set();
+      for (const m of mutations || []) {
+        if (!m) continue;
+        if (m.type === "characterData") {
+          collectChatItemsFromNode(m.target, touched, itemSelector);
+        } else if (m.type === "childList") {
+          const added = m.addedNodes || [];
+          for (let i = 0; i < added.length; i += 1) {
+            collectChatItemsFromNode(added[i], touched, itemSelector);
+          }
+          collectChatItemsFromNode(m.target, touched, itemSelector);
+        }
+      }
+      dispatchItems(touched, sourceList, { secondaryOnly: isSecondary });
+    }
+    function getSecondaryLists(primary) {
+      const d = resolveDoc3();
+      if (!d || typeof d.querySelectorAll !== "function") return [];
+      const found = [];
+      const seen = /* @__PURE__ */ new Set();
+      try {
+        const nodeList = d.querySelectorAll(listSelector) || [];
+        for (let i = 0; i < nodeList.length; i += 1) {
+          const el2 = nodeList[i];
+          if (!isNodeConnected(el2) || el2 === primary || seen.has(el2)) continue;
+          seen.add(el2);
+          found.push(el2);
+        }
+      } catch {
+      }
+      return found;
+    }
+    function syncSecondaryObservers() {
+      if (destroyed || !isNodeConnected(listEl) || countActiveSecondarySubscribers() === 0) {
+        disconnectAllSecondaryObservers();
+        return;
+      }
+      const activeLists = getSecondaryLists(listEl);
+      const activeSet = new Set(activeLists);
+      for (const el2 of Array.from(secondaryObservers.keys())) {
+        if (!activeSet.has(el2)) disconnectSecondaryObserver(el2);
+      }
+      const MO = resolveMO();
+      if (typeof MO !== "function") return;
+      for (const secEl of activeLists) {
+        if (secondaryObservers.has(secEl)) continue;
+        try {
+          const mo = new MO(
+            (mutations) => handleMutations(mutations, { sourceList: secEl, isSecondary: true })
+          );
+          mo.observe(secEl, {
+            childList: true,
+            subtree: true,
+            characterData: true
+          });
+          secondaryObservers.set(secEl, mo);
+          attachCount += 1;
+          const initial = /* @__PURE__ */ new Set();
+          collectChatItemsFromNode(secEl, initial, itemSelector);
+          dispatchItems(initial, secEl, { secondaryOnly: true });
+        } catch {
+        }
+      }
+    }
+    function syncObserverAttachment() {
+      if (destroyed) {
+        disconnectObserver();
+        disconnectAllSecondaryObservers();
+        return;
+      }
+      const needObserve = isNodeConnected(listEl) && countActiveSubscribers() > 0;
+      if (!needObserve) {
+        disconnectObserver();
+        disconnectAllSecondaryObservers();
+        return;
+      }
+      if (!observer) {
+        const MO = resolveMO();
+        if (typeof MO === "function") {
+          try {
+            observer = new MO(
+              (mutations) => handleMutations(mutations, { sourceList: listEl, isSecondary: false })
+            );
+            observer.observe(listEl, {
+              childList: true,
+              subtree: true,
+              characterData: true
+            });
+            attachCount += 1;
+          } catch {
+            observer = null;
+          }
+        }
+      }
+      syncSecondaryObservers();
+    }
+    function resolveList() {
+      if (destroyed) return null;
+      const d = resolveDoc3();
+      let found = null;
+      if (d && typeof d.querySelector === "function") {
+        try {
+          const candidate = d.querySelector(listSelector);
+          if (isNodeConnected(candidate)) found = candidate;
+        } catch {
+        }
+      }
+      if (found !== listEl) {
+        disconnectObserver();
+        listEl = found;
+        notifyListChanged(listEl);
+      } else if (listEl && !isNodeConnected(listEl)) {
+        disconnectObserver();
+        listEl = null;
+        notifyListChanged(null);
+      }
+      syncObserverAttachment();
+      return listEl;
+    }
+    function syncPoller() {
+      if (destroyed) {
+        stopPoller();
+        return;
+      }
+      const needPoll = subscribers.size > 0 || listListeners.size > 0;
+      if (!needPoll) {
+        stopPoller();
+        disconnectObserver();
+        return;
+      }
+      if (pollTimer === null && pollMs > 0 && typeof setIntervalFn === "function") {
+        pollTimer = setIntervalFn(() => {
+          if (!destroyed) resolveList();
+        }, pollMs);
+      }
+    }
+    function refresh() {
+      if (destroyed) return null;
+      const current = resolveList();
+      syncPoller();
+      return current;
+    }
+    function subscribe(sub = {}) {
+      if (destroyed || !sub || typeof sub !== "object") return () => {
+      };
+      if (sub.signal?.aborted) return () => {
+      };
+      const id = sub.id || `chat_sub_${++seq}`;
+      const prev = subscribers.get(id);
+      if (prev?.unsub) prev.unsub();
+      let removed = false;
+      const unsub = () => {
+        if (removed) return;
+        removed = true;
+        sub.signal?.removeEventListener?.("abort", unsub);
+        if (subscribers.get(id) === entry) {
+          subscribers.delete(id);
+        }
+        syncObserverAttachment();
+        syncPoller();
+      };
+      const entry = {
+        id,
+        isActive: typeof sub.isActive === "function" ? sub.isActive : () => true,
+        onItems: typeof sub.onItems === "function" ? sub.onItems : null,
+        onListChange: typeof sub.onListChange === "function" ? sub.onListChange : null,
+        includeSecondaryLists: !!sub.includeSecondaryLists,
+        signal: sub.signal || null,
+        unsub
+      };
+      subscribers.set(id, entry);
+      sub.signal?.addEventListener?.("abort", unsub, { once: true });
+      const prevList = listEl;
+      resolveList();
+      if (listEl && listEl === prevList && typeof entry.onListChange === "function" && !removed) {
+        try {
+          entry.onListChange(listEl);
+        } catch {
+        }
+      }
+      syncPoller();
+      return unsub;
+    }
+    function onListChange(cb, { signal } = {}) {
+      if (destroyed || typeof cb !== "function" || signal?.aborted) return () => {
+      };
+      let removed = false;
+      const unsub = () => {
+        if (removed) return;
+        removed = true;
+        signal?.removeEventListener?.("abort", unsub);
+        listListeners.delete(cb);
+        syncPoller();
+      };
+      listListeners.add(cb);
+      signal?.addEventListener?.("abort", unsub, { once: true });
+      const prevList = listEl;
+      resolveList();
+      if (listEl && listEl === prevList && !removed) {
+        try {
+          cb(listEl);
+        } catch {
+        }
+      }
+      syncPoller();
+      return unsub;
+    }
+    function destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      stopPoller();
+      disconnectObserver();
+      disconnectAllSecondaryObservers();
+      for (const sub of Array.from(subscribers.values())) {
+        sub.signal?.removeEventListener?.("abort", sub.unsub);
+      }
+      subscribers.clear();
+      listListeners.clear();
+      listEl = null;
+    }
+    function getStats() {
+      return {
+        observing: !!observer || secondaryObservers.size > 0,
+        polling: pollTimer !== null,
+        subscriberCount: subscribers.size,
+        activeSubscriberCount: countActiveSubscribers(),
+        listListenerCount: listListeners.size,
+        listConnected: isNodeConnected(listEl),
+        secondaryObserverCount: secondaryObservers.size,
+        attachCount,
+        batchCount
+      };
+    }
+    return {
+      subscribe,
+      onListChange,
+      refresh,
+      destroy,
+      getStats,
+      getListElement: () => isNodeConnected(listEl) ? listEl : null
+    };
+  }
+  var chatObserver = createChatObserver();
 
   // src/lib/filter.js
   function parseKeywords(raw) {
@@ -9363,10 +11069,6 @@
     const m = String(src || "").match(/user_grade_level_v\d+_(\d+)/);
     return m ? Number(m[1]) : null;
   }
-  function isActionableChatText(text) {
-    const t = String(text == null ? "" : text).trim();
-    return !!t && !/来了$/.test(t);
-  }
   function createRepeatFilter(windowMs = 1e4, max = 200) {
     const seen = /* @__PURE__ */ new Map();
     return function isRepeat(text, now = Date.now()) {
@@ -9380,1304 +11082,6 @@
     };
   }
 
-  // src/packages/Chat/collect.js
-  function resolveStorage2(ctx) {
-    return ctx?.storage || storage;
-  }
-  function notify2(ctx, message, type = "info") {
-    const bus = ctx?.eventBus || eventBus;
-    if (bus?.listenerCount?.("ui:toast") > 0) {
-      bus.emit("ui:toast", { message, msg: message, text: message, type });
-      return;
-    }
-    toast(message, type);
-  }
-  function getFavorites(ctx) {
-    const store = resolveStorage2(ctx);
-    return normalizeFavorites(store.getShard(STORAGE_KEYS.FAVORITES, []));
-  }
-  function saveFavorites(list, ctx) {
-    const store = resolveStorage2(ctx);
-    return store.setShard(STORAGE_KEYS.FAVORITES, normalizeFavorites(list));
-  }
-  function collectDanmaku(text, ctx) {
-    const value = String(text == null ? "" : text).trim();
-    if (!value) return false;
-    const list = getFavorites(ctx);
-    if (hasFavorite(list, value)) {
-      notify2(ctx, "\u8FD9\u6761\u5F39\u5E55\u5DF2\u5728\u6536\u85CF\u4E2D");
-      return false;
-    }
-    saveFavorites(addFavorite(list, value), ctx);
-    notify2(ctx, "\u5DF2\u6536\u85CF\u5F39\u5E55", "success");
-    return true;
-  }
-  function makeFavoriteButton(className, text, ctx) {
-    const btn = document.createElement("span");
-    btn.className = className;
-    btn.setAttribute("data-dyex-btn", "fav");
-    btn.textContent = "\u6536\u85CF";
-    btn.title = "\u6536\u85CF\u8FD9\u6761\u5F39\u5E55\uFF08\u53EF\u5728 DouyinEX \u9762\u677F\u7684\u5F39\u5E55\u6536\u85CF\u4E2D\u67E5\u770B\uFF09";
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      collectDanmaku(typeof text === "function" ? text(e) : text, ctx);
-    });
-    return btn;
-  }
-
-  // src/packages/Chat/Shield.js
-  var ITEM = ".webcast-chatroom___item";
-  var SYSTEM_MSG = ".webcast-chatroom__room-message";
-  var LIST = ".webcast-chatroom___list";
-  var PLUS_CLASS = "dyex-plus1";
-  var FAV_CLASS = "dyex-fav";
-  var BTN_ATTR = "data-dyex-btn";
-  var HIDDEN_ATTR = "data-dyex-hidden";
-  var LEGACY_BTNS_STYLE_ID = "dyex-chat-legacy-btns";
-  var SHIELD_RESCAN_KEYS = /* @__PURE__ */ new Set([
-    "shieldKeywords",
-    "shieldLevelBelow",
-    "shieldEnter",
-    "shieldRepeat",
-    "simpleMode"
-  ]);
-  function notify3(ctx, message, type = "info") {
-    const bus = ctx?.eventBus || eventBus;
-    if (bus?.listenerCount?.("ui:toast") > 0) {
-      bus.emit("ui:toast", { message, msg: message, text: message, type });
-      return;
-    }
-    toast(message, type);
-  }
-  function getItemText(item) {
-    const clone = item.cloneNode(true);
-    clone.querySelectorAll(`[${BTN_ATTR}]`).forEach((n) => n.remove());
-    return clone.textContent.replace(/\s+/g, " ").trim();
-  }
-  function getContentOnly(text) {
-    const m = String(text || "").match(/^[^：:]{1,40}[：:]\s*(.+)$/);
-    return m ? m[1] : String(text || "");
-  }
-  function isGiftMessage(item) {
-    if (!isElement(item)) return false;
-    if (item.querySelector(".webcast-chatroom___content-with-emoji-text")) return false;
-    return /[：:]\s*(送出了|赠送了|送给)/.test(getItemText(item));
-  }
-  function hideItem(item) {
-    item.style.display = "none";
-    item.setAttribute(HIDDEN_ATTR, "1");
-  }
-  function textAtEvent(e, fallback) {
-    const node = e && e.currentTarget;
-    const item = isElement(node) && typeof node.closest === "function" ? node.closest(ITEM) : null;
-    if (!item) return fallback;
-    const text = getContentOnly(getItemText(item));
-    return text || fallback;
-  }
-  function mountChatShield(ctx = {}) {
-    const store = ctx.storage || storage;
-    const signal = ctx.signal || null;
-    const getS = () => typeof ctx.getSettings === "function" ? ctx.getSettings() : store.getSettings();
-    const isAborted = () => !!signal?.aborted;
-    let rules = [];
-    let rulesRaw = null;
-    const isRepeat = createRepeatFilter(1e4);
-    let handled = /* @__PURE__ */ new WeakSet();
-    let listEl = null;
-    let observer = null;
-    function refreshRules() {
-      const raw = getS().shieldKeywords;
-      if (raw !== rulesRaw) {
-        rulesRaw = raw;
-        rules = parseKeywords(raw);
-      }
-    }
-    function shouldHide(item) {
-      if (item.matches(SYSTEM_MSG) || item.querySelector(SYSTEM_MSG)) return false;
-      const s = getS();
-      const text = getItemText(item);
-      if (s.simpleMode && isGiftMessage(item)) return true;
-      if (s.shieldEnter && /来了$/.test(text)) return true;
-      if (s.shieldLevelBelow > 0) {
-        const img = item.querySelector('img[src*="user_grade_level"]');
-        const level = img ? parseLevelFromSrc(img.getAttribute("src")) : null;
-        if (level !== null && level < s.shieldLevelBelow) return true;
-      }
-      const content = getContentOnly(text);
-      if (rules.length && matchKeywords(content, rules)) return true;
-      if (s.shieldRepeat && isRepeat(content)) return true;
-      return false;
-    }
-    function processItem(item) {
-      if (!isElement(item) || handled.has(item)) return;
-      handled.add(item);
-      refreshRules();
-      if (shouldHide(item)) {
-        hideItem(item);
-      }
-    }
-    function scan(node) {
-      if (!isElement(node)) return;
-      if (node.matches(ITEM)) processItem(node);
-      node.querySelectorAll?.(ITEM).forEach(processItem);
-    }
-    function resolveList() {
-      if (isAborted() || typeof document === "undefined") return null;
-      const found = document.querySelector(LIST);
-      if (found && found === listEl && found.isConnected) return listEl;
-      observer?.disconnect();
-      observer = null;
-      listEl = found || null;
-      if (!listEl) return null;
-      listEl.querySelectorAll(ITEM).forEach(processItem);
-      observer = new MutationObserver((muts) => {
-        if (isAborted()) return;
-        for (const m of muts) for (const n of m.addedNodes) scan(n);
-      });
-      observer.observe(listEl, { childList: true, subtree: true });
-      return listEl;
-    }
-    function rescanAll() {
-      if (isAborted() || typeof document === "undefined") return;
-      handled = /* @__PURE__ */ new WeakSet();
-      document.querySelectorAll(`[${HIDDEN_ATTR}]`).forEach((el2) => {
-        el2.style.display = "";
-        el2.removeAttribute(HIDDEN_ATTR);
-      });
-      resolveList();
-      document.querySelectorAll(ITEM).forEach(processItem);
-    }
-    resolveList();
-    const registerInterval = typeof ctx.setInterval === "function" ? ctx.setInterval : (fn, ms) => setInterval(fn, ms);
-    const timerId = registerInterval(resolveList, 2e3);
-    const unsubSetting = (ctx.onSettingChange || store.onSettingChange)((key) => {
-      if (!isAborted() && SHIELD_RESCAN_KEYS.has(key)) rescanAll();
-    });
-    let cleaned = false;
-    const dispose = () => {
-      if (cleaned) return;
-      cleaned = true;
-      if (typeof ctx.setInterval !== "function") clearInterval(timerId);
-      if (typeof ctx.onSettingChange !== "function") unsubSetting?.();
-      observer?.disconnect();
-      observer = null;
-      listEl = null;
-      handled = /* @__PURE__ */ new WeakSet();
-    };
-    ctx.onCleanup?.(dispose);
-    return dispose;
-  }
-  function mountLegacyChatHoverBtns(ctx = {}) {
-    const store = ctx.storage || storage;
-    const styleSvc = ctx.styles || styles_exports;
-    const sender = ctx.chatSender || chatSender;
-    const signal = ctx.signal || null;
-    const getS = () => typeof ctx.getSettings === "function" ? ctx.getSettings() : store.getSettings();
-    const isAborted = () => !!signal?.aborted;
-    let listEl = null;
-    let observer = null;
-    if (typeof document !== "undefined" && document.head) {
-      styleSvc.applyStyle(document.head, LEGACY_BTNS_STYLE_ID, Shield_default);
-    }
-    function addButtons(item) {
-      if (!isElement(item)) return;
-      if (item.hasAttribute(HIDDEN_ATTR)) return;
-      if (item.querySelector(`[${BTN_ATTR}]`)) return;
-      if (isGiftMessage(item)) return;
-      const itemText = getItemText(item);
-      if (!isActionableChatText(itemText)) return;
-      const text = getContentOnly(itemText);
-      if (!text) return;
-      if (getS().plus1) {
-        const plus = document.createElement("span");
-        plus.className = PLUS_CLASS;
-        plus.setAttribute(BTN_ATTR, "plus");
-        plus.textContent = "+1";
-        plus.title = "\u8DDF\u53D1\u8FD9\u6761\u5F39\u5E55";
-        plus.addEventListener("click", async (e) => {
-          e.stopPropagation();
-          const ok = await sender.sendChat(textAtEvent(e, text), {
-            record: false,
-            source: "plus1",
-            allowExpand: true
-          });
-          if (!ok) notify3(ctx, "\u53D1\u9001\u5931\u8D25\uFF1A\u8BF7\u786E\u8BA4\u5DF2\u767B\u5F55\u6296\u97F3\uFF0C\u4E14\u804A\u5929\u8F93\u5165\u6846\u53EF\u7528", "error");
-        });
-        item.appendChild(plus);
-      }
-      item.appendChild(makeFavoriteButton(FAV_CLASS, (e) => textAtEvent(e, text), ctx));
-    }
-    function ensureButtonsOnHover(e) {
-      if (isAborted()) return;
-      const node = e.target;
-      const item = isElement(node) && typeof node.closest === "function" ? node.closest(ITEM) : null;
-      if (!item || item.hasAttribute(HIDDEN_ATTR)) return;
-      if (item.querySelector(`[${BTN_ATTR}]`)) return;
-      addButtons(item);
-    }
-    function scan(node) {
-      if (!isElement(node)) return;
-      if (node.matches(ITEM)) addButtons(node);
-      node.querySelectorAll?.(ITEM).forEach(addButtons);
-    }
-    function resolveList() {
-      if (isAborted() || typeof document === "undefined") return null;
-      const found = document.querySelector(LIST);
-      if (found && found === listEl && found.isConnected) return listEl;
-      observer?.disconnect();
-      observer = null;
-      listEl = found || null;
-      if (!listEl) return null;
-      listEl.querySelectorAll(ITEM).forEach(addButtons);
-      observer = new MutationObserver((muts) => {
-        if (isAborted()) return;
-        for (const m of muts) for (const n of m.addedNodes) scan(n);
-      });
-      observer.observe(listEl, { childList: true, subtree: true });
-      return listEl;
-    }
-    function refreshButtons() {
-      if (isAborted() || typeof document === "undefined") return;
-      document.querySelectorAll(`[${BTN_ATTR}]`).forEach((el2) => el2.remove());
-      resolveList();
-      document.querySelectorAll(ITEM).forEach(addButtons);
-    }
-    resolveList();
-    const registerInterval = typeof ctx.setInterval === "function" ? ctx.setInterval : (fn, ms) => setInterval(fn, ms);
-    const timerId = registerInterval(resolveList, 2e3);
-    if (typeof document !== "undefined") {
-      document.addEventListener("mouseover", ensureButtonsOnHover, signal ? { signal } : void 0);
-    }
-    const unsubSetting = (ctx.onSettingChange || store.onSettingChange)((key) => {
-      if (!isAborted() && (key === "plus1" || key === "simpleMode")) {
-        refreshButtons();
-      }
-    });
-    let cleaned = false;
-    const dispose = () => {
-      if (cleaned) return;
-      cleaned = true;
-      if (typeof ctx.setInterval !== "function") clearInterval(timerId);
-      if (typeof ctx.onSettingChange !== "function") unsubSetting?.();
-      if (!signal && typeof document !== "undefined") {
-        document.removeEventListener("mouseover", ensureButtonsOnHover);
-      }
-      observer?.disconnect();
-      observer = null;
-      listEl = null;
-      if (typeof document !== "undefined") {
-        document.querySelectorAll(`[${BTN_ATTR}]`).forEach((el2) => el2.remove());
-        if (document.head) {
-          styleSvc.removeStyle(document.head, LEGACY_BTNS_STYLE_ID);
-        }
-      }
-    };
-    ctx.onCleanup?.(dispose);
-    return dispose;
-  }
-
-  // src/packages/Chat/History.js
-  var ZERO_WIDTH3 = String.fromCharCode(8203);
-  var INPUT_BOX = ".webcast-chatroom___input-container";
-  var CHATROOM_ROOT_SELECTORS = [
-    ".webcast-chatroom",
-    "#chatroom",
-    '[data-e2e="living-container"]'
-  ];
-  var USER_EDIT_MS = 300;
-  var WRITE_DEBOUNCE_MS = 50;
-  var REPEAT_MIN_MS = 150;
-  var REATTACH_POLL_MS = 1500;
-  function readEditorText(el2) {
-    if (!el2) return "";
-    const raw = typeof el2.innerText === "string" ? el2.innerText : el2.textContent || "";
-    return raw.split(ZERO_WIDTH3).join("").replace(/\s+/g, " ").trim();
-  }
-  function queryChatroomRoot(doc) {
-    if (!doc || typeof doc.querySelector !== "function") return null;
-    for (const sel of CHATROOM_ROOT_SELECTORS) {
-      const el2 = doc.querySelector(sel);
-      if (el2) return el2;
-    }
-    return null;
-  }
-  function createChatHistoryController({
-    doc = typeof document !== "undefined" ? document : null,
-    signal = null,
-    getHistory = () => getChatHistory(),
-    isKeysEnabled = () => !!storage.getSettings().chatHistoryKeys,
-    recordSentFn = (text) => recordSent(text),
-    isSelfSendRecentFn = () => isSelfSendRecent(),
-    findInputFn = (d) => findChatInput(d),
-    setEditorTextFn = (el2, text) => setEditorText(el2, text),
-    MutationObserverCtor = typeof MutationObserver === "function" ? MutationObserver : null,
-    setIntervalFn = (fn, ms) => setInterval(fn, ms),
-    clearIntervalFn = (id) => clearInterval(id),
-    setTimeoutFn = (fn, ms) => setTimeout(fn, ms),
-    clearTimeoutFn = (id) => clearTimeout(id),
-    now = () => Date.now()
-  } = {}) {
-    let browseIndex = null;
-    let applied = null;
-    let tracked = "";
-    let trackedEl = null;
-    let userDeletedAt = 0;
-    let writeTimer = null;
-    let lastStepAt = 0;
-    let observedBox = null;
-    let boxObserver = null;
-    let observedRoot = null;
-    let rootObserver = null;
-    let pollTimer = null;
-    let attachCount = 0;
-    let disposed = false;
-    const isDead = () => disposed || !!signal?.aborted;
-    function resetBrowse() {
-      browseIndex = null;
-      applied = null;
-    }
-    function clearWriteTimer() {
-      if (writeTimer !== null && writeTimer !== void 0) {
-        clearTimeoutFn(writeTimer);
-        writeTimer = null;
-      }
-    }
-    function flushWrite(el2) {
-      writeTimer = null;
-      if (isDead() || !el2 || !el2.isConnected) {
-        resetBrowse();
-        return;
-      }
-      if (browseIndex === null) {
-        const current2 = readEditorText(el2);
-        if (current2 === "" || current2 === applied) setEditorTextFn(el2, "");
-        applied = null;
-        return;
-      }
-      const list = getHistory();
-      const target = list[browseIndex];
-      const current = readEditorText(el2);
-      if (target === void 0 || current !== "" && current !== applied) {
-        resetBrowse();
-        return;
-      }
-      setEditorTextFn(el2, target);
-      applied = target;
-    }
-    function scheduleWrite(el2) {
-      clearWriteTimer();
-      writeTimer = setTimeoutFn(() => flushWrite(el2), WRITE_DEBOUNCE_MS);
-    }
-    function trackText() {
-      if (isDead()) return;
-      const el2 = findInputFn(doc);
-      if (!el2 || !el2.isConnected) {
-        tracked = "";
-        trackedEl = null;
-        return;
-      }
-      if (trackedEl && trackedEl !== el2) {
-        trackedEl = el2;
-        tracked = readEditorText(el2);
-        resetBrowse();
-        return;
-      }
-      trackedEl = el2;
-      const current = readEditorText(el2);
-      if (current === tracked) return;
-      const prev = tracked;
-      tracked = current;
-      if (!prev || current) return;
-      if (isSelfSendRecentFn()) return;
-      if (now() - userDeletedAt < USER_EDIT_MS) return;
-      recordSentFn(prev);
-    }
-    function ensureAttached() {
-      if (isDead() || !doc || typeof doc.querySelector !== "function") return false;
-      const root = queryChatroomRoot(doc);
-      if (root !== observedRoot || observedRoot && !observedRoot.isConnected) {
-        rootObserver?.disconnect();
-        rootObserver = null;
-        observedRoot = root && root.isConnected !== false ? root : null;
-        if (observedRoot && MutationObserverCtor) {
-          try {
-            rootObserver = new MutationObserverCtor(() => {
-              if (!isDead()) ensureAttached();
-            });
-            rootObserver.observe(observedRoot, { childList: true, subtree: true });
-          } catch {
-          }
-        }
-      }
-      const box = doc.querySelector(INPUT_BOX) || findInputFn(doc);
-      if (box && box === observedBox && box.isConnected !== false) {
-        return true;
-      }
-      boxObserver?.disconnect();
-      boxObserver = null;
-      observedBox = null;
-      if (!box || box.isConnected === false) {
-        tracked = "";
-        trackedEl = null;
-        return false;
-      }
-      observedBox = box;
-      const currentInput = findInputFn(doc);
-      trackedEl = currentInput && currentInput.isConnected !== false ? currentInput : null;
-      tracked = trackedEl ? readEditorText(trackedEl) : "";
-      resetBrowse();
-      if (MutationObserverCtor) {
-        try {
-          boxObserver = new MutationObserverCtor(() => trackText());
-          boxObserver.observe(box, {
-            childList: true,
-            subtree: true,
-            characterData: true
-          });
-          attachCount += 1;
-        } catch {
-        }
-      }
-      return true;
-    }
-    function onFocusIn(e) {
-      if (isDead()) return;
-      const target = e?.target;
-      const el2 = isElement(target) && typeof target.closest === "function" ? target.closest(CHAT_EDITOR) : null;
-      if (el2) ensureAttached();
-    }
-    function onKeyDown(e) {
-      if (isDead()) return;
-      if (e.isComposing || e.keyCode === 229) return;
-      const target = e.target;
-      const el2 = isElement(target) && typeof target.closest === "function" ? target.closest(CHAT_EDITOR) : null;
-      if (!el2) return;
-      ensureAttached();
-      if (e.key === "Backspace" || e.key === "Delete" || (e.ctrlKey || e.metaKey) && String(e.key).toLowerCase() === "x") {
-        userDeletedAt = now();
-      }
-      if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
-      if (!isKeysEnabled()) return;
-      const list = getHistory();
-      if (!list.length) return;
-      const dir = e.key === "ArrowUp" ? -1 : 1;
-      const text = readEditorText(el2);
-      const writing = writeTimer !== null;
-      const browsing = browseIndex !== null && (text === applied || writing && text === "");
-      if (dir < 0) {
-        if (!browsing && text !== "") return;
-      } else if (!browsing) {
-        return;
-      }
-      e.preventDefault();
-      e.stopPropagation();
-      const ts = now();
-      if (e.repeat && ts - lastStepAt < REPEAT_MIN_MS) return;
-      lastStepAt = ts;
-      if (!browsing) resetBrowse();
-      browseIndex = nextHistoryIndex(browseIndex, list.length, dir);
-      scheduleWrite(el2);
-    }
-    function start() {
-      if (isDead()) return;
-      if (doc && typeof doc.addEventListener === "function") {
-        doc.addEventListener("keydown", onKeyDown, true);
-        doc.addEventListener("focusin", onFocusIn, true);
-      }
-      ensureAttached();
-      pollTimer = setIntervalFn(ensureAttached, REATTACH_POLL_MS);
-      signal?.addEventListener?.("abort", dispose, { once: true });
-    }
-    function dispose() {
-      if (disposed) return;
-      disposed = true;
-      clearWriteTimer();
-      if (pollTimer !== null && pollTimer !== void 0) {
-        clearIntervalFn(pollTimer);
-        pollTimer = null;
-      }
-      boxObserver?.disconnect();
-      boxObserver = null;
-      observedBox = null;
-      rootObserver?.disconnect();
-      rootObserver = null;
-      observedRoot = null;
-      if (doc && typeof doc.removeEventListener === "function") {
-        doc.removeEventListener("keydown", onKeyDown, true);
-        doc.removeEventListener("focusin", onFocusIn, true);
-      }
-      resetBrowse();
-      tracked = "";
-      trackedEl = null;
-    }
-    return {
-      start,
-      dispose,
-      ensureAttached,
-      trackText,
-      onKeyDown,
-      getObservedBox: () => observedBox,
-      getAttachCount: () => attachCount
-    };
-  }
-  function mountChatHistory(ctx = {}) {
-    const store = ctx.storage || storage;
-    const sender = ctx.chatSender || chatSender;
-    const signal = ctx.signal || null;
-    const ctrl = createChatHistoryController({
-      signal,
-      getHistory: () => getChatHistory(store),
-      isKeysEnabled: () => !!store.getSettings().chatHistoryKeys,
-      recordSentFn: (text) => recordSent(text, store),
-      isSelfSendRecentFn: () => isSelfSendRecent(),
-      setIntervalFn: typeof ctx.setInterval === "function" ? ctx.setInterval : (fn, ms) => setInterval(fn, ms),
-      clearIntervalFn: (id) => clearInterval(id),
-      setTimeoutFn: typeof ctx.setTimeout === "function" ? ctx.setTimeout : (fn, ms) => setTimeout(fn, ms),
-      clearTimeoutFn: (id) => clearTimeout(id)
-    });
-    ctrl.start();
-    const unregRecorder = sender.registerHistoryRecorder((text) => recordSent(text, store));
-    let cleaned = false;
-    const dispose = () => {
-      if (cleaned) return;
-      cleaned = true;
-      unregRecorder?.();
-      ctrl.dispose();
-    };
-    ctx.onCleanup?.(dispose);
-    return dispose;
-  }
-
-  // src/packages/Chat/Loop.js
-  var LOOP_MIN_FLOOR_MS = 1e3;
-  var LOOP_MAX_CEIL_MS = 6e5;
-  var LOOP_LIMIT_MIN_FLOOR = 1;
-  var LOOP_LIMIT_MIN_CEIL = 1440;
-  function parseLoopTexts(raw) {
-    return String(raw || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-  }
-  function clampLoopConfig(s = {}) {
-    const rawMin = Number(s.loopMin);
-    const loopMin = Number.isFinite(rawMin) ? Math.min(LOOP_MAX_CEIL_MS, Math.max(LOOP_MIN_FLOOR_MS, Math.round(rawMin))) : 3e3;
-    const rawMax = Number(s.loopMax);
-    const baseMax = Number.isFinite(rawMax) ? Math.min(LOOP_MAX_CEIL_MS, Math.max(LOOP_MIN_FLOOR_MS, Math.round(rawMax))) : 5e3;
-    const loopMax = Math.max(loopMin, baseMax);
-    const rawLimit = Number(s.loopLimitMin);
-    const loopLimitMin = Number.isFinite(rawLimit) ? Math.min(LOOP_LIMIT_MIN_CEIL, Math.max(LOOP_LIMIT_MIN_FLOOR, Math.round(rawLimit))) : 5;
-    return {
-      texts: parseLoopTexts(s.loopTexts),
-      loopMin,
-      loopMax,
-      loopLimitMin,
-      loopRandom: !!s.loopRandom
-    };
-  }
-  function notify4(ctx, message, type = "info") {
-    const bus = ctx?.eventBus || eventBus;
-    if (bus?.listenerCount?.("ui:toast") > 0) {
-      bus.emit("ui:toast", { message, msg: message, text: message, type });
-      return;
-    }
-    toast(message, type);
-  }
-  var roomCtx = {};
-  var serviceOverrides = {};
-  var timer = null;
-  var stopTimer = null;
-  var offset = 0;
-  var running = false;
-  var stateListeners2 = /* @__PURE__ */ new Set();
-  function resolveServices2() {
-    return {
-      storage: serviceOverrides.storage || roomCtx.storage || storage,
-      eventBus: serviceOverrides.eventBus || roomCtx.eventBus || eventBus,
-      chatSender: serviceOverrides.chatSender || roomCtx.chatSender || chatSender
-    };
-  }
-  function isRoomAborted() {
-    return !!roomCtx?.signal?.aborted;
-  }
-  function emitState(on) {
-    for (const fn of Array.from(stateListeners2)) {
-      try {
-        fn(on);
-      } catch {
-      }
-    }
-  }
-  function isLoopRunning() {
-    return running;
-  }
-  function onLoopState(fn) {
-    if (typeof fn !== "function") return () => {
-    };
-    stateListeners2.add(fn);
-    return () => stateListeners2.delete(fn);
-  }
-  async function tick() {
-    if (!running || isRoomAborted()) return stopLoop();
-    const svcs = resolveServices2();
-    const cfg = clampLoopConfig(svcs.storage.getSettings());
-    if (!cfg.texts.length) return stopLoop();
-    const idx = cfg.loopRandom ? randomInt(0, cfg.texts.length - 1) : offset++ % cfg.texts.length;
-    const res = await svcs.chatSender.sendChatDetailed(cfg.texts[idx], {
-      record: false,
-      source: "loop",
-      automated: true,
-      allowExpand: false,
-      minGapMs: cfg.loopMin
-    });
-    if (!running || isRoomAborted()) return stopLoop();
-    if (!res.ok) {
-      if (res.reason === "draft_active" || res.reason === "rate_limited") {
-        timer = setTimeout(tick, Math.max(LOOP_MIN_FLOOR_MS, randomInt(cfg.loopMin, cfg.loopMax)));
-        return;
-      }
-      if (res.reason === "chat_collapsed") {
-        notify4(svcs, "\u8BC4\u8BBA\u533A\u5DF2\u6298\u53E0\uFF0C\u5FAA\u73AF\u53D1\u9001\u5DF2\u505C\u6B62", "error");
-        return stopLoop();
-      }
-      notify4(svcs, "\u53D1\u9001\u5931\u8D25\uFF1A\u8BF7\u786E\u8BA4\u5DF2\u767B\u5F55\u6296\u97F3\uFF0C\u4E14\u804A\u5929\u8F93\u5165\u6846\u53EF\u7528\uFF0C\u5FAA\u73AF\u5DF2\u505C\u6B62", "error");
-      return stopLoop();
-    }
-    timer = setTimeout(tick, Math.max(LOOP_MIN_FLOOR_MS, randomInt(cfg.loopMin, cfg.loopMax)));
-  }
-  function startLoop(opts = {}) {
-    if (running || isRoomAborted()) return;
-    if (opts && typeof opts === "object") {
-      serviceOverrides = {
-        ...opts.storage ? { storage: opts.storage } : {},
-        ...opts.eventBus ? { eventBus: opts.eventBus } : {},
-        ...opts.chatSender ? { chatSender: opts.chatSender } : {}
-      };
-    }
-    const svcs = resolveServices2();
-    const cfg = clampLoopConfig(svcs.storage.getSettings());
-    if (!cfg.texts.length) {
-      notify4(svcs, "\u8BF7\u5148\u586B\u5199\u5FAA\u73AF\u53D1\u9001\u7684\u5F39\u5E55\uFF08\u4E00\u884C\u4E00\u6761\uFF09");
-      return;
-    }
-    running = true;
-    offset = 0;
-    stopTimer = setTimeout(stopLoop, cfg.loopLimitMin * 60 * 1e3);
-    emitState(true);
-    tick();
-  }
-  function stopLoop() {
-    const wasRunning = running;
-    running = false;
-    clearTimeout(timer);
-    clearTimeout(stopTimer);
-    timer = null;
-    stopTimer = null;
-    if (wasRunning) emitState(false);
-  }
-  function mountLegacyChatLoop(ctx = {}) {
-    roomCtx = ctx || {};
-    serviceOverrides = {};
-    const dispose = () => {
-      stopLoop();
-      if (roomCtx === ctx) {
-        roomCtx = {};
-        serviceOverrides = {};
-      }
-    };
-    ctx.signal?.addEventListener?.("abort", dispose, { once: true });
-    ctx.onCleanup?.(dispose);
-    return dispose;
-  }
-
-  // src/packages/Chat/module.js
-  function notify5(ctx, message, type = "info") {
-    const bus = ctx?.eventBus || eventBus;
-    if (bus?.listenerCount?.("ui:toast") > 0) {
-      bus.emit("ui:toast", { message, msg: message, text: message, type });
-      return;
-    }
-    toast(message, type);
-  }
-  function makeCheckboxRow(doc, key, labelText, store) {
-    const row = doc.createElement("div");
-    row.className = "dyex-row";
-    const label = doc.createElement("label");
-    label.className = "dyex-label";
-    label.style.cssText = "display:flex;align-items:center;gap:8px;cursor:pointer;flex:1;";
-    const input = doc.createElement("input");
-    input.type = "checkbox";
-    input.className = "dyex-switch";
-    input.dataset.key = key;
-    input.checked = !!store.getSettings()[key];
-    input.addEventListener("change", () => {
-      store.setSetting(key, input.checked);
-    });
-    const text = doc.createElement("span");
-    text.textContent = labelText;
-    label.append(input, text);
-    row.append(label);
-    return { row, input };
-  }
-  var chatSenderLegacyModule = defineModule({
-    id: "chat-sender-legacy",
-    name: "\u57FA\u7840\u804A\u5929\u53D1\u9001\u7BA1\u7EBF",
-    tab: "interact",
-    order: 5,
-    routes: ["room"],
-    mount(ctx) {
-      const sender = ctx.chatSender || chatSender;
-      const dispose = registerLegacySenderTiers(sender, ctx.signal);
-      ctx.onCleanup?.(dispose);
-      return dispose;
-    }
-  });
-  function renderShieldPanel(container, ctx = {}) {
-    const doc = container.ownerDocument || document;
-    const store = ctx.storage || storage;
-    const { row: enterRow, input: enterInput } = makeCheckboxRow(
-      doc,
-      "shieldEnter",
-      "\u5C4F\u853D\u8FDB\u573A\u6D88\u606F",
-      store
-    );
-    const { row: repeatRow, input: repeatInput } = makeCheckboxRow(
-      doc,
-      "shieldRepeat",
-      "\u5C4F\u853D\u91CD\u590D\u5F39\u5E55\uFF0810 \u79D2\u5185\uFF09",
-      store
-    );
-    const levelRow = doc.createElement("div");
-    levelRow.className = "dyex-row";
-    levelRow.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;";
-    const levelPrefix = doc.createElement("span");
-    levelPrefix.textContent = "\u5C4F\u853D\u7B49\u7EA7\u4F4E\u4E8E";
-    const levelInput = doc.createElement("input");
-    levelInput.type = "number";
-    levelInput.className = "dyex-input";
-    levelInput.min = "0";
-    levelInput.max = "80";
-    levelInput.style.width = "68px";
-    levelInput.dataset.key = "shieldLevelBelow";
-    levelInput.value = String(store.getSettings().shieldLevelBelow ?? 0);
-    levelInput.addEventListener("change", () => {
-      const next = store.setSetting("shieldLevelBelow", Number(levelInput.value) || 0);
-      levelInput.value = String(next);
-    });
-    const levelSuffix = doc.createElement("span");
-    levelSuffix.textContent = "\u7684\u7528\u6237\uFF080=\u4E0D\u9650\uFF09";
-    levelRow.append(levelPrefix, levelInput, levelSuffix);
-    const kwTip = doc.createElement("div");
-    kwTip.className = "dyex-hint dyex-desc";
-    kwTip.textContent = "\u5173\u952E\u8BCD\u5C4F\u853D\uFF08\u4E00\u884C\u4E00\u6761\uFF0C/\u6B63\u5219/ \u4EA6\u53EF\uFF09";
-    const kwArea = doc.createElement("textarea");
-    kwArea.className = "dyex-textarea";
-    kwArea.dataset.key = "shieldKeywords";
-    kwArea.placeholder = "\u4F8B\u5982\uFF1A\u5237\u5C4F\n/^6{3,}$/";
-    kwArea.value = String(store.getSettings().shieldKeywords || "");
-    kwArea.addEventListener("change", () => {
-      store.setSetting("shieldKeywords", kwArea.value);
-    });
-    const scopeTip = doc.createElement("div");
-    scopeTip.className = "dyex-hint dyex-desc";
-    scopeTip.textContent = "\u4EE5\u4E0A\u5C4F\u853D\u540C\u65F6\u4F5C\u7528\u4E8E\u753B\u9762\u60AC\u6D6E\u5F39\u5E55\u4E0E\u53F3\u4FA7\u804A\u5929\u5217\u8868";
-    container.append(enterRow, repeatRow, levelRow, kwTip, kwArea, scopeTip);
-    const off = (ctx.onSettingChange || store.onSettingChange)((key, value) => {
-      if (key === "shieldEnter") enterInput.checked = !!value;
-      else if (key === "shieldRepeat") repeatInput.checked = !!value;
-      else if (key === "shieldLevelBelow") levelInput.value = String(value ?? 0);
-      else if (key === "shieldKeywords") kwArea.value = String(value || "");
-    });
-    ctx.onCleanup?.(off);
-    return off;
-  }
-  var chatShieldModule = defineModule({
-    id: "chat-shield",
-    name: "\u5F39\u5E55\u4E0E\u516C\u5C4F\u5C4F\u853D",
-    tab: "danmaku",
-    order: 20,
-    routes: ["room"],
-    settings: {
-      shieldKeywords: { type: "string", default: "" },
-      shieldLevelBelow: { type: "number", min: 0, max: 80, integer: true, default: 0 },
-      shieldEnter: { type: "boolean", default: false },
-      shieldRepeat: { type: "boolean", default: false }
-    },
-    panel: {
-      id: "chat-shield:panel",
-      title: "\u5F39\u5E55\u4E0E\u516C\u5C4F\u5C4F\u853D",
-      tab: "danmaku",
-      order: 20,
-      render: renderShieldPanel
-    },
-    mount(ctx) {
-      return mountChatShield(ctx);
-    }
-  });
-  var legacyChatHoverBtnsModule = defineModule({
-    id: "legacy-chat-hover-btns",
-    name: "\u516C\u5C4F\u60AC\u505C\u5FEB\u6377\u6309\u94AE",
-    tab: "danmaku",
-    order: 25,
-    routes: ["room"],
-    mount(ctx) {
-      return mountLegacyChatHoverBtns(ctx);
-    }
-  });
-  function renderFavoritesPanel(container, ctx = {}) {
-    const doc = container.ownerDocument || document;
-    const store = ctx.storage || storage;
-    const sender = ctx.chatSender || chatSender;
-    const headerRow = doc.createElement("div");
-    headerRow.className = "dyex-row";
-    headerRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;";
-    const countBadge = doc.createElement("span");
-    countBadge.className = "dyex-chip dyex-hint";
-    const clearBtn = doc.createElement("button");
-    clearBtn.type = "button";
-    clearBtn.className = "dyex-btn dyex-btn-danger";
-    clearBtn.textContent = "\u6E05\u7A7A\u6536\u85CF";
-    headerRow.append(countBadge, clearBtn);
-    const searchRow = doc.createElement("div");
-    searchRow.className = "dyex-row";
-    const searchInput = doc.createElement("input");
-    searchInput.type = "text";
-    searchInput.className = "dyex-input";
-    searchInput.style.flex = "1";
-    searchInput.placeholder = "\u641C\u7D22\u6536\u85CF";
-    searchRow.append(searchInput);
-    const addRow = doc.createElement("div");
-    addRow.className = "dyex-row";
-    addRow.style.cssText = "display:flex;align-items:center;gap:6px;";
-    const addInput = doc.createElement("input");
-    addInput.type = "text";
-    addInput.className = "dyex-input";
-    addInput.style.flex = "1";
-    addInput.placeholder = "\u624B\u52A8\u6DFB\u52A0\u4E00\u6761\u6536\u85CF";
-    const addBtn = doc.createElement("button");
-    addBtn.type = "button";
-    addBtn.className = "dyex-btn dyex-btn-primary";
-    addBtn.textContent = "\u6DFB\u52A0";
-    addRow.append(addInput, addBtn);
-    const listBox = doc.createElement("div");
-    listBox.className = "dyex-fav-list";
-    listBox.style.cssText = "max-height:180px;overflow-y:auto;margin:6px 0;";
-    const tip = doc.createElement("div");
-    tip.className = "dyex-hint dyex-desc";
-    tip.textContent = "\u60AC\u505C\u753B\u9762\u5F39\u5E55\u6216\u53F3\u4FA7\u804A\u5929\u6761\u76EE\u70B9\u300C\u6536\u85CF\u300D\u5373\u53EF\u52A0\u5165\uFF1B\u70B9\u5217\u8868\u6587\u5B57\u586B\u5145\u5230\u53D1\u9001\u6846";
-    container.append(headerRow, searchRow, addRow, listBox, tip);
-    const CLEAR_IDLE_TEXT = "\u6E05\u7A7A\u6536\u85CF";
-    const CLEAR_ARMED_TEXT = "\u786E\u8BA4\u6E05\u7A7A\uFF1F";
-    const CLEAR_ARM_MS = 3e3;
-    let clearArmed = false;
-    let clearTimer = null;
-    const scheduleTimer = (fn, ms) => typeof ctx.setTimeout === "function" ? ctx.setTimeout(fn, ms) : setTimeout(fn, ms);
-    const cancelTimer = (id) => {
-      if (typeof ctx.clearTimeout === "function") ctx.clearTimeout(id);
-      else clearTimeout(id);
-    };
-    function disarmClear() {
-      if (clearTimer !== null && clearTimer !== void 0) {
-        cancelTimer(clearTimer);
-        clearTimer = null;
-      }
-      if (!clearArmed) return;
-      clearArmed = false;
-      clearBtn.textContent = CLEAR_IDLE_TEXT;
-      clearBtn.removeAttribute?.("data-armed");
-    }
-    function readList() {
-      return normalizeFavorites(store.getShard(STORAGE_KEYS.FAVORITES, []));
-    }
-    function renderList() {
-      const list = readList();
-      countBadge.textContent = `\u5171 ${list.length} / 300 \u6761`;
-      clearBtn.disabled = list.length === 0;
-      if (clearBtn.disabled) disarmClear();
-      const shown = filterFavorites(list, searchInput.value);
-      listBox.replaceChildren();
-      if (!shown.length) {
-        const empty = doc.createElement("div");
-        empty.className = "dyex-hint";
-        empty.textContent = list.length ? "\u6CA1\u6709\u5339\u914D\u7684\u6536\u85CF" : "\u6682\u65E0\u6536\u85CF";
-        listBox.append(empty);
-        return;
-      }
-      for (const text of shown) {
-        const row = doc.createElement("div");
-        row.className = "dyex-fav-item dyex-row";
-        row.style.cssText = "display:flex;align-items:center;gap:6px;padding:3px 0;border-bottom:1px solid rgba(255,255,255,.08);";
-        const label = doc.createElement("span");
-        label.className = "dyex-fav-text";
-        label.style.cssText = "flex:1;min-width:0;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
-        label.textContent = text;
-        label.title = "\u70B9\u51FB\u586B\u5145\u5230\u53D1\u9001\u6846";
-        label.addEventListener("click", async () => {
-          const ok = await fillChat(text, { doc, signal: ctx.signal });
-          notify5(
-            ctx,
-            ok ? "\u5DF2\u586B\u5145\u5230\u53D1\u9001\u6846" : "\u586B\u5145\u5931\u8D25\uFF1A\u8BF7\u786E\u8BA4\u5DF2\u767B\u5F55\u6296\u97F3\uFF0C\u4E14\u804A\u5929\u8F93\u5165\u6846\u53EF\u7528",
-            ok ? "success" : "error"
-          );
-        });
-        const sendBtn = doc.createElement("button");
-        sendBtn.type = "button";
-        sendBtn.className = "dyex-btn dyex-btn-primary";
-        sendBtn.style.cssText = "padding:2px 8px;font-size:11px;";
-        sendBtn.textContent = "\u53D1\u9001";
-        sendBtn.title = "\u76F4\u63A5\u53D1\u9001\u8FD9\u6761\u6536\u85CF";
-        sendBtn.addEventListener("click", async () => {
-          const ok = await sender.sendChat(text, {
-            record: false,
-            source: "favorite",
-            allowExpand: true
-          });
-          if (!ok) notify5(ctx, "\u53D1\u9001\u5931\u8D25\uFF1A\u8BF7\u786E\u8BA4\u5DF2\u767B\u5F55\u6296\u97F3\uFF0C\u4E14\u804A\u5929\u8F93\u5165\u6846\u53EF\u7528", "error");
-        });
-        const delBtn = doc.createElement("button");
-        delBtn.type = "button";
-        delBtn.className = "dyex-btn";
-        delBtn.style.cssText = "padding:2px 8px;font-size:11px;";
-        delBtn.textContent = "\u5220\u9664";
-        delBtn.title = "\u4ECE\u6536\u85CF\u4E2D\u5220\u9664";
-        delBtn.addEventListener("click", () => {
-          store.setShard(STORAGE_KEYS.FAVORITES, removeFavorite(readList(), text));
-        });
-        row.append(label, sendBtn, delBtn);
-        listBox.append(row);
-      }
-    }
-    function handleAdd() {
-      const raw = addInput.value;
-      if (!raw.trim()) return;
-      const list = readList();
-      if (hasFavorite(list, raw)) {
-        addInput.value = "";
-        notify5(ctx, "\u8FD9\u6761\u5F39\u5E55\u5DF2\u5728\u6536\u85CF\u4E2D");
-        return;
-      }
-      store.setShard(STORAGE_KEYS.FAVORITES, addFavorite(list, raw));
-      addInput.value = "";
-      notify5(ctx, "\u5DF2\u6DFB\u52A0\u5230\u6536\u85CF", "success");
-    }
-    searchInput.addEventListener("input", renderList);
-    addBtn.addEventListener("click", handleAdd);
-    addInput.addEventListener("keydown", (e) => {
-      if (e.key !== "Enter") return;
-      e.preventDefault();
-      handleAdd();
-    });
-    clearBtn.addEventListener("click", () => {
-      const list = readList();
-      if (!list.length) {
-        disarmClear();
-        return;
-      }
-      if (!clearArmed) {
-        clearArmed = true;
-        clearBtn.textContent = CLEAR_ARMED_TEXT;
-        clearBtn.setAttribute?.("data-armed", "1");
-        clearTimer = scheduleTimer(() => {
-          clearTimer = null;
-          disarmClear();
-        }, CLEAR_ARM_MS);
-        return;
-      }
-      disarmClear();
-      store.setShard(STORAGE_KEYS.FAVORITES, []);
-      notify5(ctx, "\u5DF2\u6E05\u7A7A\u6536\u85CF");
-    });
-    renderList();
-    const offShard = store.onShardChange(STORAGE_KEYS.FAVORITES, renderList);
-    const cleanup = () => {
-      disarmClear();
-      offShard?.();
-    };
-    ctx.onCleanup?.(cleanup);
-    return cleanup;
-  }
-  var chatFavoritesModule = defineModule({
-    id: "chat-favorites",
-    name: "\u5F39\u5E55\u6536\u85CF",
-    tab: "interact",
-    order: 10,
-    routes: ["room"],
-    settings: {
-      dmFavorites: {
-        type: "array",
-        default: () => [],
-        storage: STORAGE_KEYS.FAVORITES,
-        normalize: normalizeFavorites
-      }
-    },
-    panel: {
-      id: "chat-favorites:panel",
-      title: "\u5F39\u5E55\u6536\u85CF",
-      tab: "interact",
-      order: 10,
-      render: renderFavoritesPanel
-    }
-  });
-  function renderHistoryPanel(container, ctx = {}) {
-    const doc = container.ownerDocument || document;
-    const store = ctx.storage || storage;
-    const { row: toggleRow, input: toggleInput } = makeCheckboxRow(
-      doc,
-      "chatHistoryKeys",
-      "\u8F93\u5165\u6846\u4E0A\u4E0B\u952E\uFF08\u2191/\u2193\uFF09\u8C03\u53D6\u5DF2\u53D1\u9001\u7684\u5F39\u5E55",
-      store
-    );
-    const capRow = doc.createElement("div");
-    capRow.className = "dyex-row";
-    capRow.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;";
-    const capLabel = doc.createElement("span");
-    capLabel.textContent = "\u5386\u53F2\u8BB0\u5F55\u5BB9\u91CF";
-    const capInput = doc.createElement("input");
-    capInput.type = "number";
-    capInput.className = "dyex-input";
-    capInput.min = String(HISTORY_CAPACITY_MIN);
-    capInput.max = String(HISTORY_CAPACITY_MAX);
-    capInput.step = "10";
-    capInput.style.width = "72px";
-    capInput.dataset.key = "chatHistoryMax";
-    capInput.value = String(getHistoryLimit(store));
-    capInput.addEventListener("change", () => {
-      const nextMax = store.setSetting("chatHistoryMax", Number(capInput.value) || HISTORY_CAPACITY_MAX);
-      capInput.value = String(nextMax);
-      const cur = getChatHistory(store);
-      if (cur.length > nextMax) {
-        store.setShard(STORAGE_KEYS.HISTORY, cur.slice(-nextMax));
-      }
-      updateCount();
-    });
-    const capUnit = doc.createElement("span");
-    capUnit.textContent = `\u6761\uFF08${HISTORY_CAPACITY_MIN}~${HISTORY_CAPACITY_MAX}\uFF09`;
-    capRow.append(capLabel, capInput, capUnit);
-    const statusRow = doc.createElement("div");
-    statusRow.className = "dyex-row";
-    statusRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;";
-    const countChip = doc.createElement("span");
-    countChip.className = "dyex-chip dyex-hint";
-    const clearBtn = doc.createElement("button");
-    clearBtn.type = "button";
-    clearBtn.className = "dyex-btn dyex-btn-danger";
-    clearBtn.textContent = "\u6E05\u7A7A\u5386\u53F2";
-    clearBtn.addEventListener("click", () => {
-      const list = getChatHistory(store);
-      if (!list.length) return;
-      clearChatHistory(store);
-      notify5(ctx, "\u5DF2\u6E05\u7A7A\u53D1\u9001\u5386\u53F2");
-    });
-    statusRow.append(countChip, clearBtn);
-    const hint = doc.createElement("div");
-    hint.className = "dyex-hint dyex-desc";
-    hint.textContent = "\u4EC5\u8BB0\u5F55\u624B\u52A8\u53D1\u9001\u7684\u5F39\u5E55\uFF0C+1 / \u6536\u85CF / \u5FAA\u73AF / \u798F\u888B\u53D1\u9001\u4E0D\u4F1A\u6C61\u67D3\u5386\u53F2";
-    container.append(toggleRow, capRow, statusRow, hint);
-    function updateCount() {
-      const list = getChatHistory(store);
-      const limit = getHistoryLimit(store);
-      countChip.textContent = `\u5DF2\u8BB0\u5F55 ${list.length} / ${limit} \u6761`;
-      clearBtn.disabled = list.length === 0;
-    }
-    updateCount();
-    const offSetting = (ctx.onSettingChange || store.onSettingChange)((key, value) => {
-      if (key === "chatHistoryKeys") toggleInput.checked = !!value;
-      else if (key === "chatHistoryMax") {
-        capInput.value = String(value ?? HISTORY_CAPACITY_MAX);
-        updateCount();
-      }
-    });
-    const offShard = store.onShardChange(STORAGE_KEYS.HISTORY, updateCount);
-    const cleanup = () => {
-      offSetting?.();
-      offShard?.();
-    };
-    ctx.onCleanup?.(cleanup);
-    return cleanup;
-  }
-  var chatHistoryModule = defineModule({
-    id: "chat-history",
-    name: "\u53D1\u9001\u5386\u53F2\uFF08\u2191/\u2193\uFF09",
-    tab: "interact",
-    order: 20,
-    routes: ["room"],
-    settings: {
-      chatHistoryKeys: { type: "boolean", default: true },
-      chatHistoryMax: {
-        type: "number",
-        min: HISTORY_CAPACITY_MIN,
-        max: HISTORY_CAPACITY_MAX,
-        integer: true,
-        default: HISTORY_CAPACITY_MAX
-      },
-      chatHistory: {
-        type: "array",
-        default: () => [],
-        storage: STORAGE_KEYS.HISTORY,
-        normalize: (raw) => normalizeHistory(raw, HISTORY_CAPACITY_MAX)
-      }
-    },
-    panel: {
-      id: "chat-history:panel",
-      title: "\u53D1\u9001\u5386\u53F2\uFF08\u2191/\u2193\uFF09",
-      tab: "interact",
-      order: 20,
-      render: renderHistoryPanel
-    },
-    mount(ctx) {
-      return mountChatHistory(ctx);
-    }
-  });
-  function renderLegacyLoopPanel(container, ctx = {}) {
-    const doc = container.ownerDocument || document;
-    const store = ctx.storage || storage;
-    const s = store.getSettings();
-    const textArea = doc.createElement("textarea");
-    textArea.className = "dyex-textarea";
-    textArea.dataset.key = "loopTexts";
-    textArea.placeholder = "\u4E00\u884C\u4E00\u6761";
-    textArea.value = String(s.loopTexts || "");
-    textArea.addEventListener("change", () => {
-      store.setSetting("loopTexts", textArea.value);
-    });
-    const gapRow = doc.createElement("div");
-    gapRow.className = "dyex-row";
-    gapRow.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;";
-    const gapLabel = doc.createElement("span");
-    gapLabel.textContent = "\u95F4\u9694";
-    const minInput = doc.createElement("input");
-    minInput.type = "number";
-    minInput.className = "dyex-input";
-    minInput.min = String(LOOP_MIN_FLOOR_MS);
-    minInput.step = "500";
-    minInput.style.width = "76px";
-    minInput.dataset.key = "loopMin";
-    minInput.value = String(s.loopMin ?? 3e3);
-    const tilde = doc.createElement("span");
-    tilde.textContent = "~";
-    const maxInput = doc.createElement("input");
-    maxInput.type = "number";
-    maxInput.className = "dyex-input";
-    maxInput.min = String(LOOP_MIN_FLOOR_MS);
-    maxInput.step = "500";
-    maxInput.style.width = "76px";
-    maxInput.dataset.key = "loopMax";
-    maxInput.value = String(s.loopMax ?? 5e3);
-    const msLabel = doc.createElement("span");
-    msLabel.textContent = "ms\uFF08\u6700\u4F4E 1000\uFF09";
-    gapRow.append(gapLabel, minInput, tilde, maxInput, msLabel);
-    minInput.addEventListener("change", () => {
-      store.setSetting("loopMin", Number(minInput.value) || 0);
-      const latest = store.getSettings();
-      minInput.value = String(latest.loopMin);
-      maxInput.value = String(latest.loopMax);
-    });
-    maxInput.addEventListener("change", () => {
-      store.setSetting("loopMax", Number(maxInput.value) || 0);
-      const latest = store.getSettings();
-      minInput.value = String(latest.loopMin);
-      maxInput.value = String(latest.loopMax);
-    });
-    const optRow = doc.createElement("div");
-    optRow.className = "dyex-row";
-    optRow.style.cssText = "display:flex;align-items:center;gap:8px;flex-wrap:wrap;";
-    const limitLabel = doc.createElement("span");
-    limitLabel.textContent = "\u9650\u65F6";
-    const limitInput = doc.createElement("input");
-    limitInput.type = "number";
-    limitInput.className = "dyex-input";
-    limitInput.min = String(LOOP_LIMIT_MIN_FLOOR);
-    limitInput.style.width = "64px";
-    limitInput.dataset.key = "loopLimitMin";
-    limitInput.value = String(s.loopLimitMin ?? 5);
-    limitInput.addEventListener("change", () => {
-      const next = store.setSetting("loopLimitMin", Number(limitInput.value) || 0);
-      limitInput.value = String(next);
-    });
-    const limitUnit = doc.createElement("span");
-    limitUnit.textContent = "\u5206\u949F";
-    const randWrap = doc.createElement("label");
-    randWrap.className = "dyex-label";
-    randWrap.style.cssText = "display:inline-flex;align-items:center;gap:4px;cursor:pointer;margin-left:8px;";
-    const randInput = doc.createElement("input");
-    randInput.type = "checkbox";
-    randInput.className = "dyex-switch";
-    randInput.dataset.key = "loopRandom";
-    randInput.checked = !!s.loopRandom;
-    randInput.addEventListener("change", () => {
-      store.setSetting("loopRandom", randInput.checked);
-    });
-    const randText = doc.createElement("span");
-    randText.textContent = "\u968F\u673A\u987A\u5E8F";
-    randWrap.append(randInput, randText);
-    optRow.append(limitLabel, limitInput, limitUnit, randWrap);
-    const actionRow = doc.createElement("div");
-    actionRow.className = "dyex-row";
-    const toggleBtn = doc.createElement("button");
-    toggleBtn.type = "button";
-    toggleBtn.className = "dyex-btn dyex-btn-primary";
-    const syncBtn = (running2) => {
-      toggleBtn.textContent = running2 ? "\u505C\u6B62\u53D1\u9001" : "\u5F00\u59CB\u53D1\u9001";
-      toggleBtn.className = running2 ? "dyex-btn dyex-btn-danger" : "dyex-btn dyex-btn-primary";
-    };
-    syncBtn(isLoopRunning());
-    toggleBtn.addEventListener("click", () => {
-      if (isLoopRunning()) stopLoop();
-      else startLoop({ storage: store, eventBus: ctx.eventBus, chatSender: ctx.chatSender });
-    });
-    actionRow.append(toggleBtn);
-    container.append(textArea, gapRow, optRow, actionRow);
-    const offLoop = onLoopState(syncBtn);
-    const offSetting = (ctx.onSettingChange || store.onSettingChange)((key, value) => {
-      if (key === "loopTexts") textArea.value = String(value || "");
-      else if (key === "loopMin") minInput.value = String(value);
-      else if (key === "loopMax") maxInput.value = String(value);
-      else if (key === "loopLimitMin") limitInput.value = String(value);
-      else if (key === "loopRandom") randInput.checked = !!value;
-    });
-    const cleanup = () => {
-      offLoop?.();
-      offSetting?.();
-    };
-    ctx.onCleanup?.(cleanup);
-    return cleanup;
-  }
-  var legacyChatLoopModule = defineModule({
-    id: "legacy-chat-loop",
-    name: "\u5FAA\u73AF\u53D1\u9001\u5F39\u5E55",
-    tab: "interact",
-    order: 30,
-    routes: ["room"],
-    settings: {
-      loopTexts: { type: "string", default: "" },
-      loopMin: { type: "number", min: 1e3, max: 6e5, integer: true, default: 3e3 },
-      loopMax: { type: "number", min: 1e3, max: 6e5, integer: true, default: 5e3 },
-      loopLimitMin: { type: "number", min: 1, max: 1440, integer: true, default: 5 },
-      loopRandom: { type: "boolean", default: false }
-    },
-    panel: {
-      id: "legacy-chat-loop:panel",
-      title: "\u5FAA\u73AF\u53D1\u9001\u5F39\u5E55\uFF08\u9700\u767B\u5F55\uFF09",
-      tab: "interact",
-      order: 30,
-      render: renderLegacyLoopPanel
-    },
-    mount(ctx) {
-      return mountLegacyChatLoop(ctx);
-    }
-  });
-  var module_default5 = [
-    chatSenderLegacyModule,
-    chatShieldModule,
-    legacyChatHoverBtnsModule,
-    chatFavoritesModule,
-    chatHistoryModule,
-    legacyChatLoopModule
-  ];
-
-  // src/packages/ChatOverlayBar/module.js
-  var module_exports6 = {};
-  __export(module_exports6, {
-    default: () => module_default6
-  });
-
   // src/lib/chatFilterPro.js
   var PLUS1_COOLDOWN_MS = 800;
   var BLACKLIST_GLOBAL_MAX = 500;
@@ -10690,10 +11094,10 @@
   var GIFT_PHRASE_RE = /^(?:送出了|赠送了|送给|打赏了)\b|^(?:送出了|赠送了|送给|打赏了)/;
   var GIFT_INLINE_RE = /\s+(?:送出了|赠送了|送给|打赏了)\s*/;
   var LIKE_EXACT_RE = /^(?:为主播|给主播)?(?:点赞了(?:直播间)?|点了赞)$/;
-  var SHARE_EXACT_RE = /^分享了(?:直播间|本场直播|这场直播)$/;
+  var SHARE_EXACT_RE = /^(?:分享|推荐)了(?:直播间|本场直播|这场直播|直播)$/;
   var FOLLOW_EXACT_RE = /^关注了(?:主播|直播间|TA|ta)$/;
   var LIKE_SUFFIX_RE = /(?:为主播点赞了|给主播点赞了|给主播点了赞|点赞了直播间|点赞了)$/;
-  var SHARE_SUFFIX_RE = /(?:分享了直播间|分享了本场直播|分享了这场直播)$/;
+  var SHARE_SUFFIX_RE = /(?:分享|推荐)了(?:直播间|本场直播|这场直播|直播)$/;
   var FOLLOW_SUFFIX_RE = /(?:关注了主播|关注了直播间|关注了TA|关注了ta)$/;
   function cleanInvisible(str) {
     return String(str == null ? "" : str).replace(INVISIBLE_CHARS_RE, "");
@@ -10782,7 +11186,8 @@
   function isLikeShareFollowSpam(rawText, opts = {}) {
     return detectSystemSpamKind(rawText, opts) !== null;
   }
-  function isEnterRowText(rawText) {
+  function isEnterRowText(rawText, { hasChatContentNode = false } = {}) {
+    if (hasChatContentNode) return false;
     const raw = normalizeChatText(rawText);
     if (!raw) return false;
     if (COLON_SPLIT_RE.test(raw)) return false;
@@ -11231,16 +11636,15 @@
 #chatroom .webcast-chatroom,
 #RightBackgroundLayout .webcast-chatroom > :has(.webcast-chatroom___list):not(.webcast-chatroom___input-container),
 #chatroom .webcast-chatroom > :has(.webcast-chatroom___list):not(.webcast-chatroom___input-container) {
-  flex: 1 1 auto !important;
-  height: auto !important;
+  flex: 1 1 0% !important;
   min-height: 0 !important;
   max-height: none !important;
 }
 
 #RightBackgroundLayout .webcast-chatroom___list:first-of-type,
 #chatroom .webcast-chatroom___list:first-of-type {
-  flex: 1 1 0 !important;
-  min-height: 120px !important;
+  flex: 1 1 0% !important;
+  min-height: 0 !important;
   max-height: none !important;
 }`;
   }
@@ -11255,11 +11659,10 @@
   }
   function buildSafeHideModeCss(mode = "collapse", { includeSpamRule = false } = {}) {
     if (mode === "visibility") {
-      return `/* F051: \u865A\u62DF\u5217\u8868\u5B89\u5168\u5360\u4F4D\u9690\u85CF\uFF08\u4FDD\u7559\u884C\u9AD8\u9632\u6EDA\u52A8\u6296\u52A8\uFF0C\u7EDD\u4E0D\u8C03\u7528 .remove()\uFF09 */
+      return `/* F051: \u865A\u62DF\u5217\u8868\u5B89\u5168\u5360\u4F4D\u9690\u85CF\uFF08\u4FDD\u7559\u539F\u751F display \u4E0E\u884C\u9AD8\u9632\u6EDA\u52A8\u6296\u52A8\uFF0C\u7EDD\u4E0D\u8C03\u7528 .remove()\uFF09 */
 .webcast-chatroom___item[data-dyex-purify-spam="1"],
 .webcast-chatroom___item[data-dyex-blocked="1"],
 .webcast-chatroom___item[data-dyex-hidden="1"] {
-  display: block !important;
   visibility: hidden !important;
   pointer-events: none !important;
   user-select: none !important;
@@ -11267,7 +11670,7 @@
     }
     if (!includeSpamRule) return "";
     return `/* F051: \u70B9\u8D5E/\u5206\u4EAB/\u5173\u6CE8\u6D41\u6C34\u6298\u53E0\u9690\u85CF\uFF08\u7EDD\u4E0D\u8C03\u7528 .remove()\uFF09 */
-.webcast-chatroom___item[data-dyex-purify-spam="1"] {
+:root:not([data-dyex-safe-hide="visibility"]) .webcast-chatroom___item[data-dyex-purify-spam="1"] {
   display: none !important;
 }`;
   }
@@ -11286,6 +11689,961 @@
     if (hideCss) parts.push(hideCss);
     return parts.join("\n\n");
   }
+
+  // src/packages/Chat/Shield.js
+  var ITEM = ".webcast-chatroom___item";
+  var SYSTEM_MSG = ".webcast-chatroom__room-message";
+  var LIST = ".webcast-chatroom___list";
+  var CONTENT_EMOJI_SEL = ".webcast-chatroom___content-with-emoji-text";
+  var BTN_ATTR = "data-dyex-btn";
+  var HIDDEN_ATTR = "data-dyex-hidden";
+  var SHIELD_STYLE_ID = "dyex-chat-shield-hide";
+  var SHIELD_HIDE_CSS = `:root:not([data-dyex-safe-hide="visibility"]) .webcast-chatroom___item[${HIDDEN_ATTR}="1"] { display: none !important; }`;
+  var ENTER_BANNER_ROOTS = ["#chatroom", "#RightBackgroundLayout"];
+  var ENTER_BANNER_TOKENS = ["enter_honor_level", "webcast/enter_"];
+  var ENTER_BANNER_GUARD = ':not(.webcast-chatroom):not(.webcast-chatroom *):not(:has([data-e2e="live-room-audience"])):not(:has(.webcast-chatroom)):not(:has(.webcast-chatroom___list)):not(:has(.webcast-chatroom___input-container))';
+  var SHIELD_ENTER_BANNER_CSS = ENTER_BANNER_ROOTS.flatMap(
+    (root) => ENTER_BANNER_TOKENS.flatMap((token) => [
+      `${root} :has(> [style*="${token}" i])${ENTER_BANNER_GUARD}`,
+      `${root} :has(> * > [style*="${token}" i])${ENTER_BANNER_GUARD}`,
+      `${root} [style*="${token}" i]${ENTER_BANNER_GUARD}`,
+      `${root} [src*="${token}" i]${ENTER_BANNER_GUARD}`
+    ])
+  ).join(",\n") + " { display: none !important; }";
+  function buildShieldStyleCss(settings) {
+    const parts = [SHIELD_HIDE_CSS];
+    if (settings?.shieldEnter) {
+      parts.push(SHIELD_ENTER_BANNER_CSS);
+    }
+    return parts.join("\n\n");
+  }
+  var SHIELD_RESCAN_KEYS = /* @__PURE__ */ new Set([
+    "shieldKeywords",
+    "shieldLevelBelow",
+    "shieldEnter",
+    "shieldRepeat",
+    "simpleMode"
+  ]);
+  function getItemText(item) {
+    if (!isElement(item)) return "";
+    const hasBtn = typeof item.querySelector === "function" && !!item.querySelector(`[${BTN_ATTR}]`);
+    if (!hasBtn) {
+      return String(item.textContent || "").replace(/\s+/g, " ").trim();
+    }
+    const parts = [];
+    const walk = (node) => {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        parts.push(String(node.nodeValue || ""));
+        return;
+      }
+      if (isElement(node)) {
+        if (typeof node.hasAttribute === "function" && node.hasAttribute(BTN_ATTR)) return;
+        const children = node.childNodes || [];
+        for (let i = 0; i < children.length; i += 1) {
+          walk(children[i]);
+        }
+      }
+    };
+    walk(item);
+    return parts.join("").replace(/\s+/g, " ").trim();
+  }
+  function getContentOnly(text) {
+    const m = String(text || "").match(/^[^：:]{1,40}[：:]\s*(.+)$/);
+    return m ? m[1] : String(text || "");
+  }
+  function isGiftMessage(item, preExtractedText = null, hasChatContentNode = null) {
+    if (!isElement(item)) return false;
+    const hasContent = hasChatContentNode !== null ? hasChatContentNode : !!item.querySelector?.(CONTENT_EMOJI_SEL);
+    if (hasContent) return false;
+    const text = preExtractedText !== null ? preExtractedText : getItemText(item);
+    return /[：:]\s*(送出了|赠送了|送给)/.test(text);
+  }
+  function mountChatShield(ctx = {}) {
+    const doc = ctx.doc || (typeof document !== "undefined" ? document : null);
+    if (!doc) return () => {
+    };
+    const store = ctx.storage || storage;
+    const styleSvc = ctx.styles || styles_exports;
+    const signal = ctx.signal || null;
+    const getS = () => typeof ctx.getSettings === "function" ? ctx.getSettings() : store.getSettings();
+    let cleaned = false;
+    const isAborted = () => !!signal?.aborted || cleaned;
+    let rules = [];
+    let rulesRaw = null;
+    let rulesVersion = 1;
+    const isRepeat = createRepeatFilter(1e4);
+    let itemCache = /* @__PURE__ */ new WeakMap();
+    let appliedCss = "";
+    function refreshRules() {
+      const raw = getS().shieldKeywords;
+      if (raw !== rulesRaw) {
+        rulesRaw = raw;
+        rules = parseKeywords(raw);
+      }
+    }
+    function hasActiveShieldRules() {
+      refreshRules();
+      const s = getS();
+      return !!(rules.length > 0 || Number(s.shieldLevelBelow) > 0 || s.shieldEnter || s.shieldRepeat || s.simpleMode);
+    }
+    function syncStyle() {
+      if (isAborted() || !doc.head) return;
+      if (hasActiveShieldRules()) {
+        const nextCss = buildShieldStyleCss(getS());
+        if (nextCss !== appliedCss) {
+          styleSvc.applyStyle(doc.head, SHIELD_STYLE_ID, nextCss);
+          appliedCss = nextCss;
+        }
+      } else if (appliedCss) {
+        styleSvc.removeStyle(doc.head, SHIELD_STYLE_ID);
+        appliedCss = "";
+      }
+    }
+    function clearAllHiddenMarkers() {
+      try {
+        doc.querySelectorAll?.(`[${HIDDEN_ATTR}]`).forEach((el2) => {
+          if (isElement(el2)) el2.removeAttribute(HIDDEN_ATTR);
+        });
+      } catch {
+      }
+      itemCache = /* @__PURE__ */ new WeakMap();
+    }
+    function shouldHide(item, { text, hasChatContentNode, isSecondary, levelSrc, settings }) {
+      if (item.matches?.(SYSTEM_MSG) || item.querySelector?.(SYSTEM_MSG)) return false;
+      if (settings.simpleMode && isGiftMessage(item, text, hasChatContentNode)) return true;
+      if (settings.shieldEnter && isEnterRowText(text, { hasChatContentNode })) return true;
+      if (Number(settings.shieldLevelBelow) > 0 && levelSrc) {
+        const level = parseLevelFromSrc(levelSrc);
+        if (level !== null && level < Number(settings.shieldLevelBelow)) return true;
+      }
+      const content = getContentOnly(text);
+      if (rules.length && matchKeywords(content, rules)) return true;
+      if (settings.shieldRepeat && !isSecondary && isRepeat(content)) return true;
+      return false;
+    }
+    function evaluateItem(item, isSecondary = false) {
+      if (isAborted() || !isElement(item)) return;
+      if (!hasActiveShieldRules()) {
+        if (item.hasAttribute?.(HIDDEN_ATTR)) item.removeAttribute(HIDDEN_ATTR);
+        return;
+      }
+      const s = getS();
+      const rawText = normalizeChatText(getItemText(item));
+      const hasChatContentNode = typeof item.querySelector === "function" && !!item.querySelector(CONTENT_EMOJI_SEL);
+      let levelSrc = "";
+      if (Number(s.shieldLevelBelow) > 0 && typeof item.querySelector === "function") {
+        const img = item.querySelector('img[src*="user_grade_level"]');
+        levelSrc = img?.getAttribute?.("src") || "";
+      }
+      const sig = `${rulesVersion}\0${isSecondary ? 1 : 0}\0${hasChatContentNode ? 1 : 0}\0${levelSrc}\0${rawText}`;
+      if (itemCache.get(item) === sig) return;
+      itemCache.set(item, sig);
+      if (shouldHide(item, { text: rawText, hasChatContentNode, isSecondary, levelSrc, settings: s })) {
+        if (item.getAttribute?.(HIDDEN_ATTR) !== "1") {
+          item.setAttribute?.(HIDDEN_ATTR, "1");
+        }
+      } else if (item.hasAttribute?.(HIDDEN_ATTR)) {
+        item.removeAttribute?.(HIDDEN_ATTR);
+      }
+    }
+    function isSecondaryItem(item, primaryList) {
+      if (!primaryList || typeof item?.closest !== "function") return false;
+      const owningList = item.closest(LIST);
+      return !!owningList && owningList !== primaryList;
+    }
+    function scanList(targetList = null) {
+      if (isAborted()) return;
+      if (!hasActiveShieldRules()) {
+        clearAllHiddenMarkers();
+        return;
+      }
+      const scope = targetList || doc;
+      const primaryList = chatObs.getListElement?.() || null;
+      try {
+        scope.querySelectorAll?.(ITEM).forEach((el2) => {
+          evaluateItem(el2, isSecondaryItem(el2, primaryList));
+        });
+      } catch {
+      }
+    }
+    const ownsObserver = !ctx.chatObserver;
+    const chatObs = ctx.chatObserver || createChatObserver({
+      doc,
+      MutationObserverCtor: ctx.MutationObserverCtor,
+      setIntervalFn: typeof ctx.setInterval === "function" ? ctx.setInterval : (fn, ms) => setInterval(fn, ms),
+      clearIntervalFn: typeof ctx.clearInterval === "function" ? ctx.clearInterval : (id) => clearInterval(id),
+      listSelector: LIST,
+      itemSelector: ITEM
+    });
+    syncStyle();
+    const unsubObs = chatObs.subscribe({
+      id: "chat-shield",
+      signal,
+      includeSecondaryLists: true,
+      isActive: () => !isAborted() && hasActiveShieldRules(),
+      onItems(items, sourceList) {
+        if (isAborted() || !hasActiveShieldRules()) return;
+        const primaryList = chatObs.getListElement?.() || null;
+        const isSecondary = !!primaryList && !!sourceList && sourceList !== primaryList;
+        items.forEach((el2) => evaluateItem(el2, isSecondary));
+      },
+      onListChange(listEl) {
+        if (isAborted()) return;
+        if (listEl && hasActiveShieldRules()) {
+          scanList(doc);
+        }
+      }
+    });
+    function rescanAll() {
+      if (isAborted()) return;
+      rulesVersion += 1;
+      refreshRules();
+      syncStyle();
+      chatObs.refresh();
+      if (!hasActiveShieldRules()) {
+        clearAllHiddenMarkers();
+        return;
+      }
+      scanList(doc);
+    }
+    const unsubSetting = (ctx.onSettingChange || store.onSettingChange)((key) => {
+      if (!isAborted() && SHIELD_RESCAN_KEYS.has(key)) rescanAll();
+    });
+    const dispose = () => {
+      if (cleaned) return;
+      cleaned = true;
+      signal?.removeEventListener?.("abort", dispose);
+      unsubObs?.();
+      if (ownsObserver) chatObs.destroy();
+      if (typeof ctx.onSettingChange !== "function") unsubSetting?.();
+      clearAllHiddenMarkers();
+      if (appliedCss && doc.head) {
+        styleSvc.removeStyle(doc.head, SHIELD_STYLE_ID);
+        appliedCss = "";
+      }
+    };
+    signal?.addEventListener?.("abort", dispose, { once: true });
+    ctx.onCleanup?.(dispose);
+    return dispose;
+  }
+
+  // src/packages/Chat/History.js
+  var ZERO_WIDTH3 = String.fromCharCode(8203);
+  var INPUT_BOX = ".webcast-chatroom___input-container";
+  var USER_EDIT_MS = 300;
+  var WRITE_DEBOUNCE_MS = 50;
+  var REPEAT_MIN_MS = 150;
+  var REATTACH_POLL_MS = 1500;
+  function readEditorText(el2) {
+    if (!el2) return "";
+    const raw = typeof el2.innerText === "string" ? el2.innerText : el2.textContent || "";
+    return raw.split(ZERO_WIDTH3).join("").replace(/\s+/g, " ").trim();
+  }
+  function createChatHistoryController({
+    doc = typeof document !== "undefined" ? document : null,
+    signal = null,
+    chatObserver: chatObserver2 = null,
+    getHistory = () => getChatHistory(),
+    isKeysEnabled = () => !!storage.getSettings().chatHistoryKeys,
+    recordSentFn = (text) => recordSent(text),
+    isSelfSendRecentFn = () => isSelfSendRecent(),
+    findInputFn = (d) => findChatInput(d),
+    setEditorTextFn = (el2, text) => setEditorText(el2, text),
+    MutationObserverCtor = typeof MutationObserver === "function" ? MutationObserver : null,
+    setIntervalFn = (fn, ms) => setInterval(fn, ms),
+    clearIntervalFn = (id) => clearInterval(id),
+    setTimeoutFn = (fn, ms) => setTimeout(fn, ms),
+    clearTimeoutFn = (id) => clearTimeout(id),
+    now = () => Date.now()
+  } = {}) {
+    let browseIndex = null;
+    let applied = null;
+    let tracked = "";
+    let trackedEl = null;
+    let userDeletedAt = 0;
+    let writeTimer = null;
+    let lastStepAt = 0;
+    let observedBox = null;
+    let boxObserver = null;
+    let observedBoxParent = null;
+    let parentObserver = null;
+    let unsubListChange = null;
+    let pollTimer = null;
+    let attachCount = 0;
+    let disposed = false;
+    const isDead = () => disposed || !!signal?.aborted;
+    function resetBrowse() {
+      browseIndex = null;
+      applied = null;
+    }
+    function clearWriteTimer() {
+      if (writeTimer !== null && writeTimer !== void 0) {
+        clearTimeoutFn(writeTimer);
+        writeTimer = null;
+      }
+    }
+    function flushWrite(el2) {
+      writeTimer = null;
+      if (isDead() || !el2 || !el2.isConnected) {
+        resetBrowse();
+        return;
+      }
+      if (browseIndex === null) {
+        const current2 = readEditorText(el2);
+        if (current2 === "" || current2 === applied) setEditorTextFn(el2, "");
+        applied = null;
+        return;
+      }
+      const list = getHistory();
+      const target = list[browseIndex];
+      const current = readEditorText(el2);
+      if (target === void 0 || current !== "" && current !== applied) {
+        resetBrowse();
+        return;
+      }
+      setEditorTextFn(el2, target);
+      applied = target;
+    }
+    function scheduleWrite(el2) {
+      clearWriteTimer();
+      writeTimer = setTimeoutFn(() => flushWrite(el2), WRITE_DEBOUNCE_MS);
+    }
+    function trackText() {
+      if (isDead()) return;
+      const el2 = findInputFn(doc);
+      if (!el2 || !el2.isConnected) {
+        tracked = "";
+        trackedEl = null;
+        return;
+      }
+      if (trackedEl && trackedEl !== el2) {
+        trackedEl = el2;
+        tracked = readEditorText(el2);
+        resetBrowse();
+        return;
+      }
+      trackedEl = el2;
+      const current = readEditorText(el2);
+      if (current === tracked) return;
+      const prev = tracked;
+      tracked = current;
+      if (!prev || current) return;
+      if (isSelfSendRecentFn()) return;
+      if (now() - userDeletedAt < USER_EDIT_MS) return;
+      recordSentFn(prev);
+    }
+    function syncParentObserver(box) {
+      const parent = box && isElement(box.parentElement) && box.parentElement !== box ? box.parentElement : null;
+      if (parent === observedBoxParent && (!observedBoxParent || observedBoxParent.isConnected !== false)) {
+        return;
+      }
+      parentObserver?.disconnect();
+      parentObserver = null;
+      observedBoxParent = parent && parent.isConnected !== false ? parent : null;
+      if (observedBoxParent && MutationObserverCtor) {
+        try {
+          parentObserver = new MutationObserverCtor(() => {
+            if (!isDead()) ensureAttached();
+          });
+          parentObserver.observe(observedBoxParent, { childList: true, subtree: false });
+        } catch {
+        }
+      }
+    }
+    function ensureAttached() {
+      if (isDead() || !doc || typeof doc.querySelector !== "function") return false;
+      const box = doc.querySelector(INPUT_BOX) || findInputFn(doc);
+      if (box && box === observedBox && box.isConnected !== false) {
+        syncParentObserver(box);
+        return true;
+      }
+      boxObserver?.disconnect();
+      boxObserver = null;
+      observedBox = null;
+      if (!box || box.isConnected === false) {
+        syncParentObserver(null);
+        tracked = "";
+        trackedEl = null;
+        return false;
+      }
+      observedBox = box;
+      syncParentObserver(box);
+      const currentInput = findInputFn(doc);
+      trackedEl = currentInput && currentInput.isConnected !== false ? currentInput : null;
+      tracked = trackedEl ? readEditorText(trackedEl) : "";
+      resetBrowse();
+      if (MutationObserverCtor) {
+        try {
+          boxObserver = new MutationObserverCtor(() => trackText());
+          boxObserver.observe(box, {
+            childList: true,
+            subtree: true,
+            characterData: true
+          });
+          attachCount += 1;
+        } catch {
+        }
+      }
+      return true;
+    }
+    function onFocusIn(e) {
+      if (isDead()) return;
+      const target = e?.target;
+      const el2 = isElement(target) && typeof target.closest === "function" ? target.closest(CHAT_EDITOR) : null;
+      if (el2) ensureAttached();
+    }
+    function onKeyDown(e) {
+      if (isDead()) return;
+      if (e.isComposing || e.keyCode === 229) return;
+      const target = e.target;
+      const el2 = isElement(target) && typeof target.closest === "function" ? target.closest(CHAT_EDITOR) : null;
+      if (!el2) return;
+      ensureAttached();
+      if (e.key === "Backspace" || e.key === "Delete" || (e.ctrlKey || e.metaKey) && String(e.key).toLowerCase() === "x") {
+        userDeletedAt = now();
+      }
+      if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+      if (!isKeysEnabled()) return;
+      const list = getHistory();
+      if (!list.length) return;
+      const dir = e.key === "ArrowUp" ? -1 : 1;
+      const text = readEditorText(el2);
+      const writing = writeTimer !== null;
+      const browsing = browseIndex !== null && (text === applied || writing && text === "");
+      if (dir < 0) {
+        if (!browsing && text !== "") return;
+      } else if (!browsing) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      const ts = now();
+      if (e.repeat && ts - lastStepAt < REPEAT_MIN_MS) return;
+      lastStepAt = ts;
+      if (!browsing) resetBrowse();
+      browseIndex = nextHistoryIndex(browseIndex, list.length, dir);
+      scheduleWrite(el2);
+    }
+    function start() {
+      if (isDead()) return;
+      if (doc && typeof doc.addEventListener === "function") {
+        doc.addEventListener("keydown", onKeyDown, true);
+        doc.addEventListener("focusin", onFocusIn, true);
+      }
+      ensureAttached();
+      if (chatObserver2 && typeof chatObserver2.onListChange === "function") {
+        unsubListChange = chatObserver2.onListChange(() => {
+          if (!isDead()) ensureAttached();
+        }, { signal });
+      } else {
+        pollTimer = setIntervalFn(ensureAttached, REATTACH_POLL_MS);
+      }
+      signal?.addEventListener?.("abort", dispose, { once: true });
+    }
+    function dispose() {
+      if (disposed) return;
+      disposed = true;
+      clearWriteTimer();
+      unsubListChange?.();
+      unsubListChange = null;
+      if (pollTimer !== null && pollTimer !== void 0) {
+        clearIntervalFn(pollTimer);
+        pollTimer = null;
+      }
+      boxObserver?.disconnect();
+      boxObserver = null;
+      observedBox = null;
+      parentObserver?.disconnect();
+      parentObserver = null;
+      observedBoxParent = null;
+      if (doc && typeof doc.removeEventListener === "function") {
+        doc.removeEventListener("keydown", onKeyDown, true);
+        doc.removeEventListener("focusin", onFocusIn, true);
+      }
+      resetBrowse();
+      tracked = "";
+      trackedEl = null;
+    }
+    return {
+      start,
+      dispose,
+      ensureAttached,
+      trackText,
+      onKeyDown,
+      getObservedBox: () => observedBox,
+      getAttachCount: () => attachCount
+    };
+  }
+  function mountChatHistory(ctx = {}) {
+    const store = ctx.storage || storage;
+    const sender = ctx.chatSender || chatSender;
+    const signal = ctx.signal || null;
+    const ctrl = createChatHistoryController({
+      signal,
+      chatObserver: ctx.chatObserver || null,
+      getHistory: () => getChatHistory(store),
+      isKeysEnabled: () => !!store.getSettings().chatHistoryKeys,
+      recordSentFn: (text) => recordSent(text, store),
+      isSelfSendRecentFn: () => isSelfSendRecent(),
+      setIntervalFn: typeof ctx.setInterval === "function" ? ctx.setInterval : (fn, ms) => setInterval(fn, ms),
+      clearIntervalFn: (id) => clearInterval(id),
+      setTimeoutFn: typeof ctx.setTimeout === "function" ? ctx.setTimeout : (fn, ms) => setTimeout(fn, ms),
+      clearTimeoutFn: (id) => clearTimeout(id)
+    });
+    ctrl.start();
+    const unregRecorder = sender.registerHistoryRecorder((text) => recordSent(text, store));
+    let cleaned = false;
+    const dispose = () => {
+      if (cleaned) return;
+      cleaned = true;
+      unregRecorder?.();
+      ctrl.dispose();
+    };
+    ctx.onCleanup?.(dispose);
+    return dispose;
+  }
+
+  // src/packages/Chat/module.js
+  function notify2(ctx, message, type = "info") {
+    const bus = ctx?.eventBus || eventBus;
+    if (bus?.listenerCount?.("ui:toast") > 0) {
+      bus.emit("ui:toast", { message, msg: message, text: message, type });
+      return;
+    }
+    toast(message, type);
+  }
+  function makeCheckboxRow(doc, key, labelText, store) {
+    const row = doc.createElement("div");
+    row.className = "dyex-row";
+    const label = doc.createElement("label");
+    label.className = "dyex-label";
+    label.style.cssText = "display:flex;align-items:center;gap:8px;cursor:pointer;flex:1;";
+    const input = doc.createElement("input");
+    input.type = "checkbox";
+    input.className = "dyex-switch";
+    input.dataset.key = key;
+    input.checked = !!store.getSettings()[key];
+    input.addEventListener("change", () => {
+      store.setSetting(key, input.checked);
+    });
+    const text = doc.createElement("span");
+    text.textContent = labelText;
+    label.append(input, text);
+    row.append(label);
+    return { row, input };
+  }
+  var chatSenderLegacyModule = defineModule({
+    id: "chat-sender-legacy",
+    name: "\u57FA\u7840\u804A\u5929\u53D1\u9001\u7BA1\u7EBF",
+    tab: "interact",
+    order: 5,
+    routes: ["room"],
+    mount(ctx) {
+      const sender = ctx.chatSender || chatSender;
+      const dispose = registerLegacySenderTiers(sender, ctx.signal);
+      ctx.onCleanup?.(dispose);
+      return dispose;
+    }
+  });
+  function renderShieldPanel(container, ctx = {}) {
+    const doc = container.ownerDocument || document;
+    const store = ctx.storage || storage;
+    const { row: enterRow, input: enterInput } = makeCheckboxRow(
+      doc,
+      "shieldEnter",
+      "\u5C4F\u853D\u8FDB\u573A\u6D88\u606F",
+      store
+    );
+    const { row: repeatRow, input: repeatInput } = makeCheckboxRow(
+      doc,
+      "shieldRepeat",
+      "\u5C4F\u853D\u91CD\u590D\u5F39\u5E55\uFF0810 \u79D2\u5185\uFF09",
+      store
+    );
+    const levelRow = doc.createElement("div");
+    levelRow.className = "dyex-row";
+    levelRow.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;";
+    const levelPrefix = doc.createElement("span");
+    levelPrefix.textContent = "\u5C4F\u853D\u7B49\u7EA7\u4F4E\u4E8E";
+    const levelInput = doc.createElement("input");
+    levelInput.type = "number";
+    levelInput.className = "dyex-input";
+    levelInput.min = "0";
+    levelInput.max = "80";
+    levelInput.style.width = "68px";
+    levelInput.dataset.key = "shieldLevelBelow";
+    levelInput.value = String(store.getSettings().shieldLevelBelow ?? 0);
+    levelInput.addEventListener("change", () => {
+      const next = store.setSetting("shieldLevelBelow", Number(levelInput.value) || 0);
+      levelInput.value = String(next);
+    });
+    const levelSuffix = doc.createElement("span");
+    levelSuffix.textContent = "\u7684\u7528\u6237\uFF080=\u4E0D\u9650\uFF09";
+    levelRow.append(levelPrefix, levelInput, levelSuffix);
+    const kwTip = doc.createElement("div");
+    kwTip.className = "dyex-hint dyex-desc";
+    kwTip.textContent = "\u5173\u952E\u8BCD\u5C4F\u853D\uFF08\u4E00\u884C\u4E00\u6761\uFF0C/\u6B63\u5219/ \u4EA6\u53EF\uFF09";
+    const kwArea = doc.createElement("textarea");
+    kwArea.className = "dyex-textarea";
+    kwArea.dataset.key = "shieldKeywords";
+    kwArea.placeholder = "\u4F8B\u5982\uFF1A\u5237\u5C4F\n/^6{3,}$/";
+    kwArea.value = String(store.getSettings().shieldKeywords || "");
+    kwArea.addEventListener("change", () => {
+      store.setSetting("shieldKeywords", kwArea.value);
+    });
+    const scopeTip = doc.createElement("div");
+    scopeTip.className = "dyex-hint dyex-desc";
+    scopeTip.textContent = "\u4EE5\u4E0A\u5C4F\u853D\u540C\u65F6\u4F5C\u7528\u4E8E\u753B\u9762\u60AC\u6D6E\u5F39\u5E55\u4E0E\u53F3\u4FA7\u804A\u5929\u5217\u8868";
+    container.append(enterRow, repeatRow, levelRow, kwTip, kwArea, scopeTip);
+    const off = (ctx.onSettingChange || store.onSettingChange)((key, value) => {
+      if (key === "shieldEnter") enterInput.checked = !!value;
+      else if (key === "shieldRepeat") repeatInput.checked = !!value;
+      else if (key === "shieldLevelBelow") levelInput.value = String(value ?? 0);
+      else if (key === "shieldKeywords") kwArea.value = String(value || "");
+    });
+    ctx.onCleanup?.(off);
+    return off;
+  }
+  var chatShieldModule = defineModule({
+    id: "chat-shield",
+    name: "\u5F39\u5E55\u4E0E\u516C\u5C4F\u5C4F\u853D",
+    tab: "danmaku",
+    order: 20,
+    routes: ["room"],
+    settings: {
+      shieldKeywords: { type: "string", default: "" },
+      shieldLevelBelow: { type: "number", min: 0, max: 80, integer: true, default: 0 },
+      shieldEnter: { type: "boolean", default: false },
+      shieldRepeat: { type: "boolean", default: false }
+    },
+    panel: {
+      id: "chat-shield:panel",
+      title: "\u5F39\u5E55\u4E0E\u516C\u5C4F\u5C4F\u853D",
+      tab: "danmaku",
+      order: 20,
+      render: renderShieldPanel
+    },
+    mount(ctx) {
+      return mountChatShield(ctx);
+    }
+  });
+  function renderFavoritesPanel(container, ctx = {}) {
+    const doc = container.ownerDocument || document;
+    const store = ctx.storage || storage;
+    const sender = ctx.chatSender || chatSender;
+    const headerRow = doc.createElement("div");
+    headerRow.className = "dyex-row";
+    headerRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;";
+    const countBadge = doc.createElement("span");
+    countBadge.className = "dyex-chip dyex-hint";
+    const clearBtn = doc.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.className = "dyex-btn dyex-btn-danger";
+    clearBtn.textContent = "\u6E05\u7A7A\u6536\u85CF";
+    headerRow.append(countBadge, clearBtn);
+    const searchRow = doc.createElement("div");
+    searchRow.className = "dyex-row";
+    const searchInput = doc.createElement("input");
+    searchInput.type = "text";
+    searchInput.className = "dyex-input";
+    searchInput.style.flex = "1";
+    searchInput.placeholder = "\u641C\u7D22\u6536\u85CF";
+    searchRow.append(searchInput);
+    const addRow = doc.createElement("div");
+    addRow.className = "dyex-row";
+    addRow.style.cssText = "display:flex;align-items:center;gap:6px;";
+    const addInput = doc.createElement("input");
+    addInput.type = "text";
+    addInput.className = "dyex-input";
+    addInput.style.flex = "1";
+    addInput.placeholder = "\u624B\u52A8\u6DFB\u52A0\u4E00\u6761\u6536\u85CF";
+    const addBtn = doc.createElement("button");
+    addBtn.type = "button";
+    addBtn.className = "dyex-btn dyex-btn-primary";
+    addBtn.textContent = "\u6DFB\u52A0";
+    addRow.append(addInput, addBtn);
+    const listBox = doc.createElement("div");
+    listBox.className = "dyex-fav-list";
+    listBox.style.cssText = "max-height:180px;overflow-y:auto;margin:6px 0;";
+    const tip = doc.createElement("div");
+    tip.className = "dyex-hint dyex-desc";
+    tip.textContent = "\u60AC\u505C\u753B\u9762\u5F39\u5E55\u6216\u53F3\u4FA7\u804A\u5929\u6761\u76EE\u70B9\u300C\u6536\u85CF\u300D\u5373\u53EF\u52A0\u5165\uFF1B\u70B9\u5217\u8868\u6587\u5B57\u586B\u5145\u5230\u53D1\u9001\u6846";
+    container.append(headerRow, searchRow, addRow, listBox, tip);
+    const CLEAR_IDLE_TEXT = "\u6E05\u7A7A\u6536\u85CF";
+    const CLEAR_ARMED_TEXT = "\u786E\u8BA4\u6E05\u7A7A\uFF1F";
+    const CLEAR_ARM_MS = 3e3;
+    let clearArmed = false;
+    let clearTimer = null;
+    const scheduleTimer = (fn, ms) => typeof ctx.setTimeout === "function" ? ctx.setTimeout(fn, ms) : setTimeout(fn, ms);
+    const cancelTimer = (id) => {
+      if (typeof ctx.clearTimeout === "function") ctx.clearTimeout(id);
+      else clearTimeout(id);
+    };
+    function disarmClear() {
+      if (clearTimer !== null && clearTimer !== void 0) {
+        cancelTimer(clearTimer);
+        clearTimer = null;
+      }
+      if (!clearArmed) return;
+      clearArmed = false;
+      clearBtn.textContent = CLEAR_IDLE_TEXT;
+      clearBtn.removeAttribute?.("data-armed");
+    }
+    function readList() {
+      return normalizeFavorites(store.getShard(STORAGE_KEYS.FAVORITES, []));
+    }
+    function renderList() {
+      const list = readList();
+      countBadge.textContent = `\u5171 ${list.length} / 300 \u6761`;
+      clearBtn.disabled = list.length === 0;
+      if (clearBtn.disabled) disarmClear();
+      const shown = filterFavorites(list, searchInput.value);
+      listBox.replaceChildren();
+      if (!shown.length) {
+        const empty = doc.createElement("div");
+        empty.className = "dyex-hint";
+        empty.textContent = list.length ? "\u6CA1\u6709\u5339\u914D\u7684\u6536\u85CF" : "\u6682\u65E0\u6536\u85CF";
+        listBox.append(empty);
+        return;
+      }
+      for (const text of shown) {
+        const row = doc.createElement("div");
+        row.className = "dyex-fav-item dyex-row";
+        row.style.cssText = "display:flex;align-items:center;gap:6px;padding:3px 0;border-bottom:1px solid rgba(255,255,255,.08);";
+        const label = doc.createElement("span");
+        label.className = "dyex-fav-text";
+        label.style.cssText = "flex:1;min-width:0;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+        label.textContent = text;
+        label.title = "\u70B9\u51FB\u586B\u5145\u5230\u53D1\u9001\u6846";
+        label.addEventListener("click", async () => {
+          const ok = await fillChat(text, { doc, signal: ctx.signal });
+          notify2(
+            ctx,
+            ok ? "\u5DF2\u586B\u5145\u5230\u53D1\u9001\u6846" : "\u586B\u5145\u5931\u8D25\uFF1A\u8BF7\u786E\u8BA4\u5DF2\u767B\u5F55\u6296\u97F3\uFF0C\u4E14\u804A\u5929\u8F93\u5165\u6846\u53EF\u7528",
+            ok ? "success" : "error"
+          );
+        });
+        const sendBtn = doc.createElement("button");
+        sendBtn.type = "button";
+        sendBtn.className = "dyex-btn dyex-btn-primary";
+        sendBtn.style.cssText = "padding:2px 8px;font-size:11px;";
+        sendBtn.textContent = "\u53D1\u9001";
+        sendBtn.title = "\u76F4\u63A5\u53D1\u9001\u8FD9\u6761\u6536\u85CF";
+        sendBtn.addEventListener("click", async () => {
+          const ok = await sender.sendChat(text, {
+            record: false,
+            source: "favorite",
+            allowExpand: true
+          });
+          if (!ok) notify2(ctx, "\u53D1\u9001\u5931\u8D25\uFF1A\u8BF7\u786E\u8BA4\u5DF2\u767B\u5F55\u6296\u97F3\uFF0C\u4E14\u804A\u5929\u8F93\u5165\u6846\u53EF\u7528", "error");
+        });
+        const delBtn = doc.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "dyex-btn";
+        delBtn.style.cssText = "padding:2px 8px;font-size:11px;";
+        delBtn.textContent = "\u5220\u9664";
+        delBtn.title = "\u4ECE\u6536\u85CF\u4E2D\u5220\u9664";
+        delBtn.addEventListener("click", () => {
+          store.setShard(STORAGE_KEYS.FAVORITES, removeFavorite(readList(), text));
+        });
+        row.append(label, sendBtn, delBtn);
+        listBox.append(row);
+      }
+    }
+    function handleAdd() {
+      const raw = addInput.value;
+      if (!raw.trim()) return;
+      const list = readList();
+      if (hasFavorite(list, raw)) {
+        addInput.value = "";
+        notify2(ctx, "\u8FD9\u6761\u5F39\u5E55\u5DF2\u5728\u6536\u85CF\u4E2D");
+        return;
+      }
+      store.setShard(STORAGE_KEYS.FAVORITES, addFavorite(list, raw));
+      addInput.value = "";
+      notify2(ctx, "\u5DF2\u6DFB\u52A0\u5230\u6536\u85CF", "success");
+    }
+    searchInput.addEventListener("input", renderList);
+    addBtn.addEventListener("click", handleAdd);
+    addInput.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter") return;
+      e.preventDefault();
+      handleAdd();
+    });
+    clearBtn.addEventListener("click", () => {
+      const list = readList();
+      if (!list.length) {
+        disarmClear();
+        return;
+      }
+      if (!clearArmed) {
+        clearArmed = true;
+        clearBtn.textContent = CLEAR_ARMED_TEXT;
+        clearBtn.setAttribute?.("data-armed", "1");
+        clearTimer = scheduleTimer(() => {
+          clearTimer = null;
+          disarmClear();
+        }, CLEAR_ARM_MS);
+        return;
+      }
+      disarmClear();
+      store.setShard(STORAGE_KEYS.FAVORITES, []);
+      notify2(ctx, "\u5DF2\u6E05\u7A7A\u6536\u85CF");
+    });
+    renderList();
+    const offShard = store.onShardChange(STORAGE_KEYS.FAVORITES, renderList);
+    const cleanup = () => {
+      disarmClear();
+      offShard?.();
+    };
+    ctx.onCleanup?.(cleanup);
+    return cleanup;
+  }
+  var chatFavoritesModule = defineModule({
+    id: "chat-favorites",
+    name: "\u5F39\u5E55\u6536\u85CF",
+    tab: "interact",
+    order: 10,
+    routes: ["room"],
+    settings: {
+      dmFavorites: {
+        type: "array",
+        default: () => [],
+        storage: STORAGE_KEYS.FAVORITES,
+        normalize: normalizeFavorites
+      }
+    },
+    panel: {
+      id: "chat-favorites:panel",
+      title: "\u5F39\u5E55\u6536\u85CF",
+      tab: "interact",
+      order: 10,
+      render: renderFavoritesPanel
+    }
+  });
+  function renderHistoryPanel(container, ctx = {}) {
+    const doc = container.ownerDocument || document;
+    const store = ctx.storage || storage;
+    const { row: toggleRow, input: toggleInput } = makeCheckboxRow(
+      doc,
+      "chatHistoryKeys",
+      "\u8F93\u5165\u6846\u4E0A\u4E0B\u952E\uFF08\u2191/\u2193\uFF09\u8C03\u53D6\u5DF2\u53D1\u9001\u7684\u5F39\u5E55",
+      store
+    );
+    const capRow = doc.createElement("div");
+    capRow.className = "dyex-row";
+    capRow.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;";
+    const capLabel = doc.createElement("span");
+    capLabel.textContent = "\u5386\u53F2\u8BB0\u5F55\u5BB9\u91CF";
+    const capInput = doc.createElement("input");
+    capInput.type = "number";
+    capInput.className = "dyex-input";
+    capInput.min = String(HISTORY_CAPACITY_MIN);
+    capInput.max = String(HISTORY_CAPACITY_MAX2);
+    capInput.step = "10";
+    capInput.style.width = "72px";
+    capInput.dataset.key = "chatHistoryMax";
+    capInput.value = String(getHistoryLimit(store));
+    capInput.addEventListener("change", () => {
+      const nextMax = store.setSetting("chatHistoryMax", Number(capInput.value) || HISTORY_CAPACITY_MAX2);
+      capInput.value = String(nextMax);
+      const cur = getChatHistory(store);
+      if (cur.length > nextMax) {
+        store.setShard(STORAGE_KEYS.HISTORY, cur.slice(-nextMax));
+      }
+      updateCount();
+    });
+    const capUnit = doc.createElement("span");
+    capUnit.textContent = `\u6761\uFF08${HISTORY_CAPACITY_MIN}~${HISTORY_CAPACITY_MAX2}\uFF09`;
+    capRow.append(capLabel, capInput, capUnit);
+    const statusRow = doc.createElement("div");
+    statusRow.className = "dyex-row";
+    statusRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;";
+    const countChip = doc.createElement("span");
+    countChip.className = "dyex-chip dyex-hint";
+    const clearBtn = doc.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.className = "dyex-btn dyex-btn-danger";
+    clearBtn.textContent = "\u6E05\u7A7A\u5386\u53F2";
+    clearBtn.addEventListener("click", () => {
+      const list = getChatHistory(store);
+      if (!list.length) return;
+      clearChatHistory(store);
+      notify2(ctx, "\u5DF2\u6E05\u7A7A\u53D1\u9001\u5386\u53F2");
+    });
+    statusRow.append(countChip, clearBtn);
+    const hint = doc.createElement("div");
+    hint.className = "dyex-hint dyex-desc";
+    hint.textContent = "\u4EC5\u8BB0\u5F55\u624B\u52A8\u53D1\u9001\u7684\u5F39\u5E55\uFF0C+1 / \u6536\u85CF / \u5FAA\u73AF / \u798F\u888B\u53D1\u9001\u4E0D\u4F1A\u6C61\u67D3\u5386\u53F2";
+    container.append(toggleRow, capRow, statusRow, hint);
+    function updateCount() {
+      const list = getChatHistory(store);
+      const limit = getHistoryLimit(store);
+      countChip.textContent = `\u5DF2\u8BB0\u5F55 ${list.length} / ${limit} \u6761`;
+      clearBtn.disabled = list.length === 0;
+    }
+    updateCount();
+    const offSetting = (ctx.onSettingChange || store.onSettingChange)((key, value) => {
+      if (key === "chatHistoryKeys") toggleInput.checked = !!value;
+      else if (key === "chatHistoryMax") {
+        capInput.value = String(value ?? HISTORY_CAPACITY_MAX2);
+        updateCount();
+      }
+    });
+    const offShard = store.onShardChange(STORAGE_KEYS.HISTORY, updateCount);
+    const cleanup = () => {
+      offSetting?.();
+      offShard?.();
+    };
+    ctx.onCleanup?.(cleanup);
+    return cleanup;
+  }
+  var chatHistoryModule = defineModule({
+    id: "chat-history",
+    name: "\u53D1\u9001\u5386\u53F2\uFF08\u2191/\u2193\uFF09",
+    tab: "interact",
+    order: 20,
+    routes: ["room"],
+    settings: {
+      chatHistoryKeys: { type: "boolean", default: true },
+      chatHistoryMax: {
+        type: "number",
+        min: HISTORY_CAPACITY_MIN,
+        max: HISTORY_CAPACITY_MAX2,
+        integer: true,
+        default: HISTORY_CAPACITY_MAX2
+      },
+      chatHistory: {
+        type: "array",
+        default: () => [],
+        storage: STORAGE_KEYS.HISTORY,
+        normalize: (raw) => normalizeHistory(raw, HISTORY_CAPACITY_MAX2)
+      }
+    },
+    panel: {
+      id: "chat-history:panel",
+      title: "\u53D1\u9001\u5386\u53F2\uFF08\u2191/\u2193\uFF09",
+      tab: "interact",
+      order: 20,
+      render: renderHistoryPanel
+    },
+    mount(ctx) {
+      return mountChatHistory(ctx);
+    }
+  });
+  var module_default5 = [
+    chatSenderLegacyModule,
+    chatShieldModule,
+    chatFavoritesModule,
+    chatHistoryModule
+  ];
+
+  // src/packages/ChatOverlayBar/module.js
+  var module_exports6 = {};
+  __export(module_exports6, {
+    default: () => module_default6
+  });
 
   // src/packages/ChatOverlayBar/OverlayBar.css
   var OverlayBar_default = '/* DouyinEX v0.2.0 \u2014 F044 Zero-Intrusion Single-Instance Open Shadow DOM Chat Overlay Bar\n * Strictly isolated inside #dyex-chat-bar-host ShadowRoot; ZERO Light DOM mutation.\n */\n\n:host {\n  all: initial !important;\n  position: fixed !important;\n  top: 0 !important;\n  left: 0 !important;\n  width: 0 !important;\n  height: 0 !important;\n  overflow: visible !important;\n  z-index: 2147482900 !important;\n  pointer-events: none !important;\n  color-scheme: dark;\n  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",\n    "Hiragino Sans GB", "Microsoft YaHei", sans-serif !important;\n  font-size: 12px !important;\n  line-height: 1 !important;\n}\n\n.dyex-bar-root,\n.dyex-bar-root *,\n.dyex-bar-root *::before,\n.dyex-bar-root *::after {\n  box-sizing: border-box;\n}\n\n.dyex-chat-bar {\n  position: fixed;\n  left: 0;\n  top: 0;\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  padding: 2px 3px;\n  border-radius: 999px;\n  background: rgba(18, 18, 24, 0.84);\n  border: 1px solid rgba(255, 255, 255, 0.14);\n  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4), 0 0 0 1px rgba(0, 0, 0, 0.2);\n  backdrop-filter: blur(10px) saturate(130%);\n  -webkit-backdrop-filter: blur(10px) saturate(130%);\n  opacity: 0;\n  visibility: hidden;\n  pointer-events: none;\n  transform: translateY(2px) scale(0.97);\n  transition: opacity 0.12s ease, transform 0.12s ease, visibility 0.12s ease, background 0.12s ease;\n  white-space: nowrap;\n  overflow: hidden;\n  user-select: none;\n  -webkit-user-select: none;\n}\n\n.dyex-chat-bar:hover {\n  background: rgba(18, 18, 24, 0.96);\n}\n\n.dyex-chat-bar.is-visible {\n  opacity: 0.92;\n  visibility: visible;\n  pointer-events: auto;\n  transform: translateY(0) scale(1);\n}\n\n.dyex-chat-bar.is-visible:hover {\n  opacity: 1;\n}\n\n.dyex-bar-btn {\n  appearance: none;\n  -webkit-appearance: none;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  height: 20px;\n  min-width: 20px;\n  padding: 0 4px;\n  margin: 0;\n  border: 1px solid rgba(255, 255, 255, 0.08);\n  border-radius: 999px;\n  background: rgba(255, 255, 255, 0.07);\n  color: #f3f4f6;\n  font-family: inherit;\n  font-size: 11px;\n  font-weight: 500;\n  line-height: 1;\n  cursor: pointer;\n  white-space: nowrap;\n  flex-shrink: 0;\n  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease, opacity 0.12s ease,\n    transform 0.08s ease;\n}\n\n.dyex-bar-btn svg {\n  width: 12px;\n  height: 12px;\n  display: block;\n  pointer-events: none;\n}\n\n.dyex-bar-btn-icon {\n  width: 20px;\n  padding: 0;\n}\n\n.dyex-bar-btn-plus {\n  padding: 0 6px;\n}\n\n.dyex-bar-btn:hover:not(:disabled) {\n  background: rgba(255, 255, 255, 0.16);\n  border-color: rgba(255, 255, 255, 0.24);\n  color: #ffffff;\n}\n\n.dyex-bar-btn:active:not(:disabled) {\n  transform: scale(0.95);\n}\n\n.dyex-bar-btn:disabled {\n  opacity: 0.42;\n  cursor: not-allowed;\n}\n\n.dyex-bar-btn.is-hidden {\n  display: none;\n}\n\n.dyex-bar-btn-plus {\n  background: rgba(254, 44, 85, 0.9);\n  border-color: rgba(254, 44, 85, 0.95);\n  color: #ffffff;\n  font-weight: 600;\n}\n\n.dyex-bar-btn-plus:hover:not(:disabled) {\n  background: #ff4569;\n  border-color: #ff4569;\n}\n\n.dyex-bar-btn-plus.is-cooldown {\n  opacity: 0.55;\n  background: rgba(254, 44, 85, 0.45);\n  border-color: rgba(254, 44, 85, 0.5);\n  cursor: wait;\n}\n\n.dyex-bar-btn-fav {\n  background: rgba(245, 166, 35, 0.18);\n  border-color: rgba(245, 166, 35, 0.44);\n  color: #fcd34d;\n}\n\n.dyex-bar-btn-fav:hover:not(:disabled) {\n  background: rgba(245, 166, 35, 0.3);\n  border-color: rgba(245, 166, 35, 0.65);\n  color: #fef3c7;\n}\n\n.dyex-bar-btn-fav.is-fav {\n  background: rgba(245, 166, 35, 0.88);\n  border-color: rgba(245, 166, 35, 0.95);\n  color: #18181b;\n  font-weight: 600;\n}\n\n.dyex-bar-btn-block {\n  background: rgba(239, 68, 68, 0.16);\n  border-color: rgba(239, 68, 68, 0.4);\n  color: #fca5a5;\n}\n\n.dyex-bar-btn-block:hover:not(:disabled) {\n  background: rgba(220, 38, 38, 0.92);\n  border-color: rgba(220, 38, 38, 0.95);\n  color: #ffffff;\n}\n\n.dyex-scroll-lock-badge {\n  position: fixed;\n  left: 0;\n  top: 0;\n  padding: 3px 8px;\n  border-radius: 999px;\n  background: rgba(18, 18, 24, 0.88);\n  border: 1px solid rgba(254, 44, 85, 0.45);\n  color: #fda4af;\n  font-size: 11px;\n  font-weight: 500;\n  line-height: 1.2;\n  pointer-events: none;\n  opacity: 0;\n  visibility: hidden;\n  transition: opacity 0.14s ease, visibility 0.14s ease;\n  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.38);\n  white-space: nowrap;\n}\n\n.dyex-scroll-lock-badge.is-visible {\n  opacity: 1;\n  visibility: visible;\n}\n';
@@ -11448,8 +12806,8 @@
   var HIDE_GRACE_MS = 160;
   var USER_SCROLL_GRACE_MS = 280;
   var ZERO_WIDTH4 = String.fromCharCode(8203);
-  var BLACKLIST_BASE_CSS = `:where(.webcast-chatroom___item[${BLOCKED_ATTR}="1"]) { display: none !important; }`;
-  function notify6(ctx, message, type = "info") {
+  var BLACKLIST_BASE_CSS = `:root:not([data-dyex-safe-hide="visibility"]) :where(.webcast-chatroom___item[${BLOCKED_ATTR}="1"]) { display: none !important; }`;
+  function notify3(ctx, message, type = "info") {
     const bus = ctx?.eventBus || eventBus;
     if (bus?.listenerCount?.("ui:toast") > 0) {
       bus.emit("ui:toast", { message, msg: message, text: message, type });
@@ -11882,10 +13240,10 @@
         if (fallbackText) {
           const nextKw = appendShieldKeyword(s.shieldKeywords, fallbackText);
           store.setSetting("shieldKeywords", nextKw);
-          notify6(ctx, "\u672A\u83B7\u53D6\u5230\u7528\u6237\u4FE1\u606F\uFF0C\u5DF2\u5C06\u8BE5\u5F39\u5E55\u6587\u672C\u52A0\u5165\u5173\u952E\u8BCD\u5C4F\u853D", "info");
+          notify3(ctx, "\u672A\u83B7\u53D6\u5230\u7528\u6237\u4FE1\u606F\uFF0C\u5DF2\u5C06\u8BE5\u5F39\u5E55\u6587\u672C\u52A0\u5165\u5173\u952E\u8BCD\u5C4F\u853D", "info");
           return true;
         }
-        notify6(ctx, "\u672A\u8BC6\u522B\u5230\u53EF\u62C9\u9ED1\u7684\u7528\u6237", "warn");
+        notify3(ctx, "\u672A\u8BC6\u522B\u5230\u53EF\u62C9\u9ED1\u7684\u7528\u6237", "warn");
         return false;
       }
       const latest = normalizeBlacklist(store.getShard(STORAGE_KEYS.BLACKLIST));
@@ -11896,7 +13254,7 @@
       );
       store.setShard(STORAGE_KEYS.BLACKLIST, next);
       const label = cleanName || `ID:${cleanUid}`;
-      notify6(ctx, `\u5DF2\u62C9\u9ED1\u300C${label}\u300D\uFF08${scope === "global" ? "\u5168\u5C40" : "\u672C\u623F"}\uFF09`, "success");
+      notify3(ctx, `\u5DF2\u62C9\u9ED1\u300C${label}\u300D\uFF08${scope === "global" ? "\u5168\u5C40" : "\u672C\u623F"}\uFF09`, "success");
       return true;
     }
     btnPlus1.addEventListener("click", async (e) => {
@@ -11906,7 +13264,7 @@
       if (!text) return;
       const gate = plus1Gate.tryTrigger();
       if (!gate.allowed) {
-        notify6(ctx, `\u53D1\u9001\u51B7\u5374\u4E2D\uFF08${gate.remainingMs}ms\uFF09`, "info");
+        notify3(ctx, `\u53D1\u9001\u51B7\u5374\u4E2D\uFF08${gate.remainingMs}ms\uFF09`, "info");
         return;
       }
       btnPlus1.classList.add("is-cooldown");
@@ -11921,7 +13279,7 @@
         allowExpand: true
       });
       if (!ok) {
-        notify6(ctx, "\u53D1\u9001\u5931\u8D25\uFF1A\u8BF7\u786E\u8BA4\u5DF2\u767B\u5F55\u6296\u97F3\uFF0C\u4E14\u804A\u5929\u8F93\u5165\u6846\u53EF\u7528", "error");
+        notify3(ctx, "\u53D1\u9001\u5931\u8D25\uFF1A\u8BF7\u786E\u8BA4\u5DF2\u767B\u5F55\u6296\u97F3\uFF0C\u4E14\u804A\u5929\u8F93\u5165\u6846\u53EF\u7528", "error");
       }
     });
     btnFav.addEventListener("click", (e) => {
@@ -11931,25 +13289,25 @@
       if (!text) return;
       const list = normalizeFavorites(store.getShard(STORAGE_KEYS.FAVORITES, []));
       if (hasFavorite(list, text)) {
-        notify6(ctx, "\u8FD9\u6761\u5F39\u5E55\u5DF2\u5728\u6536\u85CF\u4E2D");
+        notify3(ctx, "\u8FD9\u6761\u5F39\u5E55\u5DF2\u5728\u6536\u85CF\u4E2D");
         refreshButtonStates(meta);
         return;
       }
       store.setShard(STORAGE_KEYS.FAVORITES, addFavorite(list, text));
       refreshButtonStates(meta);
-      notify6(ctx, "\u5DF2\u6536\u85CF\u5F39\u5E55", "success");
+      notify3(ctx, "\u5DF2\u6536\u85CF\u5F39\u5E55", "success");
     });
     btnMention.addEventListener("click", (e) => {
       e.stopPropagation();
       const meta = getLiveActiveMeta();
       const mention = formatMention(meta.username);
       if (!mention) {
-        notify6(ctx, "\u672A\u8BC6\u522B\u5230\u7528\u6237\u540D", "warn");
+        notify3(ctx, "\u672A\u8BC6\u522B\u5230\u7528\u6237\u540D", "warn");
         return;
       }
       const ok = insertMentionIntoChatInput(mention, document);
       if (!ok) {
-        notify6(ctx, "\u65E0\u6CD5\u586B\u5145 @\u56DE\u590D\uFF1A\u8BF7\u786E\u8BA4\u5DF2\u767B\u5F55\u6296\u97F3\u4E14\u804A\u5929\u8F93\u5165\u6846\u53EF\u89C1", "error");
+        notify3(ctx, "\u65E0\u6CD5\u586B\u5145 @\u56DE\u590D\uFF1A\u8BF7\u786E\u8BA4\u5DF2\u767B\u5F55\u6296\u97F3\u4E14\u804A\u5929\u8F93\u5165\u6846\u53EF\u89C1", "error");
       }
     });
     btnCopy.addEventListener("click", async (e) => {
@@ -11958,7 +13316,7 @@
       const text = meta.content || meta.rawText;
       if (!text) return;
       const ok = await copyTextToClipboard(text);
-      notify6(ctx, ok ? "\u5DF2\u590D\u5236\u5F39\u5E55\u5185\u5BB9" : "\u590D\u5236\u5931\u8D25", ok ? "success" : "error");
+      notify3(ctx, ok ? "\u5DF2\u590D\u5236\u5F39\u5E55\u5185\u5BB9" : "\u590D\u5236\u5931\u8D25", ok ? "success" : "error");
     });
     btnShield.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -11969,12 +13327,12 @@
       const normalizedPrev = appendShieldKeyword(prev, "");
       const next = appendShieldKeyword(prev, text);
       if (next === normalizedPrev) {
-        notify6(ctx, "\u8BE5\u5C4F\u853D\u8BCD\u5DF2\u5B58\u5728");
+        notify3(ctx, "\u8BE5\u5C4F\u853D\u8BCD\u5DF2\u5B58\u5728");
         return;
       }
       store.setSetting("shieldKeywords", next);
       hideBarNow();
-      notify6(ctx, "\u5DF2\u52A0\u5165\u5173\u952E\u8BCD\u5C4F\u853D", "success");
+      notify3(ctx, "\u5DF2\u52A0\u5165\u5173\u952E\u8BCD\u5C4F\u853D", "success");
     });
     btnBlock.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -12027,17 +13385,24 @@
       },
       { passive: false }
     );
+    function hasBlockedUsers() {
+      return blacklist.users.length > 0 || Object.keys(blacklist.rooms).length > 0;
+    }
+    function clearAllBlockedMarkers() {
+      document.querySelectorAll(`[${BLOCKED_ATTR}]`).forEach((el2) => {
+        el2.removeAttribute(BLOCKED_ATTR);
+      });
+    }
     function evaluateBlacklistItem(item) {
       if (!isElement(item)) return;
+      if (!hasBlockedUsers()) {
+        if (item.hasAttribute(BLOCKED_ATTR)) item.removeAttribute(BLOCKED_ATTR);
+        return;
+      }
       const rawText = normalizeChatText(item.textContent);
       const sig = `${blacklistVersion}\0${rawText}`;
       if (itemCheckCache.get(item) === sig) return;
       itemCheckCache.set(item, sig);
-      const hasUsers = blacklist.users.length > 0 || Object.keys(blacklist.rooms).length > 0;
-      if (!hasUsers) {
-        if (item.hasAttribute(BLOCKED_ATTR)) item.removeAttribute(BLOCKED_ATTR);
-        return;
-      }
       const meta = extractItemMeta(item, recentUsers);
       const blocked = (!!meta.username || !!meta.userId) && isUserBlocked(
         blacklist,
@@ -12053,22 +13418,11 @@
     }
     function scanBlacklistAll() {
       if (isAborted()) return;
-      document.querySelectorAll(CHAT_ITEM_SEL).forEach(evaluateBlacklistItem);
-    }
-    function collectItemsFromNode2(node, outSet) {
-      if (!node) return;
-      if (isElement(node)) {
-        if (node.matches(CHAT_ITEM_SEL)) outSet.add(node);
-        const ancestor = typeof node.closest === "function" ? node.closest(CHAT_ITEM_SEL) : null;
-        if (ancestor) outSet.add(ancestor);
-        node.querySelectorAll?.(CHAT_ITEM_SEL).forEach((el2) => outSet.add(el2));
+      if (!hasBlockedUsers()) {
+        clearAllBlockedMarkers();
         return;
       }
-      const parent = node.parentElement;
-      if (isElement(parent)) {
-        const ancestor = typeof parent.closest === "function" ? parent.closest(CHAT_ITEM_SEL) : null;
-        if (ancestor) outSet.add(ancestor);
-      }
+      document.querySelectorAll(CHAT_ITEM_SEL).forEach(evaluateBlacklistItem);
     }
     let scrollerEl = null;
     let scrollerCleanup = null;
@@ -12179,18 +13533,15 @@
     }
     let boundContainer = null;
     let containerAc = null;
-    let listObserver = null;
     function unbindContainer() {
       containerAc?.abort();
       containerAc = null;
-      listObserver?.disconnect();
-      listObserver = null;
       boundContainer = null;
       detachScroller();
     }
-    function resolveAndBindContainer() {
+    function resolveAndBindContainer(preferredList = null) {
       if (isAborted()) return null;
-      const found = resolveChatListElement(document);
+      const found = (isElement(preferredList) && preferredList.isConnected ? preferredList : null) || resolveChatListElement(document);
       if (found && found === boundContainer && found.isConnected) {
         attachScroller(found);
         return found;
@@ -12235,33 +13586,8 @@
       boundContainer.addEventListener("pointerover", onPointerOver, { signal: containerAc.signal });
       boundContainer.addEventListener("pointerleave", onPointerLeave, { signal: containerAc.signal });
       attachScroller(boundContainer);
-      boundContainer.querySelectorAll(CHAT_ITEM_SEL).forEach(evaluateBlacklistItem);
-      if (typeof MutationObserver === "function") {
-        listObserver = new MutationObserver((mutations) => {
-          if (isAborted()) return;
-          const touched = /* @__PURE__ */ new Set();
-          for (const m of mutations) {
-            if (m.type === "characterData") {
-              collectItemsFromNode2(m.target, touched);
-            } else if (m.type === "childList") {
-              for (const n of m.addedNodes) collectItemsFromNode2(n, touched);
-              collectItemsFromNode2(m.target, touched);
-            }
-          }
-          touched.forEach(evaluateBlacklistItem);
-          if (activeItem && touched.has(activeItem)) {
-            if (activeItem.hasAttribute(BLOCKED_ATTR)) {
-              hideBarNow();
-            } else {
-              schedulePositionUpdate();
-            }
-          }
-        });
-        listObserver.observe(boundContainer, {
-          childList: true,
-          subtree: true,
-          characterData: true
-        });
+      if (hasBlockedUsers()) {
+        boundContainer.querySelectorAll(CHAT_ITEM_SEL).forEach(evaluateBlacklistItem);
       }
       return boundContainer;
     }
@@ -12287,7 +13613,7 @@
         when: (item) => !!(item && item.text),
         onClick: async (item) => {
           const ok = await copyTextToClipboard(item.text);
-          notify6(ctx, ok ? "\u5DF2\u590D\u5236\u5F39\u5E55\u5185\u5BB9" : "\u590D\u5236\u5931\u8D25", ok ? "success" : "error");
+          notify3(ctx, ok ? "\u5DF2\u590D\u5236\u5F39\u5E55\u5185\u5BB9" : "\u590D\u5236\u5931\u8D25", ok ? "success" : "error");
         }
       },
       { signal }
@@ -12332,6 +13658,7 @@
       if (isAborted()) return;
       blacklist = normalizeBlacklist(nextVal);
       blacklistVersion += 1;
+      chatObs.refresh();
       scanBlacklistAll();
     });
     const unsubFavorites = store.onShardChange(STORAGE_KEYS.FAVORITES, () => {
@@ -12376,12 +13703,37 @@
       },
       { passive: true, signal: globalAc.signal }
     );
-    resolveAndBindContainer();
-    const registerInterval = typeof ctx.setInterval === "function" ? ctx.setInterval : (fn, ms) => setInterval(fn, ms);
-    const pollTimer = registerInterval(() => {
-      syncHostParent();
-      resolveAndBindContainer();
-    }, 1500);
+    const ownsObserver = !ctx.chatObserver;
+    const chatObs = ctx.chatObserver || createChatObserver({
+      doc: document,
+      MutationObserverCtor: ctx.MutationObserverCtor,
+      setIntervalFn: typeof ctx.setInterval === "function" ? ctx.setInterval : (fn, ms) => setInterval(fn, ms),
+      clearIntervalFn: typeof ctx.clearInterval === "function" ? ctx.clearInterval : (id) => clearInterval(id),
+      listSelector: CHAT_LIST_SEL,
+      itemSelector: CHAT_ITEM_SEL
+    });
+    const unsubChatObs = chatObs.subscribe({
+      id: "chat-overlay-bar",
+      signal,
+      isActive: () => !isAborted() && hasBlockedUsers(),
+      onItems(items) {
+        if (isAborted() || !hasBlockedUsers()) return;
+        items.forEach(evaluateBlacklistItem);
+        if (activeItem && items.has(activeItem)) {
+          if (activeItem.hasAttribute(BLOCKED_ATTR)) {
+            hideBarNow();
+          } else {
+            schedulePositionUpdate();
+          }
+        }
+      },
+      onListChange(listEl) {
+        if (isAborted()) return;
+        syncHostParent();
+        resolveAndBindContainer(listEl);
+      }
+    });
+    resolveAndBindContainer(chatObs.getListElement?.());
     const dispose = () => {
       if (disposed) return;
       disposed = true;
@@ -12395,7 +13747,8 @@
         cancelAnimationFrame(rafPosId);
         rafPosId = null;
       }
-      if (typeof ctx.setInterval !== "function") clearInterval(pollTimer);
+      unsubChatObs?.();
+      if (ownsObserver) chatObs.destroy();
       if (typeof ctx.onSettingChange !== "function") unsubSetting?.();
       unsubBlacklist?.();
       unsubFavorites?.();
@@ -12407,9 +13760,7 @@
       globalAc.abort();
       unbindContainer();
       recentUsers.clear();
-      document.querySelectorAll(`[${BLOCKED_ATTR}]`).forEach((el2) => {
-        el2.removeAttribute(BLOCKED_ATTR);
-      });
+      clearAllBlockedMarkers();
       styleSvc.removeStyle(shadowRoot, OVERLAY_STYLE_ID);
       if (document.head) {
         styleSvc.removeStyle(document.head, BLACKLIST_STYLE_ID);
@@ -12422,7 +13773,7 @@
   }
 
   // src/packages/ChatOverlayBar/module.js
-  function notify7(ctx, message, type = "info") {
+  function notify4(ctx, message, type = "info") {
     if (typeof ctx?.toast === "function") {
       ctx.toast(message, type);
       return;
@@ -12604,7 +13955,7 @@
             webRid: item.webRid || rid
           });
           store.setShard(STORAGE_KEYS.BLACKLIST, next);
-          notify7(ctx, `\u5DF2\u79FB\u9664\u300C${display}\u300D`);
+          notify4(ctx, `\u5DF2\u79FB\u9664\u300C${display}\u300D`);
         });
         row.append(label, badge, rmBtn);
         listBox.appendChild(row);
@@ -12618,7 +13969,7 @@
       const next = addBlockedUser(readBlacklist(), { nickname: clean2 }, { scope: chosenScope, webRid: rid });
       store.setShard(STORAGE_KEYS.BLACKLIST, next);
       addInput.value = "";
-      notify7(ctx, `\u5DF2\u62C9\u9ED1\u300C${clean2}\u300D\uFF08${chosenScope === "global" ? "\u5168\u5C40" : "\u672C\u623F"}\uFF09`, "success");
+      notify4(ctx, `\u5DF2\u62C9\u9ED1\u300C${clean2}\u300D\uFF08${chosenScope === "global" ? "\u5168\u5C40" : "\u672C\u623F"}\uFF09`, "success");
     }
     searchInput.addEventListener("input", renderList);
     addBtn.addEventListener("click", handleAdd);
@@ -12630,11 +13981,11 @@
     const scheduleTimer = (fn, ms) => typeof ctx.setTimeout === "function" ? ctx.setTimeout(fn, ms) : setTimeout(fn, ms);
     function bindTwoStepConfirm(btn, { idleText, armedText, armedDanger = false, canRun, onConfirm, onArm }) {
       let armed = false;
-      let timer2 = null;
+      let timer = null;
       const disarm = () => {
-        if (timer2 !== null) {
-          clearTimeout(timer2);
-          timer2 = null;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
         }
         if (!armed) return;
         armed = false;
@@ -12651,8 +14002,8 @@
           armed = true;
           btn.textContent = armedText;
           if (armedDanger) btn.classList.add("dyex-btn-danger");
-          timer2 = scheduleTimer(() => {
-            timer2 = null;
+          timer = scheduleTimer(() => {
+            timer = null;
             disarm();
           }, 3e3);
           return;
@@ -12675,7 +14026,7 @@
         const rid = getWebRid();
         if (!rid) return;
         store.setShard(STORAGE_KEYS.BLACKLIST, clearBlacklist(readBlacklist(), { scope: "room", webRid: rid }));
-        notify7(ctx, "\u5DF2\u6E05\u7A7A\u5F53\u524D\u623F\u95F4\u9ED1\u540D\u5355");
+        notify4(ctx, "\u5DF2\u6E05\u7A7A\u5F53\u524D\u623F\u95F4\u9ED1\u540D\u5355");
       }
     });
     allConfirm = bindTwoStepConfirm(clearAllBtn, {
@@ -12685,7 +14036,7 @@
       onArm: () => roomConfirm?.disarm(),
       onConfirm: () => {
         store.setShard(STORAGE_KEYS.BLACKLIST, clearBlacklist(readBlacklist(), { scope: "all" }));
-        notify7(ctx, "\u5DF2\u6E05\u7A7A\u5168\u90E8\u9ED1\u540D\u5355");
+        notify4(ctx, "\u5DF2\u6E05\u7A7A\u5168\u90E8\u9ED1\u540D\u5355");
       }
     });
     renderList();
@@ -12743,6 +14094,7 @@
   var PURIFY_STYLE_ID = "dyex-chat-purify";
   var SPAM_ATTR = "data-dyex-purify-spam";
   var BOTTOM_ENTRY_ATTR = "data-dyex-bottom-entry";
+  var SAFE_HIDE_ROOT_ATTR = "data-dyex-safe-hide";
   var CHAT_LIST_SEL2 = ".webcast-chatroom___list";
   var CHAT_ITEM_SEL2 = ".webcast-chatroom___item";
   var CHAT_SYSTEM_SEL2 = ".webcast-chatroom__room-message";
@@ -12754,23 +14106,9 @@
     "chatHideLikeShare",
     "chatSafeHideMode"
   ]);
-  function collectItemsFromNode(node, outSet) {
-    if (!node) return;
-    if (isElement(node)) {
-      if (node.matches(CHAT_ITEM_SEL2)) outSet.add(node);
-      const ancestor = typeof node.closest === "function" ? node.closest(CHAT_ITEM_SEL2) : null;
-      if (ancestor) outSet.add(ancestor);
-      node.querySelectorAll?.(CHAT_ITEM_SEL2).forEach((el2) => outSet.add(el2));
-      return;
-    }
-    const parent = node.parentElement;
-    if (isElement(parent)) {
-      const ancestor = typeof parent.closest === "function" ? parent.closest(CHAT_ITEM_SEL2) : null;
-      if (ancestor) outSet.add(ancestor);
-    }
-  }
   function mountChatPurify(ctx = {}) {
-    if (typeof document === "undefined") return () => {
+    const doc = ctx.doc || (typeof document !== "undefined" ? document : null);
+    if (!doc) return () => {
     };
     const store = ctx.storage || storage;
     const styleSvc = ctx.styles || styles_exports;
@@ -12778,29 +14116,42 @@
     const getS = () => typeof ctx.getSettings === "function" ? ctx.getSettings() : store.getSettings();
     let disposed = false;
     const isAborted = () => !!signal?.aborted || disposed;
-    let listEl = null;
-    let observer = null;
     let itemCache = /* @__PURE__ */ new WeakMap();
+    function syncSafeHideRootAttr(mode) {
+      const rootEl = doc.documentElement;
+      if (!rootEl) return;
+      if (mode === "visibility") {
+        if (rootEl.dataset) rootEl.dataset.dyexSafeHide = "visibility";
+        else rootEl.setAttribute?.(SAFE_HIDE_ROOT_ATTR, "visibility");
+      } else if (rootEl.dataset && "dyexSafeHide" in rootEl.dataset) {
+        delete rootEl.dataset.dyexSafeHide;
+      } else {
+        rootEl.removeAttribute?.(SAFE_HIDE_ROOT_ATTR);
+      }
+    }
     function applyStyles() {
-      if (isAborted() || !document.head) return;
+      if (isAborted()) return;
       const s = getS();
+      const safeMode = s.chatSafeHideMode === "visibility" ? "visibility" : "collapse";
+      syncSafeHideRootAttr(safeMode);
+      if (!doc.head) return;
       const css = buildChatPurifyCss({
         chatStripBadges: !!s.chatStripBadges,
         chatExpandHeight: !!s.chatExpandHeight,
         chatHideBottomEntryBar: !!s.chatHideBottomEntryBar,
         chatHideLikeShare: !!s.chatHideLikeShare,
-        chatSafeHideMode: s.chatSafeHideMode === "visibility" ? "visibility" : "collapse"
+        chatSafeHideMode: safeMode
       });
       if (css) {
-        styleSvc.applyStyle(document.head, PURIFY_STYLE_ID, css);
+        styleSvc.applyStyle(doc.head, PURIFY_STYLE_ID, css);
       } else {
-        styleSvc.removeStyle(document.head, PURIFY_STYLE_ID);
+        styleSvc.removeStyle(doc.head, PURIFY_STYLE_ID);
       }
     }
     function syncBottomEntryStrip() {
       if (isAborted()) return;
       const hideBottom = !!getS().chatHideBottomEntryBar;
-      const lists = document.querySelectorAll(CHAT_LIST_SEL2);
+      const lists = doc.querySelectorAll?.(CHAT_LIST_SEL2) || [];
       lists.forEach((el2, idx) => {
         if (!isElement(el2)) return;
         if (hideBottom && idx >= 1) {
@@ -12813,28 +14164,28 @@
       });
     }
     function clearAllSpamMarkers() {
-      document.querySelectorAll(`[${SPAM_ATTR}]`).forEach((el2) => {
+      doc.querySelectorAll?.(`[${SPAM_ATTR}]`).forEach((el2) => {
         el2.removeAttribute(SPAM_ATTR);
       });
       itemCache = /* @__PURE__ */ new WeakMap();
     }
     function clearAllBottomMarkers() {
-      document.querySelectorAll(`[${BOTTOM_ENTRY_ATTR}]`).forEach((el2) => {
+      doc.querySelectorAll?.(`[${BOTTOM_ENTRY_ATTR}]`).forEach((el2) => {
         el2.removeAttribute(BOTTOM_ENTRY_ATTR);
       });
     }
     function evaluateItem(item) {
-      if (!isElement(item)) return;
+      if (isAborted() || !isElement(item)) return;
       if (!getS().chatHideLikeShare) {
         if (item.hasAttribute(SPAM_ATTR)) item.removeAttribute(SPAM_ATTR);
         return;
       }
-      if (item.matches(CHAT_SYSTEM_SEL2) || item.querySelector(CHAT_SYSTEM_SEL2)) {
+      if (item.matches?.(CHAT_SYSTEM_SEL2) || item.querySelector?.(CHAT_SYSTEM_SEL2)) {
         if (item.hasAttribute(SPAM_ATTR)) item.removeAttribute(SPAM_ATTR);
         return;
       }
       const rawText = normalizeChatText(item.textContent);
-      const hasChatContentNode = !!item.querySelector(CHAT_CONTENT_SEL2);
+      const hasChatContentNode = !!item.querySelector?.(CHAT_CONTENT_SEL2);
       const sig = `${hasChatContentNode ? 1 : 0}\0${rawText}`;
       if (itemCache.get(item) === sig) return;
       itemCache.set(item, sig);
@@ -12844,65 +14195,48 @@
         item.removeAttribute(SPAM_ATTR);
       }
     }
-    function disconnectObserver() {
-      observer?.disconnect();
-      observer = null;
-      listEl = null;
+    function scanList(targetList = null) {
+      if (isAborted() || !getS().chatHideLikeShare) return;
+      const scope = targetList || doc;
+      scope.querySelectorAll?.(CHAT_ITEM_SEL2).forEach(evaluateItem);
     }
-    function syncObserverAndScan() {
-      if (isAborted()) return;
-      syncBottomEntryStrip();
-      if (!getS().chatHideLikeShare) {
-        disconnectObserver();
-        clearAllSpamMarkers();
-        return;
+    const ownsObserver = !ctx.chatObserver;
+    const chatObs = ctx.chatObserver || createChatObserver({
+      doc,
+      MutationObserverCtor: ctx.MutationObserverCtor,
+      setIntervalFn: typeof ctx.setInterval === "function" ? ctx.setInterval : (fn, ms) => setInterval(fn, ms),
+      clearIntervalFn: typeof ctx.clearInterval === "function" ? ctx.clearInterval : (id) => clearInterval(id),
+      listSelector: CHAT_LIST_SEL2,
+      itemSelector: CHAT_ITEM_SEL2
+    });
+    const unsubObs = chatObs.subscribe({
+      id: "chat-purify",
+      signal,
+      isActive: () => !isAborted() && !!getS().chatHideLikeShare,
+      onItems(items) {
+        if (isAborted() || !getS().chatHideLikeShare) return;
+        items.forEach(evaluateItem);
+      },
+      onListChange(listEl) {
+        if (isAborted()) return;
+        syncBottomEntryStrip();
+        if (listEl && getS().chatHideLikeShare) {
+          scanList(listEl);
+        }
       }
-      const found = document.querySelector(CHAT_LIST_SEL2);
-      if (!isElement(found)) {
-        disconnectObserver();
-        return;
-      }
-      if (found === listEl && found.isConnected && observer) {
-        return;
-      }
-      disconnectObserver();
-      listEl = found;
-      listEl.querySelectorAll(CHAT_ITEM_SEL2).forEach(evaluateItem);
-      if (typeof MutationObserver === "function") {
-        observer = new MutationObserver((mutations) => {
-          if (isAborted() || !getS().chatHideLikeShare) return;
-          const touched = /* @__PURE__ */ new Set();
-          for (const m of mutations) {
-            if (m.type === "characterData") {
-              collectItemsFromNode(m.target, touched);
-            } else if (m.type === "childList") {
-              for (const n of m.addedNodes) collectItemsFromNode(n, touched);
-              collectItemsFromNode(m.target, touched);
-            }
-          }
-          touched.forEach(evaluateItem);
-        });
-        observer.observe(listEl, {
-          childList: true,
-          subtree: true,
-          characterData: true
-        });
-      }
-    }
+    });
     function syncAll() {
       if (isAborted()) return;
       applyStyles();
-      syncObserverAndScan();
+      syncBottomEntryStrip();
+      chatObs.refresh();
+      if (!getS().chatHideLikeShare) {
+        clearAllSpamMarkers();
+      } else {
+        scanList(chatObs.getListElement?.() || doc);
+      }
     }
     syncAll();
-    const registerInterval = typeof ctx.setInterval === "function" ? ctx.setInterval : (fn, ms) => setInterval(fn, ms);
-    const pollTimer = registerInterval(() => {
-      if (isAborted()) return;
-      const s = getS();
-      if (s.chatHideBottomEntryBar || s.chatHideLikeShare) {
-        syncObserverAndScan();
-      }
-    }, 1500);
     const unsubSetting = (ctx.onSettingChange || store.onSettingChange)((key) => {
       if (!isAborted() && PURIFY_SETTING_KEYS.has(key)) {
         syncAll();
@@ -12912,13 +14246,14 @@
       if (disposed) return;
       disposed = true;
       signal?.removeEventListener?.("abort", dispose);
-      if (typeof ctx.setInterval !== "function") clearInterval(pollTimer);
+      unsubObs?.();
+      if (ownsObserver) chatObs.destroy();
       if (typeof ctx.onSettingChange !== "function") unsubSetting?.();
-      disconnectObserver();
+      syncSafeHideRootAttr("collapse");
       clearAllSpamMarkers();
       clearAllBottomMarkers();
-      if (document.head) {
-        styleSvc.removeStyle(document.head, PURIFY_STYLE_ID);
+      if (doc.head) {
+        styleSvc.removeStyle(doc.head, PURIFY_STYLE_ID);
       }
     };
     signal?.addEventListener?.("abort", dispose, { once: true });
@@ -13154,7 +14489,7 @@
     } catch {
     }
   }
-  function isByteDanceEditorKit(editor) {
+  function isByteDanceEditorKit2(editor) {
     if (!editor) return false;
     const isExplicitSlate = typeof editor.getAttribute === "function" && editor.getAttribute("data-slate-editor") === "true";
     if (isExplicitSlate) return false;
@@ -13196,7 +14531,7 @@
     try {
       const d = editor.ownerDocument || doc;
       if (d && focusEditorReliably(editor, d)) {
-        if (isByteDanceEditorKit(editor) && typeof d.execCommand === "function") {
+        if (isByteDanceEditorKit2(editor) && typeof d.execCommand === "function") {
           d.execCommand("selectAll", false);
           d.execCommand("delete", false);
           return;
@@ -13254,7 +14589,7 @@
             }
           }
         }
-        if (hasResidual() && !isByteDanceEditorKit(editor)) {
+        if (hasResidual() && !isByteDanceEditorKit2(editor)) {
           try {
             editor.textContent = "";
           } catch {
@@ -13317,6 +14652,7 @@
     }
     return fallbackEvt;
   }
+  var MAX_FIBER_HOPS = 4;
   function collectFiberCandidates(editor) {
     const candidates = [];
     const seenObjs = /* @__PURE__ */ new Set();
@@ -13332,13 +14668,11 @@
       try {
         if (typeof obj.setText === "function") recordFn("setText", obj, obj.setText);
         if (typeof obj.insertText === "function") recordFn("insertText", obj, obj.insertText);
-        if (typeof obj.onChange === "function") recordFn("onChange", obj, obj.onChange);
         for (const subKey of ["editor", "controller", "instance"]) {
           const sub = obj[subKey];
           if (sub && typeof sub === "object" && !seenObjs.has(sub)) {
             if (typeof sub.setText === "function") recordFn("setText", sub, sub.setText);
             if (typeof sub.insertText === "function") recordFn("insertText", sub, sub.insertText);
-            if (typeof sub.onChange === "function") recordFn("onChange", sub, sub.onChange);
           }
         }
         if (obj.editorRef && typeof obj.editorRef === "object" && obj.editorRef.current) {
@@ -13349,45 +14683,38 @@
       } catch {
       }
     };
-    const seeds = [];
-    let curNode = editor;
-    for (let depth = 0; curNode && depth < 3; depth++) {
-      seeds.push(curNode.wrappedJSObject || curNode);
-      curNode = curNode.parentElement || null;
+    const rootNode = editor.wrappedJSObject || editor;
+    let keys = [];
+    try {
+      keys = Object.keys(rootNode);
+    } catch {
+      return candidates;
     }
-    for (const node of seeds) {
-      let keys = [];
-      try {
-        keys = Object.keys(node);
-      } catch {
-        continue;
-      }
-      for (const k of keys) {
-        if (k.startsWith("__reactProps$")) {
-          try {
-            inspectObject(node[k]);
-          } catch {
-          }
+    for (const k of keys) {
+      if (k.startsWith("__reactProps$")) {
+        try {
+          inspectObject(rootNode[k]);
+        } catch {
         }
       }
-      for (const k of keys) {
-        if (k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$")) {
-          try {
-            let fiber = node[k];
-            for (let hop = 0; fiber && hop < 15; hop++) {
-              inspectObject(fiber.memoizedProps);
-              inspectObject(fiber.pendingProps);
-              if (fiber.stateNode && !isElement(fiber.stateNode)) {
-                inspectObject(fiber.stateNode);
-              }
-              fiber = fiber.return || null;
+    }
+    for (const k of keys) {
+      if (k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$")) {
+        try {
+          let fiber = rootNode[k];
+          for (let hop = 0; fiber && hop < MAX_FIBER_HOPS; hop++) {
+            inspectObject(fiber.memoizedProps);
+            inspectObject(fiber.pendingProps);
+            if (fiber.stateNode && !isElement(fiber.stateNode)) {
+              inspectObject(fiber.stateNode);
             }
-          } catch {
+            fiber = fiber.return || null;
           }
+        } catch {
         }
       }
     }
-    const rank = { setText: 1, insertText: 2, onChange: 3 };
+    const rank = { setText: 1, insertText: 2 };
     candidates.sort((a, b) => (rank[a.kind] || 9) - (rank[b.kind] || 9));
     return candidates;
   }
@@ -13402,6 +14729,8 @@
     const frameWaitMs = Number.isFinite(Number(sendCtx.frameWaitMs)) ? Number(sendCtx.frameWaitMs) : 32;
     for (const cand of candidates) {
       if (signal?.aborted) return false;
+      const beforePlain = readEditorPlainText(editor);
+      const beforeRich = readEditorRichText(editor);
       try {
         if (cand.kind === "insertText") {
           if (typeof cand.target?.clear === "function") {
@@ -13412,21 +14741,36 @@
         }
         cand.fn.call(cand.target, text);
       } catch {
+        if (readEditorPlainText(editor) !== beforePlain || readEditorRichText(editor) !== beforeRich) {
+          rollbackUnsyncedEditorMutation(editor, doc);
+        }
         continue;
       }
       await Promise.resolve();
       await waitFrameOrTick(signal, frameWaitMs);
-      if (signal?.aborted) return false;
+      if (signal?.aborted) {
+        if (readEditorPlainText(editor) !== beforePlain || readEditorRichText(editor) !== beforeRich) {
+          rollbackUnsyncedEditorMutation(editor, doc);
+        }
+        return false;
+      }
       if (!hasEditorSettled(editor, text)) {
+        if (readEditorPlainText(editor) !== beforePlain || readEditorRichText(editor) !== beforeRich) {
+          rollbackUnsyncedEditorMutation(editor, doc);
+        }
         continue;
       }
       let sendBtn = findSendButton(doc);
       if (isSendButtonDisabled(sendBtn)) {
         await waitFrameOrTick(signal, Math.max(frameWaitMs, 48));
-        if (signal?.aborted) return false;
+        if (signal?.aborted) {
+          rollbackUnsyncedEditorMutation(editor, doc);
+          return false;
+        }
         sendBtn = findSendButton(doc);
       }
       if (isSendButtonDisabled(sendBtn)) {
+        rollbackUnsyncedEditorMutation(editor, doc);
         continue;
       }
       markSelfSend();
@@ -13445,7 +14789,7 @@
     const frameWaitMs = Number.isFinite(Number(sendCtx.frameWaitMs)) ? Number(sendCtx.frameWaitMs) : 32;
     if (!focusEditorReliably(editor, d)) return false;
     const payload = String(text ?? "");
-    if (isByteDanceEditorKit(editor)) {
+    if (isByteDanceEditorKit2(editor)) {
       if (!d || typeof d.execCommand !== "function") {
         return false;
       }
@@ -13594,9 +14938,19 @@
     arrowup: "ArrowUp",
     down: "ArrowDown",
     arrowdown: "ArrowDown",
-    plus: "+",
+    plus: "Plus",
+    "+": "Plus",
+    add: "Plus",
+    numpadadd: "Plus",
     minus: "-"
   };
+  function tokenizeCombo(raw) {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    if (trimmed === "+") return ["Plus"];
+    const normalizedRaw = /\+\s*\+$/.test(trimmed) ? trimmed.replace(/\+\s*\+$/, "+Plus") : trimmed;
+    return normalizedRaw.split("+").map((p) => p.trim()).filter(Boolean);
+  }
   var FORBIDDEN_KEYS = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
   var DOUYIN_NATIVE_HOTKEYS = Object.freeze([
     "Space",
@@ -13701,7 +15055,7 @@
   function normalizeHotkeyCombo(combo) {
     if (!combo || typeof combo !== "string") return "";
     if (combo === " ") return "Space";
-    const parts = combo.split("+").map((p) => p.trim()).filter(Boolean);
+    const parts = tokenizeCombo(combo);
     if (!parts.length) return "";
     const mods = /* @__PURE__ */ new Set();
     let mainKey = "";
@@ -14421,11 +15775,11 @@ header [data-e2e*="unread" i],
       const finish = () => {
         if (done) return;
         done = true;
-        clearTimeout(timer2);
+        clearTimeout(timer);
         signal?.removeEventListener?.("abort", finish);
         resolve();
       };
-      const timer2 = setTimeout(finish, ms);
+      const timer = setTimeout(finish, ms);
       signal?.addEventListener?.("abort", finish, { once: true });
     });
   }
@@ -14690,7 +16044,7 @@ header [data-e2e*="unread" i],
       const activeEl = document.activeElement;
       for (const el2 of candidates) {
         if (!isNodeVisible(el2)) continue;
-        if (el2.closest("#chatroom, #PlayerControlLayout, #dyex-panel-host")) continue;
+        if (el2.closest("#chatroom, #PlayerControlLayout, #dyex-panel-host, #dyex-dm-layer, #DanmakuLayout, #GiftTrayLayout")) continue;
         const lastHandled = dismissedCooldown.get(el2) || 0;
         if (now - lastHandled < 3e3) continue;
         const hasFocusedInput = isElement(activeEl) && (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA") && el2.contains(activeEl);
@@ -14741,7 +16095,7 @@ header [data-e2e*="unread" i],
           for (const m of mutations) {
             if (m.addedNodes.length === 0) continue;
             const t = m.target;
-            if (isElement(t) && t.closest("#chatroom, #dyex-panel-host")) continue;
+            if (isElement(t) && t.closest("#chatroom, #dyex-panel-host, #dyex-dm-layer, #DanmakuLayout, #GiftTrayLayout")) continue;
             scheduleLoginScan();
             break;
           }
@@ -14919,7 +16273,6 @@ header [data-e2e*="unread" i],
     "dyex:favorites": "dmFavorites",
     "dyex:history": "chatHistory"
   });
-  var DEFAULT_KEEP_SHARDS = Object.freeze(["dyex:favorites", "dyex:history"]);
   function isPlainObject4(value) {
     if (!value || typeof value !== "object" || Array.isArray(value)) return false;
     const proto = Object.getPrototypeOf(value);
@@ -15440,7 +16793,7 @@ header [data-e2e*="unread" i],
   var RELEASES_URL = "https://github.com/Almighty-ap/DouyinEX/releases";
   var ISSUES_URL = "https://github.com/Almighty-ap/DouyinEX/issues";
   var RESET_ARM_MS = 3e3;
-  function notify8(ctx, message, type = "info", duration = 2800) {
+  function notify5(ctx, message, type = "info", duration = 2800) {
     if (typeof ctx?.toast === "function") {
       ctx.toast(message, type, duration);
       return;
@@ -15593,16 +16946,16 @@ header [data-e2e*="unread" i],
       const { json, filename, settingCount, shardCount } = buildCurrentBackup(services);
       const ok = downloadJsonFile(filename, json);
       if (ok) {
-        notify8(
+        notify5(
           services,
           `\u5DF2\u5BFC\u51FA\u5907\u4EFD ${filename}\uFF08${settingCount} \u9879\u914D\u7F6E / ${shardCount} \u4E2A\u5206\u7247\uFF09`,
           "success"
         );
       } else {
-        notify8(services, "\u5BFC\u51FA\u6587\u4EF6\u5931\u8D25\uFF0C\u8BF7\u5C1D\u8BD5\u300C\u590D\u5236\u914D\u7F6E JSON\u300D", "error");
+        notify5(services, "\u5BFC\u51FA\u6587\u4EF6\u5931\u8D25\uFF0C\u8BF7\u5C1D\u8BD5\u300C\u590D\u5236\u914D\u7F6E JSON\u300D", "error");
       }
     } catch (err) {
-      notify8(services, `\u5BFC\u51FA\u914D\u7F6E\u5931\u8D25\uFF1A${err?.message || String(err)}`, "error");
+      notify5(services, `\u5BFC\u51FA\u914D\u7F6E\u5931\u8D25\uFF1A${err?.message || String(err)}`, "error");
     }
   }
   async function copyBackupAction(services) {
@@ -15611,16 +16964,16 @@ header [data-e2e*="unread" i],
       const ok = await copyTextToClipboard2(json);
       if (ok) {
         const kb = (byteLength / 1024).toFixed(1);
-        notify8(
+        notify5(
           services,
           `\u5DF2\u590D\u5236\u914D\u7F6E JSON\uFF08${settingCount} \u9879\u914D\u7F6E / ${shardCount} \u4E2A\u5206\u7247\uFF0C${kb} KB\uFF09`,
           "success"
         );
       } else {
-        notify8(services, "\u590D\u5236\u5931\u8D25\uFF0C\u6D4F\u89C8\u5668\u62D2\u7EDD\u526A\u8D34\u677F\u5199\u5165", "error");
+        notify5(services, "\u590D\u5236\u5931\u8D25\uFF0C\u6D4F\u89C8\u5668\u62D2\u7EDD\u526A\u8D34\u677F\u5199\u5165", "error");
       }
     } catch (err) {
-      notify8(services, `\u590D\u5236\u914D\u7F6E\u5931\u8D25\uFF1A${err?.message || String(err)}`, "error");
+      notify5(services, `\u590D\u5236\u914D\u7F6E\u5931\u8D25\uFF1A${err?.message || String(err)}`, "error");
     }
   }
   function renderBackupAndResetSection(container, ctx) {
@@ -15637,7 +16990,9 @@ header [data-e2e*="unread" i],
       onClick: () => copyBackupAction(ctx)
     });
     exportRow.append(exportFileBtn, copyJsonBtn);
-    const selectedShardSet = new Set(KNOWN_SHARD_KEYS);
+    const UNIMPLEMENTED_SHARD_KEYS = /* @__PURE__ */ new Set(["dyex:followWatch", "dyex:roomPrefs"]);
+    const VISIBLE_SHARD_KEYS = KNOWN_SHARD_KEYS.filter((k) => !UNIMPLEMENTED_SHARD_KEYS.has(k));
+    const selectedShardSet = new Set(VISIBLE_SHARD_KEYS);
     const fileInput = ui.el("input", {
       type: "file",
       accept: ".json,application/json",
@@ -15657,14 +17012,14 @@ header [data-e2e*="unread" i],
       importStatusEl.textContent = message;
     };
     const applyRawImportText = (rawText) => {
-      const allowedShards = selectedShardSet.size === KNOWN_SHARD_KEYS.length ? null : Array.from(selectedShardSet);
+      const allowedShards = selectedShardSet.size === VISIBLE_SHARD_KEYS.length ? null : Array.from(selectedShardSet);
       const validation = validateBackupPayload(rawText, {
         knownSettingSchema: ctx.storage?.schema || null,
         allowedShards
       });
       if (!validation.ok) {
         showInlineStatus(`\u6821\u9A8C\u672A\u901A\u8FC7\uFF1A${validation.error}`, true);
-        notify8(ctx, `\u5BFC\u5165\u5931\u8D25\uFF1A${validation.error}`, "error", 3600);
+        notify5(ctx, `\u5BFC\u5165\u5931\u8D25\uFF1A${validation.error}`, "error", 3600);
         return false;
       }
       try {
@@ -15684,13 +17039,13 @@ header [data-e2e*="unread" i],
         const skippedNote = skippedCount > 0 ? `\uFF08\u4FDD\u7559\u672A\u9009\u7684 ${skippedCount} \u4E2A\u672C\u5730\u5206\u7247\uFF09` : "";
         const summary = `\u5BFC\u5165\u6210\u529F\uFF1A\u8BFB\u53D6 ${settingCount} \u9879\u914D\u7F6E\uFF08${changedCount} \u9879\u53D8\u66F4\uFF09\u3001${shardCount} \u4E2A\u5206\u7247${skippedNote}`;
         showInlineStatus(summary, false);
-        notify8(ctx, summary, "success", 3200);
+        notify5(ctx, summary, "success", 3200);
         ctx.eventBus?.emit?.("panel:refresh");
         return true;
       } catch (err) {
         const msg = err?.message || String(err);
         showInlineStatus(`\u5BFC\u5165\u5E94\u7528\u5931\u8D25\uFF1A${msg}`, true);
-        notify8(ctx, `\u5BFC\u5165\u5931\u8D25\uFF1A${msg}`, "error", 3600);
+        notify5(ctx, `\u5BFC\u5165\u5931\u8D25\uFF1A${msg}`, "error", 3600);
         return false;
       }
     };
@@ -15704,7 +17059,7 @@ header [data-e2e*="unread" i],
       } catch (err) {
         const msg = err?.message || "\u8BFB\u53D6\u6587\u4EF6\u5931\u8D25";
         showInlineStatus(msg, true);
-        notify8(ctx, msg, "error");
+        notify5(ctx, msg, "error");
       }
     });
     const pastePanel = ui.el("div", {
@@ -15728,7 +17083,7 @@ header [data-e2e*="unread" i],
       text: "\u5BFC\u5165\u5305\u542B\u7684\u5206\u7247\u6570\u636E\uFF08\u53D6\u6D88\u52FE\u9009\u5219\u4FDD\u7559\u672C\u5730\u5BF9\u5E94\u5206\u7247\uFF09\uFF1A"
     });
     const shardChipsWrap = ui.el("div", { className: "dyex-row-inline" });
-    for (const shardKey of KNOWN_SHARD_KEYS) {
+    for (const shardKey of VISIBLE_SHARD_KEYS) {
       const meta = SHARD_METADATA[shardKey];
       const chip = ui.createChip({
         label: meta?.label || shardKey,
@@ -15818,7 +17173,8 @@ header [data-e2e*="unread" i],
     updateResetHint();
     const disarmResetButton = () => {
       if (disarmTimer) {
-        clearTimeout(disarmTimer);
+        if (typeof ctx.clearTimeout === "function") ctx.clearTimeout(disarmTimer);
+        else clearTimeout(disarmTimer);
         disarmTimer = null;
       }
       resetArmed = false;
@@ -15854,10 +17210,10 @@ header [data-e2e*="unread" i],
             keepKeys: opts.keepKeys
           });
           const msg = opts.keepShards.length ? "\u5DF2\u6062\u590D\u9ED8\u8BA4\u914D\u7F6E\uFF08\u5DF2\u4FDD\u7559\u5F39\u5E55\u6536\u85CF\u4E0E\u53D1\u9001\u5386\u53F2\uFF09" : "\u5DF2\u6062\u590D\u9ED8\u8BA4\u914D\u7F6E\u5E76\u6E05\u7A7A\u5168\u90E8\u6570\u636E\u5206\u7247";
-          notify8(ctx, msg, "success", 3e3);
+          notify5(ctx, msg, "success", 3e3);
           ctx.eventBus?.emit?.("panel:refresh");
         } catch (err) {
-          notify8(ctx, `\u91CD\u7F6E\u5931\u8D25\uFF1A${err?.message || String(err)}`, "error");
+          notify5(ctx, `\u91CD\u7F6E\u5931\u8D25\uFF1A${err?.message || String(err)}`, "error");
         }
       }
     });
@@ -15874,14 +17230,15 @@ header [data-e2e*="unread" i],
     );
     return () => {
       if (disarmTimer) {
-        clearTimeout(disarmTimer);
+        if (typeof ctx.clearTimeout === "function") ctx.clearTimeout(disarmTimer);
+        else clearTimeout(disarmTimer);
         disarmTimer = null;
       }
     };
   }
   function renderAboutSection(container, ctx) {
     const ui = ctx.ui;
-    const version = ctx.version || "0.2.0";
+    const version = ctx.version || "0.2.3";
     const activeModules = ctx.registry?.getActiveModules?.() || [];
     const preemptedModules = ctx.registry?.getPreemptedModules?.() || [];
     const currentRoute = ctx.router?.getCurrentRoute?.() || ctx.route || null;
@@ -16016,6 +17373,51 @@ header [data-e2e*="unread" i],
   // src/packages/Danmaku/Layer.css
   var Layer_default = "/* \u63A5\u7BA1\u540E\u7684\u60AC\u6D6E\u5F39\u5E55\u5C42\uFF08Light DOM\uFF0C\u6CE8\u5165 document.head\uFF0C\u72EC\u7ACB\u4E8E Shadow DOM \u9762\u677F\uFF09 */\n#dyex-dm-layer {\n  position: absolute;\n  inset: 0;\n  overflow: hidden;\n  pointer-events: none;\n  z-index: 1;\n}\n\n/* \u6587\u5B57\u5728\u4E0A\u3001\u64CD\u4F5C\u884C\u5728\u4E0B\uFF1A\u5185\u8FB9\u8DDD\u6052\u5B9A\uFF0C\u60AC\u505C\u5C55\u5F00\u64CD\u4F5C\u884C\u65F6\u6587\u5B57\u4E0D\u4F1A\u8DF3\u4F4D */\n.dyex-dm-item {\n  position: absolute;\n  left: 0;\n  top: 0;\n  display: flex;\n  flex-direction: column;\n  align-items: flex-start;\n  padding: 0 6px;\n  pointer-events: auto;\n  user-select: none;\n  line-height: 1.35;\n  cursor: default;\n  text-shadow:\n    -1px -1px 0 rgba(0, 0, 0, .8),\n    1px -1px 0 rgba(0, 0, 0, .8),\n    -1px 1px 0 rgba(0, 0, 0, .8),\n    1px 1px 0 rgba(0, 0, 0, .8),\n    0 0 2px rgba(0, 0, 0, .8);\n}\n\n.dyex-dm-text {\n  white-space: nowrap;\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n}\n\n.dyex-dm-item img {\n  height: 1.15em;\n  vertical-align: -.2em;\n}\n\n.dyex-dm-item.is-self {\n  border: 1px solid rgba(255, 255, 255, .85);\n  border-radius: 6px;\n}\n\n/* \u53BB\u70AB\u5F69\u7279\u6743\u5E95\u6846\u6A21\u5F0F\uFF08\u7531 DanmakuStyle styleOverride \u89E6\u53D1\uFF09 */\n.dyex-dm-item.is-strip-bg {\n  background-image: none !important;\n  box-shadow: none !important;\n  border-radius: 0;\n}\n.dyex-dm-item.is-strip-bg:not(.is-hover) {\n  background-color: transparent !important;\n}\n.dyex-dm-item.is-strip-bg:not(.is-self) {\n  border: 0 !important;\n}\n\n/* \u60AC\u505C\u4E2D\u7684\u5F39\u5E55\uFF1A\u7F6E\u9876\u5E76\u52A0\u5E95\u8272\uFF0C\u4FDD\u8BC1 +1 / \u6536\u85CF \u59CB\u7EC8\u70B9\u5728\u6700\u521D\u60F3\u64CD\u4F5C\u7684\u90A3\u4E00\u6761\u4E0A\u3002\n   \u60AC\u505C\u671F\u95F4\u5176\u4F59\u5F39\u5E55\u4E0D\u53C2\u4E0E\u547D\u4E2D\u6D4B\u8BD5\uFF0C\u540E\u98D8\u6765\u7684\u5F39\u5E55\u65E2\u76D6\u4E0D\u4F4F\u5B83\u4E5F\u62A2\u4E0D\u8D70\u60AC\u505C\u3002 */\n.dyex-dm-item.is-hover {\n  z-index: 2;\n  background: rgba(0, 0, 0, .55);\n  border-radius: 6px;\n}\n\n#dyex-dm-layer.is-hovering .dyex-dm-item {\n  pointer-events: none;\n}\n\n#dyex-dm-layer.is-hovering .dyex-dm-item.is-hover {\n  pointer-events: auto;\n}\n\n/* +1 / \u6536\u85CF \u53CA\u6269\u5C55\u64CD\u4F5C\u4E0B\u7F6E\u5728\u6587\u5B57\u4E0B\u65B9\u4E00\u884C\uFF1A\u9ED8\u8BA4\u4E0D\u5360\u4F4D\uFF08\u5BBD\u5EA6\u6D4B\u91CF\u4E0E\u8F68\u9053\u95F4\u8DDD\u4ECD\u6309\u6587\u5B57\u7B97\uFF09\uFF0C\u60AC\u505C\u624D\u5C55\u5F00\u3002\n   \u5DE6\u5BF9\u9F50\uFF0C\u5F39\u5E55\u53EA\u98D8\u8FDB\u753B\u9762\u534A\u622A\u65F6\u6309\u94AE\u4E5F\u4E00\u5B9A\u8DDF\u5728\u53EF\u89C1\u7684\u6587\u5B57\u4E0B\u9762\u3002 */\n.dyex-dm-actions,\n.dyex-dm-pop {\n  display: none;\n}\n\n.dyex-dm-item.is-hover .dyex-dm-actions,\n.dyex-dm-item.is-hover .dyex-dm-pop {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  margin-top: 2px;\n  padding-bottom: 2px;\n}\n\n.dyex-dm-plus1,\n.dyex-dm-fav,\n.dyex-dm-action {\n  padding: 0 8px;\n  border-radius: 9px;\n  color: #fff;\n  font-size: 12px;\n  line-height: 18px;\n  white-space: nowrap;\n  text-shadow: none;\n  cursor: pointer;\n  background: rgba(58, 58, 66, .92);\n}\n\n.dyex-dm-plus1 {\n  background: #fe2c55;\n}\n\n.dyex-dm-fav {\n  background: #f5a623;\n}\n\n.dyex-dm-plus1:hover,\n.dyex-dm-fav:hover,\n.dyex-dm-action:hover {\n  filter: brightness(1.15);\n}\n";
 
+  // src/packages/Chat/collect.js
+  function resolveStorage2(ctx) {
+    return ctx?.storage || storage;
+  }
+  function notify6(ctx, message, type = "info") {
+    const bus = ctx?.eventBus || eventBus;
+    if (bus?.listenerCount?.("ui:toast") > 0) {
+      bus.emit("ui:toast", { message, msg: message, text: message, type });
+      return;
+    }
+    toast(message, type);
+  }
+  function getFavorites(ctx) {
+    const store = resolveStorage2(ctx);
+    return normalizeFavorites(store.getShard(STORAGE_KEYS.FAVORITES, []));
+  }
+  function saveFavorites(list, ctx) {
+    const store = resolveStorage2(ctx);
+    return store.setShard(STORAGE_KEYS.FAVORITES, normalizeFavorites(list));
+  }
+  function collectDanmaku(text, ctx) {
+    const value = String(text == null ? "" : text).trim();
+    if (!value) return false;
+    const list = getFavorites(ctx);
+    if (hasFavorite(list, value)) {
+      notify6(ctx, "\u8FD9\u6761\u5F39\u5E55\u5DF2\u5728\u6536\u85CF\u4E2D");
+      return false;
+    }
+    saveFavorites(addFavorite(list, value), ctx);
+    notify6(ctx, "\u5DF2\u6536\u85CF\u5F39\u5E55", "success");
+    return true;
+  }
+  function makeFavoriteButton(className, text, ctx) {
+    const btn = document.createElement("span");
+    btn.className = className;
+    btn.setAttribute("data-dyex-btn", "fav");
+    btn.textContent = "\u6536\u85CF";
+    btn.title = "\u6536\u85CF\u8FD9\u6761\u5F39\u5E55\uFF08\u53EF\u5728 DouyinEX \u9762\u677F\u7684\u5F39\u5E55\u6536\u85CF\u4E2D\u67E5\u770B\uFF09";
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      collectDanmaku(typeof text === "function" ? text(e) : text, ctx);
+    });
+    return btn;
+  }
+
   // src/packages/Danmaku/Layer.js
   var LAYER_STYLE_ID = "dyex-dm-layer";
   var LAYER_ID = "dyex-dm-layer";
@@ -16032,7 +17434,7 @@ header [data-e2e*="unread" i],
   var HOVER_GRACE_MS = 180;
   var NATIVE_STYLE_ID = "dyex-dm-native-off";
   var NATIVE_HIDDEN_CSS = ".CanvasDanmakuPlugin canvas, canvas.CanvasDanmakuPlugin, #DanmakuLayout canvas { visibility: hidden !important; pointer-events: none !important; }";
-  function notify9(ctx, message, type = "info") {
+  function notify7(ctx, message, type = "info") {
     const bus = ctx?.eventBus || eventBus;
     if (bus?.listenerCount?.("ui:toast") > 0) {
       bus.emit("ui:toast", { message, msg: message, text: message, type });
@@ -16083,6 +17485,7 @@ header [data-e2e*="unread" i],
     return { inst, config };
   }
   function mountDanmakuLayer(ctx = {}) {
+    const doc = ctx.doc || (typeof document !== "undefined" ? document : null);
     const store = ctx.storage || storage;
     const hooks = ctx.earlyHooks || earlyHooks;
     const bus = ctx.eventBus || eventBus;
@@ -16090,8 +17493,14 @@ header [data-e2e*="unread" i],
     const sender = ctx.chatSender || chatSender;
     const bridge = ctx.danmakuBridge || danmakuBridge;
     const signal = ctx.signal || null;
+    const registerInterval = typeof ctx.setInterval === "function" ? ctx.setInterval : (fn, ms) => setInterval(fn, ms);
+    const clearInt = typeof ctx.clearInterval === "function" ? ctx.clearInterval : (id) => clearInterval(id);
+    const rafFn = typeof ctx.requestAnimationFrame === "function" ? ctx.requestAnimationFrame : typeof requestAnimationFrame === "function" ? (cb) => requestAnimationFrame(cb) : null;
+    const cancelRafFn = typeof ctx.cancelAnimationFrame === "function" ? ctx.cancelAnimationFrame : typeof cancelAnimationFrame === "function" ? (id) => cancelAnimationFrame(id) : null;
+    const ResizeObserverCtor = ctx.ResizeObserverCtor !== void 0 ? ctx.ResizeObserverCtor : typeof ResizeObserver === "function" ? ResizeObserver : null;
     const getS = () => typeof ctx.getSettings === "function" ? ctx.getSettings() : store.getSettings();
-    const isAborted = () => !!signal?.aborted;
+    let cleaned = false;
+    const isAborted = () => !!signal?.aborted || cleaned;
     let hookedInst = null;
     let hookedOrigSend = null;
     let hookedWrappedSend = null;
@@ -16104,6 +17513,94 @@ header [data-e2e*="unread" i],
     let lanes = [];
     let laneKey = "";
     const anims = /* @__PURE__ */ new WeakMap();
+    let observedLayer = null;
+    let layerResizeObserver = null;
+    let cachedCw = 0;
+    let cachedCh = 0;
+    let pendingBatch = [];
+    let batchRafId = null;
+    let batchTimerId = null;
+    let hoverId = null;
+    function startHoverTimer() {
+      if (isAborted() || hoverId !== null) return;
+      hoverId = registerInterval(dropStaleHover, 250);
+    }
+    function stopHoverTimer() {
+      if (hoverId !== null) {
+        clearInt(hoverId);
+        hoverId = null;
+      }
+    }
+    function disconnectLayerResizeObserver() {
+      if (layerResizeObserver) {
+        try {
+          layerResizeObserver.disconnect();
+        } catch {
+        }
+        layerResizeObserver = null;
+      }
+      observedLayer = null;
+      cachedCw = 0;
+      cachedCh = 0;
+    }
+    function syncLayerSizeCache(layer) {
+      if (!isElement(layer)) return;
+      const w = layer.clientWidth || 0;
+      const h = layer.clientHeight || 0;
+      if (w > 0) cachedCw = w;
+      if (h > 0) cachedCh = h;
+    }
+    function attachLayerResizeObserver(layer) {
+      if (!isElement(layer)) return;
+      if (observedLayer === layer && layer.isConnected !== false) return;
+      disconnectLayerResizeObserver();
+      observedLayer = layer;
+      syncLayerSizeCache(layer);
+      if (typeof ResizeObserverCtor === "function") {
+        try {
+          layerResizeObserver = new ResizeObserverCtor((entries) => {
+            const entry = entries && entries[0];
+            const rect = entry?.contentRect;
+            if (rect && rect.width > 0 && rect.height > 0) {
+              cachedCw = rect.width;
+              cachedCh = rect.height;
+            } else if (observedLayer && observedLayer.isConnected !== false) {
+              syncLayerSizeCache(observedLayer);
+            }
+          });
+          layerResizeObserver.observe(layer);
+        } catch {
+          layerResizeObserver = null;
+        }
+      }
+    }
+    function notifyBatchDrop(item) {
+      const fn = item?._dyexOnBatchDrop;
+      if (typeof fn === "function") {
+        try {
+          fn();
+        } catch {
+        }
+      }
+    }
+    function cancelPendingBatch() {
+      if (batchRafId !== null && typeof cancelRafFn === "function") {
+        try {
+          cancelRafFn(batchRafId);
+        } catch {
+        }
+        batchRafId = null;
+      }
+      if (batchTimerId !== null) {
+        clearTimeout(batchTimerId);
+        batchTimerId = null;
+      }
+      const dropped = pendingBatch;
+      pendingBatch = [];
+      for (let i = 0; i < dropped.length; i += 1) {
+        notifyBatchDrop(dropped[i]?.item);
+      }
+    }
     function refreshRules() {
       const raw = getS().shieldKeywords;
       if (raw !== rulesRaw) {
@@ -16153,6 +17650,7 @@ header [data-e2e*="unread" i],
           } catch {
           }
         }
+        startHoverTimer();
       },
       onRelease(el2, layer) {
         el2.classList.remove("is-hover");
@@ -16170,13 +17668,18 @@ header [data-e2e*="unread" i],
           } catch {
           }
         }
+        stopHoverTimer();
       },
       onPlaceActions: placeActions
     });
     function dropStaleHover() {
-      if (isAborted() || !hoverCtrl.getHoverEl()) return;
-      const layer = document.getElementById(LAYER_ID);
+      if (isAborted() || !hoverCtrl.getHoverEl()) {
+        stopHoverTimer();
+        return;
+      }
+      const layer = doc?.getElementById?.(LAYER_ID) || null;
       hoverCtrl.dropStale(layer);
+      if (!hoverCtrl.getHoverEl()) stopHoverTimer();
     }
     function currentBaseStyle(s, itemColor) {
       const area = resolveArea(s.dmArea);
@@ -16217,18 +17720,23 @@ header [data-e2e*="unread" i],
       return false;
     }
     function ensureLayer() {
-      const existing = document.getElementById(LAYER_ID);
-      if (existing && existing.isConnected) return existing;
-      const host = document.getElementById("DanmakuLayout") || document.querySelector(".douyin-player");
+      if (!doc) return null;
+      const existing = doc.getElementById?.(LAYER_ID);
+      if (existing && existing.isConnected !== false) {
+        attachLayerResizeObserver(existing);
+        return existing;
+      }
+      const host = doc.getElementById?.("DanmakuLayout") || doc.querySelector?.(".douyin-player");
       if (!host) return null;
-      const layer = document.createElement("div");
+      const layer = doc.createElement("div");
       layer.id = LAYER_ID;
       host.append(layer);
       laneKey = "";
+      attachLayerResizeObserver(layer);
       return layer;
     }
     function makePlusBtn(text) {
-      const btn = document.createElement("span");
+      const btn = doc.createElement("span");
       btn.className = PLUS_CLS;
       btn.textContent = "+1";
       btn.title = "\u8DDF\u53D1\u8FD9\u6761\u5F39\u5E55";
@@ -16239,12 +17747,12 @@ header [data-e2e*="unread" i],
           source: "plus1",
           allowExpand: true
         });
-        if (!ok) notify9(ctx, "\u53D1\u9001\u5931\u8D25\uFF1A\u8BF7\u786E\u8BA4\u5DF2\u767B\u5F55\u6296\u97F3\uFF0C\u4E14\u804A\u5929\u8F93\u5165\u6846\u53EF\u7528", "error");
+        if (!ok) notify7(ctx, "\u53D1\u9001\u5931\u8D25\uFF1A\u8BF7\u786E\u8BA4\u5DF2\u767B\u5F55\u6296\u97F3\uFF0C\u4E14\u804A\u5929\u8F93\u5165\u6846\u53EF\u7528", "error");
       });
       return btn;
     }
     function makeBridgeActionBtn(spec, item, el2, layer) {
-      const btn = document.createElement("span");
+      const btn = doc.createElement("span");
       btn.className = spec.className ? `${ACTION_CLS} ${spec.className}` : ACTION_CLS;
       btn.textContent = spec.label || spec.text || spec.id || "";
       if (spec.title) btn.title = spec.title;
@@ -16262,23 +17770,34 @@ header [data-e2e*="unread" i],
       });
       return btn;
     }
-    function renderItem(rawItem) {
-      const layer = ensureLayer();
-      if (!layer) return false;
-      const s = getS();
-      const pre = bridge.runPreprocessors(rawItem, {
-        layer,
-        roomEpoch: ctx.roomEpoch,
-        webRid: ctx.webRid,
-        settings: s
-      });
-      if (pre.drop || pre.item?.suppress === true || pre.item?.drop === true || pre.item?.action === "drop" || pre.item?.action === "consume") {
-        return true;
+    function flushBatch() {
+      batchRafId = null;
+      if (batchTimerId !== null) {
+        clearTimeout(batchTimerId);
+        batchTimerId = null;
       }
-      const item = pre.item && typeof pre.item === "object" ? pre.item : rawItem;
-      if (layer.childElementCount >= MAX_ITEMS) {
-        const oldest = layer.firstElementChild;
-        if (oldest) {
+      if (isAborted() || !pendingBatch.length) {
+        const dropped = pendingBatch;
+        pendingBatch = [];
+        for (let i = 0; i < dropped.length; i += 1) {
+          notifyBatchDrop(dropped[i]?.item);
+        }
+        return;
+      }
+      const batch = pendingBatch;
+      pendingBatch = [];
+      const layer = ensureLayer();
+      if (!layer) {
+        for (let i = 0; i < batch.length; i += 1) {
+          notifyBatchDrop(batch[i]?.item);
+        }
+        return;
+      }
+      const overflow = layer.childElementCount + batch.length - MAX_ITEMS;
+      if (overflow > 0) {
+        for (let i = 0; i < overflow; i += 1) {
+          const oldest = layer.firstElementChild;
+          if (!oldest) break;
           hoverCtrl.beforeRemove(layer, oldest);
           const oldAnim = anims.get(oldest);
           if (oldAnim) {
@@ -16290,6 +17809,117 @@ header [data-e2e*="unread" i],
           oldest.remove();
         }
       }
+      if (typeof doc.createDocumentFragment === "function") {
+        const frag = doc.createDocumentFragment();
+        for (let i = 0; i < batch.length; i += 1) {
+          frag.append(batch[i].el);
+        }
+        layer.append(frag);
+      } else {
+        for (let i = 0; i < batch.length; i += 1) {
+          layer.append(batch[i].el);
+        }
+      }
+      if (!cachedCw || !cachedCh) {
+        syncLayerSizeCache(layer);
+      }
+      const cw = cachedCw || layer.clientWidth || 1;
+      const ch = cachedCh || layer.clientHeight || 1;
+      const widths = new Array(batch.length);
+      for (let i = 0; i < batch.length; i += 1) {
+        widths[i] = batch[i].el.offsetWidth || 40;
+      }
+      const s = getS();
+      const now = Date.now();
+      for (let i = 0; i < batch.length; i += 1) {
+        const { item, st, el: el2, body, actions, imgCount } = batch[i];
+        const fontSize = st.fontSize;
+        const width = widths[i];
+        const reserveWidth = width + imgCount * Math.ceil(fontSize * 1.2);
+        const laneH = Math.round(fontSize * 1.5);
+        const start = Math.max(0, st.areaStart * ch);
+        const spanRate = Math.max(0.05, Math.min(1, st.areaEnd) - Math.max(0, st.areaStart));
+        const laneCount = getLaneCount({ height: ch, channelHeight: laneH, maxHeightRate: spanRate });
+        const key = `${cw}x${ch}x${fontSize}x${start}x${laneCount}`;
+        if (key !== laneKey) {
+          laneKey = key;
+          lanes = new Array(laneCount).fill(0);
+        }
+        const { lane, startAt, drop } = pickLane({
+          lanes,
+          now,
+          avoidOverlap: !!s.dmAvoidOverlap
+        });
+        if (drop) {
+          notifyBatchDrop(item);
+          el2.remove();
+          continue;
+        }
+        el2.style.top = `${Math.round(start + lane * laneH)}px`;
+        const duration = st.speedMs ? Math.max(1e3, st.speedMs) : Math.max(1500, (cw + width) / st.fallbackPps * 1e3);
+        const pps = (cw + width) / (duration / 1e3);
+        lanes[lane] = Math.max(lanes[lane] || 0, startAt + reserveWidth / pps * 1e3 + LANE_GAP_MS);
+        const anim = el2.animate(
+          [{ transform: `translateX(${cw}px)` }, { transform: `translateX(${-width}px)` }],
+          { duration, delay: startAt - now, easing: "linear", fill: "both" }
+        );
+        anims.set(el2, anim);
+        anim.onfinish = () => {
+          hoverCtrl.beforeRemove(layer, el2);
+          el2.remove();
+        };
+        el2.addEventListener("mouseenter", () => hoverCtrl.begin(layer, el2));
+        el2.addEventListener("mouseleave", () => hoverCtrl.scheduleEnd(layer, el2));
+        bridge.runPostRender(el2, item, {
+          anim,
+          layer,
+          bodyEl: body,
+          actionsEl: actions,
+          style: st,
+          cw,
+          width,
+          duration,
+          startAt,
+          remove: () => {
+            hoverCtrl.beforeRemove(layer, el2);
+            try {
+              anim.cancel();
+            } catch {
+            }
+            el2.remove();
+          }
+        });
+      }
+    }
+    function scheduleBatchFlush() {
+      if (isAborted() || batchRafId !== null || batchTimerId !== null) return;
+      const isHidden = doc?.hidden === true;
+      if (!isHidden && typeof rafFn === "function") {
+        try {
+          batchRafId = rafFn(flushBatch);
+          return;
+        } catch {
+          batchRafId = null;
+        }
+      }
+      batchTimerId = setTimeout(flushBatch, 16);
+    }
+    function renderItem(rawItem) {
+      const layer = ensureLayer();
+      if (!layer || !doc) return false;
+      const s = getS();
+      const pre = bridge.runPreprocessors(rawItem, {
+        layer,
+        roomEpoch: ctx.roomEpoch,
+        webRid: ctx.webRid,
+        settings: s,
+        batched: true
+      });
+      if (pre.drop || pre.item?.suppress === true || pre.item?.drop === true || pre.item?.action === "drop" || pre.item?.action === "consume") {
+        notifyBatchDrop(pre.item);
+        return true;
+      }
+      const item = pre.item && typeof pre.item === "object" ? pre.item : rawItem;
       const baseStyle = currentBaseStyle(s, item.color);
       const mergedOverrides = bridge.getStyleOverrides(baseStyle, {
         item,
@@ -16301,7 +17931,7 @@ header [data-e2e*="unread" i],
         ...Number.isFinite(Number(item.fontSize)) ? { fontSize: Number(item.fontSize) } : {}
       });
       const fontSize = st.fontSize;
-      const el2 = document.createElement("span");
+      const el2 = doc.createElement("span");
       const cls = [ITEM_CLS];
       if (item.isSelf) cls.push("is-self");
       if (st.stripBackground) cls.push("is-strip-bg");
@@ -16317,27 +17947,29 @@ header [data-e2e*="unread" i],
       if (st.stripBackground) {
         el2.dataset.dyexStripBg = "1";
       }
-      const body = document.createElement("span");
+      const body = doc.createElement("span");
       body.className = TEXT_CLS;
       const parts = Array.isArray(item.parts) ? item.parts : [];
+      let imgCount = 0;
       for (const p of parts) {
         if (!p) continue;
         if (p.type === "text" && p.text) {
-          body.append(document.createTextNode(p.text));
+          body.append(doc.createTextNode(p.text));
         } else if (p.type === "image" && p.src) {
-          const img = document.createElement("img");
+          const img = doc.createElement("img");
           img.src = p.src;
           img.alt = "";
           body.append(img);
+          imgCount += 1;
         }
       }
       if (!body.childNodes.length && item.text) {
-        body.append(document.createTextNode(item.text));
+        body.append(doc.createTextNode(item.text));
       }
       el2.append(body);
       let actions = null;
       if (item.allowPlus1 && item.text) {
-        actions = document.createElement("span");
+        actions = doc.createElement("span");
         actions.className = `${ACTIONS_CLS} ${POP_CLS}`;
         if (s.plus1) actions.append(makePlusBtn(item.text));
         actions.append(makeFavoriteButton(FAV_CLS, item.text, ctx));
@@ -16347,61 +17979,11 @@ header [data-e2e*="unread" i],
         }
         el2.append(actions);
       }
-      layer.append(el2);
-      const cw = layer.clientWidth || 1;
-      const ch = layer.clientHeight || 1;
-      const width = el2.offsetWidth || 40;
-      const imgCount = el2.querySelectorAll("img").length;
-      const reserveWidth = width + imgCount * Math.ceil(fontSize * 1.2);
-      const laneH = Math.round(fontSize * 1.5);
-      const start = Math.max(0, st.areaStart * ch);
-      const spanRate = Math.max(0.05, Math.min(1, st.areaEnd) - Math.max(0, st.areaStart));
-      const laneCount = getLaneCount({ height: ch, channelHeight: laneH, maxHeightRate: spanRate });
-      const key = `${cw}x${ch}x${fontSize}x${start}x${laneCount}`;
-      if (key !== laneKey) {
-        laneKey = key;
-        lanes = new Array(laneCount).fill(0);
+      if (pendingBatch.length >= MAX_ITEMS) {
+        notifyBatchDrop(pendingBatch.shift()?.item);
       }
-      const now = Date.now();
-      const { lane, startAt, drop } = pickLane({
-        lanes,
-        now,
-        avoidOverlap: !!s.dmAvoidOverlap
-      });
-      if (drop) {
-        el2.remove();
-        return true;
-      }
-      el2.style.top = `${Math.round(start + lane * laneH)}px`;
-      const duration = st.speedMs ? Math.max(1e3, st.speedMs) : Math.max(1500, (cw + width) / st.fallbackPps * 1e3);
-      const pps = (cw + width) / (duration / 1e3);
-      lanes[lane] = Math.max(lanes[lane] || 0, startAt + reserveWidth / pps * 1e3 + LANE_GAP_MS);
-      const anim = el2.animate(
-        [{ transform: `translateX(${cw}px)` }, { transform: `translateX(${-width}px)` }],
-        { duration, delay: startAt - now, easing: "linear", fill: "both" }
-      );
-      anims.set(el2, anim);
-      anim.onfinish = () => {
-        hoverCtrl.beforeRemove(layer, el2);
-        el2.remove();
-      };
-      el2.addEventListener("mouseenter", () => hoverCtrl.begin(layer, el2));
-      el2.addEventListener("mouseleave", () => hoverCtrl.scheduleEnd(layer, el2));
-      bridge.runPostRender(el2, item, {
-        anim,
-        layer,
-        bodyEl: body,
-        actionsEl: actions,
-        style: st,
-        remove: () => {
-          hoverCtrl.beforeRemove(layer, el2);
-          try {
-            anim.cancel();
-          } catch {
-          }
-          el2.remove();
-        }
-      });
+      pendingBatch.push({ item, st, el: el2, body, actions, imgCount });
+      scheduleBatchFlush();
       return true;
     }
     function accept(payload) {
@@ -16501,32 +18083,39 @@ header [data-e2e*="unread" i],
       hookedWrappedSend = wrapped;
     }
     function clearLayer(removeNode = false) {
-      const layer = document.getElementById(LAYER_ID);
+      cancelPendingBatch();
+      stopHoverTimer();
+      const layer = doc?.getElementById?.(LAYER_ID) || null;
       hoverCtrl.reset(layer);
       if (layer) {
-        layer.replaceChildren();
-        layer.classList.remove("is-hovering");
-        if (removeNode) layer.remove();
+        layer.replaceChildren?.();
+        layer.classList?.remove?.("is-hovering");
+        if (removeNode) {
+          disconnectLayerResizeObserver();
+          layer.remove();
+        }
+      } else if (removeNode) {
+        disconnectLayerResizeObserver();
       }
       lanes = [];
       laneKey = "";
     }
     function setNativeHidden(hidden) {
-      if (typeof document === "undefined" || !document.head) return;
+      if (!doc || !doc.head) return;
       if (hidden) {
         if (!nativeHiddenApplied) {
-          styleSvc.applyStyle(document.head, NATIVE_STYLE_ID, NATIVE_HIDDEN_CSS);
+          styleSvc.applyStyle(doc.head, NATIVE_STYLE_ID, NATIVE_HIDDEN_CSS);
           nativeHiddenApplied = true;
         }
       } else if (nativeHiddenApplied) {
-        styleSvc.removeStyle(document.head, NATIVE_STYLE_ID);
+        styleSvc.removeStyle(doc.head, NATIVE_STYLE_ID);
         nativeHiddenApplied = false;
       }
     }
-    function tick2() {
+    function tick() {
       if (isAborted()) return;
       try {
-        dropStaleHover();
+        if (hoverCtrl.getHoverEl()) dropStaleHover();
         const fiber = findComponent();
         if (!fiber) return;
         const { inst, config } = readPluginState(fiber);
@@ -16543,8 +18132,8 @@ header [data-e2e*="unread" i],
       } catch {
       }
     }
-    if (typeof document !== "undefined" && document.head) {
-      styleSvc.applyStyle(document.head, LAYER_STYLE_ID, Layer_default);
+    if (doc && doc.head) {
+      styleSvc.applyStyle(doc.head, LAYER_STYLE_ID, Layer_default);
     }
     const unsubChat = bus.on(
       EVENTS.CHAT,
@@ -16564,26 +18153,24 @@ header [data-e2e*="unread" i],
       },
       { signal }
     );
-    const registerInterval = typeof ctx.setInterval === "function" ? ctx.setInterval : (fn, ms) => setInterval(fn, ms);
-    const tickId = registerInterval(tick2, 1e3);
-    const hoverId = registerInterval(dropStaleHover, 250);
+    const tickId = registerInterval(tick, 1e3);
     const unsubSetting = (ctx.onSettingChange || store.onSettingChange)((key, value) => {
       if (isAborted() || key !== "danmakuTakeover") return;
       if (!value) {
         clearLayer(false);
         setNativeHidden(false);
       } else {
-        tick2();
+        tick();
       }
     });
-    tick2();
-    let cleaned = false;
+    tick();
     const dispose = () => {
       if (cleaned) return;
       cleaned = true;
+      stopHoverTimer();
+      cancelPendingBatch();
       if (typeof ctx.setInterval !== "function") {
-        clearInterval(tickId);
-        clearInterval(hoverId);
+        clearInt(tickId);
       }
       unsubChat?.();
       if (typeof ctx.onSettingChange !== "function") {
@@ -16592,12 +18179,15 @@ header [data-e2e*="unread" i],
       restoreHookedInst();
       clearLayer(true);
       setNativeHidden(false);
-      if (typeof document !== "undefined" && document.head) {
-        styleSvc.removeStyle(document.head, LAYER_STYLE_ID);
+      if (doc && doc.head) {
+        styleSvc.removeStyle(doc.head, LAYER_STYLE_ID);
       }
       users.clear();
       nativeCfg = null;
     };
+    if (ctx._exposeTestApi) {
+      ctx._exposeTestApi({ accept, renderItem, flushBatch, hoverCtrl });
+    }
     ctx.onCleanup?.(dispose);
     return dispose;
   }
@@ -16899,6 +18489,7 @@ header [data-e2e*="unread" i],
       formatValue,
       disabled = false,
       livePersist = false,
+      livePersistDebounceMs = 150,
       onInput,
       onChange
     } = opts;
@@ -16928,19 +18519,61 @@ header [data-e2e*="unread" i],
       const hi = Number(input.max);
       const span = hi - lo;
       const pct = Number.isFinite(lo) && Number.isFinite(hi) && span > 0 ? Math.min(100, Math.max(0, (Number(v) - lo) / span * 100)) : 0;
-      input.style.setProperty("--dyex-slider-pct", `${pct}%`);
+      input.style?.setProperty?.("--dyex-slider-pct", `${pct}%`);
     };
     syncFill(initial);
+    let persistTimer = null;
+    let hasPendingPersist = false;
+    let pendingPersistVal = initial;
+    const scheduleTimer = (fn, ms) => typeof opts.ctx?.setTimeout === "function" ? opts.ctx.setTimeout(fn, ms) : setTimeout(fn, ms);
+    const cancelTimer = (id) => {
+      if (id === null || id === void 0) return;
+      if (typeof opts.ctx?.clearTimeout === "function") opts.ctx.clearTimeout(id);
+      else clearTimeout(id);
+    };
+    const flushLivePersist = () => {
+      if (persistTimer !== null) {
+        cancelTimer(persistTimer);
+        persistTimer = null;
+      }
+      if (!hasPendingPersist) return;
+      hasPendingPersist = false;
+      if (binding) {
+        binding.setVal(pendingPersistVal);
+      }
+    };
+    if (livePersist && binding) {
+      if (typeof opts.ctx?.onCleanup === "function") {
+        opts.ctx.onCleanup(flushLivePersist);
+      } else if (opts.ctx?.signal && typeof opts.ctx.signal.addEventListener === "function") {
+        opts.ctx.signal.addEventListener("abort", flushLivePersist, { once: true });
+      }
+    }
     input.addEventListener("input", () => {
       const n = Number(input.value);
       valEl.textContent = fmt(n);
       syncFill(n);
       if (livePersist && binding) {
-        binding.setVal(n);
+        pendingPersistVal = n;
+        hasPendingPersist = true;
+        if (livePersistDebounceMs > 0) {
+          if (persistTimer !== null) cancelTimer(persistTimer);
+          persistTimer = scheduleTimer(() => {
+            persistTimer = null;
+            flushLivePersist();
+          }, livePersistDebounceMs);
+        } else {
+          flushLivePersist();
+        }
       }
       onInput?.(n, input);
     });
     input.addEventListener("change", () => {
+      if (persistTimer !== null) {
+        cancelTimer(persistTimer);
+        persistTimer = null;
+      }
+      hasPendingPersist = false;
       const n = Number(input.value);
       const saved = binding ? Number(binding.setVal(n)) : n;
       input.value = String(saved);
@@ -17530,10 +19163,15 @@ header [data-e2e*="unread" i],
   // src/packages/DanmakuCombo/module.js
   var COMBO_STYLE_ID = "dyex-danmaku-combo";
   var COMBO_CSS = `
-/* F049 \u60AC\u6D6E\u5F39\u5E55\u91CD\u590D\u805A\u5408\uFF08\xD7N\uFF09\u89D2\u6807\u4E0E\u70ED\u5EA6\u7F29\u653E\u6837\u5F0F\uFF08Light DOM\uFF09 */
+/* F049 \u60AC\u6D6E\u5F39\u5E55\u91CD\u590D\u805A\u5408\uFF08\xD7N\uFF09\u89D2\u6807\u4E0E GPU \u5408\u6210\u5C42\u7F29\u653E\u6837\u5F0F\uFF08Light DOM\uFF09 */
 #dyex-dm-layer .dyex-dm-item.dyex-combo-active {
-  transition: font-size 0.22s ease-out;
   z-index: 1;
+}
+
+#dyex-dm-layer .dyex-dm-item.dyex-combo-active > .dyex-dm-text {
+  transform-origin: left center;
+  transition: transform 0.22s ease-out;
+  will-change: transform;
 }
 
 #dyex-dm-layer .dyex-combo-badge {
@@ -17584,15 +19222,19 @@ header [data-e2e*="unread" i],
     if (!target || !isElement(target.el) || !target.el.isConnected) return false;
     const state = target.anim?.playState;
     if (state === "finished" || state === "idle") return false;
-    try {
-      if (isElement(target.layer) && typeof target.el.getBoundingClientRect === "function" && typeof target.layer.getBoundingClientRect === "function") {
-        const ir = target.el.getBoundingClientRect();
-        const lr = target.layer.getBoundingClientRect();
-        if (lr.width > 0 && ir.width > 0 && ir.right <= lr.left + 16) {
-          return false;
-        }
+    const cw = Number(target.cw);
+    const width = Number(target.width);
+    const duration = Number(target.duration);
+    const currentTime = target.anim?.currentTime;
+    if (Number.isFinite(cw) && cw > 0 && Number.isFinite(width) && width > 0 && Number.isFinite(duration) && duration > 0 && typeof currentTime === "number" && Number.isFinite(currentTime)) {
+      const progress = currentTime / duration;
+      if (progress >= 1) return false;
+      if (progress > 0) {
+        const currentLeft = cw - (cw + width) * progress;
+        const scale = Number(target.el.dataset?.dyexComboScale) || 1;
+        const currentRight = currentLeft + width * scale;
+        if (currentRight <= 16) return false;
       }
-    } catch {
     }
     return true;
   }
@@ -17638,11 +19280,18 @@ header [data-e2e*="unread" i],
       host.append(badge);
       target.badgeEl = badge;
     }
+    const baseFont = Number.isFinite(Number(target.baseFontSize)) && Number(target.baseFontSize) > 0 ? Number(target.baseFontSize) : parseFloat(el2.style?.fontSize) || 20;
+    const scale = Math.max(1, Number((merged.fontSize / baseFont).toFixed(4)));
     badge.textContent = merged.badge;
     badge.dataset.heat = String(merged.heat);
     el2.classList.add("dyex-combo-active");
     el2.dataset.dyexComboCount = String(merged.count);
-    el2.style.fontSize = `${merged.fontSize}px`;
+    el2.dataset.dyexComboFontSize = String(merged.fontSize);
+    el2.dataset.dyexComboScale = String(scale);
+    if (host.style) {
+      host.style.transformOrigin = "left center";
+      host.style.transform = scale > 1 ? `scale(${scale})` : "";
+    }
     triggerPopAnimation(badge, popAnims);
     return true;
   }
@@ -17682,7 +19331,18 @@ header [data-e2e*="unread" i],
     const isAborted = () => !!signal?.aborted;
     const popAnims = /* @__PURE__ */ new WeakMap();
     const animUnsubs = /* @__PURE__ */ new WeakMap();
+    const pendingByKey = /* @__PURE__ */ new Map();
+    const PENDING_TTL_MS = 3e3;
+    let pendingSeq = 0;
+    let lastNormalize = getS().dmComboNormalize !== false;
     let styleApplied = false;
+    function prunePending(now = Date.now()) {
+      for (const [k, entry] of pendingByKey) {
+        if (now - entry.createdAt > PENDING_TTL_MS) {
+          pendingByKey.delete(k);
+        }
+      }
+    }
     const tracker = createComboTracker({
       windowSec: getS().dmComboWindowSec ?? COMBO_WINDOW_DEFAULT_SEC,
       maxScaleFont: getS().dmComboMaxScaleFont ?? COMBO_MAX_FONT_DEFAULT,
@@ -17712,22 +19372,49 @@ header [data-e2e*="unread" i],
         styleApplied = false;
       }
     }
+    const registerInterval = typeof ctx.setInterval === "function" ? ctx.setInterval : (fn, ms) => setInterval(fn, ms);
+    const clearInt = typeof ctx.clearInterval === "function" ? ctx.clearInterval : (id) => clearInterval(id);
+    let sweepId = null;
+    function startSweep() {
+      if (isAborted() || sweepId !== null) return;
+      sweepId = registerInterval(() => {
+        if (!isAborted()) {
+          tracker.purge();
+          prunePending();
+        }
+      }, 5e3);
+    }
+    function stopSweep() {
+      if (sweepId !== null) {
+        clearInt(sweepId);
+        sweepId = null;
+      }
+    }
     function syncFromSettings() {
       const s = getS();
+      const nextNormalize = s.dmComboNormalize !== false;
+      if (nextNormalize !== lastNormalize) {
+        lastNormalize = nextNormalize;
+        pendingByKey.clear();
+      }
       tracker.configure({
         windowSec: s.dmComboWindowSec ?? COMBO_WINDOW_DEFAULT_SEC,
         maxScaleFont: s.dmComboMaxScaleFont ?? COMBO_MAX_FONT_DEFAULT,
-        normalize: s.dmComboNormalize !== false
+        normalize: nextNormalize
       });
       const active = !!s.dmComboEnabled;
       syncStyle(active);
-      if (!active) {
+      if (active) {
+        startSweep();
+      } else {
+        stopSweep();
+        pendingByKey.clear();
         tracker.clear("disabled");
       }
     }
     syncFromSettings();
     const unsubPre = bridge.registerPreprocessor(
-      (item) => {
+      (item, api = {}) => {
         if (isAborted()) return;
         const s = getS();
         if (!s.dmComboEnabled) return;
@@ -17740,6 +19427,27 @@ header [data-e2e*="unread" i],
           tracker.remove(res.key, res.target);
         }
         if (res.key) {
+          if (api?.batched) {
+            const now = Date.now();
+            const pending = pendingByKey.get(res.key);
+            if (pending && now - pending.createdAt <= PENDING_TTL_MS) {
+              pending.count += 1;
+              return { action: "consume" };
+            }
+            if (pending) pendingByKey.delete(res.key);
+            const pendingKey = res.key;
+            const token = ++pendingSeq;
+            pendingByKey.set(pendingKey, { token, count: 1, createdAt: now });
+            return {
+              ...item,
+              _dyexComboKey: pendingKey,
+              _dyexComboPendingToken: token,
+              _dyexOnBatchDrop: () => {
+                const cur = pendingByKey.get(pendingKey);
+                if (cur && cur.token === token) pendingByKey.delete(pendingKey);
+              }
+            };
+          }
           return { ...item, _dyexComboKey: res.key };
         }
       },
@@ -17751,18 +19459,44 @@ header [data-e2e*="unread" i],
         const s = getS();
         if (!s.dmComboEnabled) return;
         if (!item || item.isGift || !item.text) return;
-        const key = item._dyexComboKey || tracker.getKey(item.text);
-        if (!key) return;
+        const rawKey = item._dyexComboKey || tracker.getKey(item.text);
+        if (!rawKey) return;
+        let key = rawKey;
+        let pendingCount = 1;
+        const pendingToken = item._dyexComboPendingToken;
+        if (pendingToken !== void 0) {
+          const pending = pendingByKey.get(rawKey);
+          if (pending && pending.token === pendingToken) {
+            pendingCount = pending.count;
+            pendingByKey.delete(rawKey);
+          } else {
+            key = tracker.getKey(item.text);
+            if (!key) return;
+          }
+        }
         const bodyEl = isElement(api.bodyEl) && api.bodyEl || el2.querySelector?.(".dyex-dm-text") || el2;
+        const baseFontSize = Number.isFinite(Number(api.style?.fontSize)) ? Number(api.style.fontSize) : parseFloat(el2.style?.fontSize) || 20;
         const target = {
           el: el2,
           bodyEl,
           layer: api.layer || el2.parentElement || null,
           anim: api.anim || null,
-          badgeEl: null
+          badgeEl: null,
+          baseFontSize,
+          cw: Number.isFinite(Number(api.cw)) ? Number(api.cw) : null,
+          width: Number.isFinite(Number(api.width)) ? Number(api.width) : null,
+          duration: Number.isFinite(Number(api.duration)) ? Number(api.duration) : null
         };
-        const baseFontSize = Number.isFinite(Number(api.style?.fontSize)) ? Number(api.style.fontSize) : parseFloat(el2.style?.fontSize) || 20;
         tracker.register(item.text, target, { baseFontSize, key });
+        if (pendingCount > 1) {
+          let merged = null;
+          for (let i = 1; i < pendingCount; i += 1) {
+            merged = tracker.tryMerge(item.text, { key });
+          }
+          if (merged?.merged) {
+            updateTargetInPlace(target, merged, popAnims);
+          }
+        }
         const unbind = bindAnimationCleanup(api.anim, () => {
           animUnsubs.delete(el2);
           tracker.remove(key, target);
@@ -17771,15 +19505,12 @@ header [data-e2e*="unread" i],
       },
       { id: "danmaku-combo", priority: 20, signal }
     );
-    const registerInterval = typeof ctx.setInterval === "function" ? ctx.setInterval : (fn, ms) => setInterval(fn, ms);
-    const sweepId = registerInterval(() => {
-      if (!isAborted()) tracker.purge();
-    }, 5e3);
     const unsubSetting = (ctx.onSettingChange || store.onSettingChange)((key, value) => {
       if (isAborted()) return;
       if (key === "dmComboEnabled" || key === "dmComboWindowSec" || key === "dmComboMaxScaleFont" || key === "dmComboNormalize") {
         syncFromSettings();
       } else if (key === "danmakuTakeover" && !value) {
+        pendingByKey.clear();
         tracker.clear("takeover-off");
       }
     });
@@ -17787,10 +19518,11 @@ header [data-e2e*="unread" i],
     const dispose = () => {
       if (cleaned) return;
       cleaned = true;
-      if (typeof ctx.setInterval !== "function") clearInterval(sweepId);
+      stopSweep();
       if (typeof ctx.onSettingChange !== "function") unsubSetting?.();
       unsubPre?.();
       unsubPost?.();
+      pendingByKey.clear();
       tracker.clear("dispose");
       syncStyle(false);
     };
@@ -18018,28 +19750,77 @@ header [data-e2e*="unread" i],
       picker.style.opacity = clean2 ? "1" : "0.45";
       resetBtn.disabled = !clean2;
     };
+    let colorDebounceTimer = null;
+    let hasPendingColor = false;
+    let pendingColor = "";
+    const scheduleTimer = (fn, ms) => typeof ctx.setTimeout === "function" ? ctx.setTimeout(fn, ms) : setTimeout(fn, ms);
+    const cancelTimer = (id) => {
+      if (id === null || id === void 0) return;
+      if (typeof ctx.clearTimeout === "function") ctx.clearTimeout(id);
+      else clearTimeout(id);
+    };
+    const cancelPendingColor = () => {
+      if (colorDebounceTimer !== null) {
+        cancelTimer(colorDebounceTimer);
+        colorDebounceTimer = null;
+      }
+      hasPendingColor = false;
+    };
+    const flushPendingColor = () => {
+      if (colorDebounceTimer !== null) {
+        cancelTimer(colorDebounceTimer);
+        colorDebounceTimer = null;
+      }
+      if (!hasPendingColor) return;
+      hasPendingColor = false;
+      const saved = saveColor(pendingColor);
+      syncUi(saved);
+    };
     syncUi(getColor());
     picker.addEventListener("input", () => {
+      const clean2 = normalizeHexColor(picker.value);
+      textInput.value = clean2;
+      picker.style.opacity = clean2 ? "1" : "0.45";
+      resetBtn.disabled = !clean2;
+      pendingColor = picker.value;
+      hasPendingColor = true;
+      if (colorDebounceTimer !== null) cancelTimer(colorDebounceTimer);
+      colorDebounceTimer = scheduleTimer(() => {
+        colorDebounceTimer = null;
+        flushPendingColor();
+      }, 150);
+    });
+    picker.addEventListener("change", () => {
+      cancelPendingColor();
       const saved = saveColor(picker.value);
       syncUi(saved);
     });
     textInput.addEventListener("change", () => {
+      cancelPendingColor();
       const saved = saveColor(textInput.value);
       syncUi(saved);
     });
     resetBtn.addEventListener("click", () => {
+      cancelPendingColor();
       const saved = saveColor("");
       syncUi(saved);
     });
     const off = (ctx.onSettingChange || store.onSettingChange)((key, value) => {
       if (key === "dmCustomMonoColor") syncUi(value);
     });
-    if (typeof ctx.onSettingChange !== "function") {
-      ctx.onCleanup?.(off);
+    const cleanup = () => {
+      flushPendingColor();
+      if (typeof ctx.onSettingChange !== "function") {
+        off?.();
+      }
+    };
+    ctx.onCleanup?.(cleanup);
+    if (typeof ctx.onCleanup !== "function" && ctx.signal && typeof ctx.signal.addEventListener === "function") {
+      ctx.signal.addEventListener("abort", cleanup, { once: true });
     }
     ctrl.append(picker, textInput, resetBtn);
     row.append(labelWrap, ctrl);
-    return { row, off };
+    return { row, off: cleanup };
   }
   function renderDanmakuStylePanel(container, ctx = {}) {
     const doc = container?.ownerDocument || (typeof document !== "undefined" ? document : null);
@@ -18172,6 +19953,27 @@ header [data-e2e*="unread" i],
   function countUtf16Units(str) {
     return String(str ?? "").length;
   }
+  var cachedSegmenter = null;
+  var segmenterResolved = false;
+  function getGraphemeSegmenter() {
+    if (segmenterResolved) return cachedSegmenter;
+    segmenterResolved = true;
+    try {
+      cachedSegmenter = typeof Intl !== "undefined" && typeof Intl.Segmenter === "function" ? new Intl.Segmenter(void 0, { granularity: "grapheme" }) : null;
+    } catch {
+      cachedSegmenter = null;
+    }
+    return cachedSegmenter;
+  }
+  function splitGraphemes(input) {
+    const seg = getGraphemeSegmenter();
+    if (!seg) return Array.from(input);
+    const out = [];
+    for (const part of seg.segment(input)) {
+      out.push(part.segment);
+    }
+    return out;
+  }
   function truncateUtf16Safe(str, maxUnits = DANMAKU_MAX_CHARS) {
     const limit = Math.max(0, Math.floor(Number(maxUnits) || 0));
     if (limit <= 0) return "";
@@ -18179,17 +19981,19 @@ header [data-e2e*="unread" i],
     if (input.length <= limit) return input;
     let out = "";
     let used = 0;
-    for (const cp of Array.from(input)) {
-      if (used + cp.length > limit) break;
-      out += cp;
-      used += cp.length;
+    for (const grapheme of splitGraphemes(input)) {
+      if (used + grapheme.length > limit) break;
+      out += grapheme;
+      used += grapheme.length;
     }
     return out;
   }
-  function normalizeTailPart(raw, maxLen = TAIL_PART_MAX_CHARS) {
+  function normalizeTailPart(raw, maxLen = TAIL_PART_MAX_CHARS, { edge = "none" } = {}) {
     if (raw === void 0 || raw === null) return "";
-    const cleaned = String(raw).replace(/[\r\n]+/g, " ");
+    let cleaned = String(raw).replace(/[\r\n]+/g, " ");
     if (!cleaned.trim()) return "";
+    if (edge === "prefix") cleaned = cleaned.trimStart();
+    else if (edge === "suffix") cleaned = cleaned.trimEnd();
     return truncateUtf16Safe(cleaned, maxLen);
   }
   function isExemptTailSource(source) {
@@ -18205,8 +20009,8 @@ header [data-e2e*="unread" i],
   function shouldApplyTail(settings = {}, hookCtx = {}) {
     if (!settings || !settings.tailEnabled) return false;
     if (hookCtx?.skipTail === true || hookCtx?.meta?.skipTail === true) return false;
-    const prefix = normalizeTailPart(settings.tailPrefix);
-    const suffix = normalizeTailPart(settings.tailSuffix);
+    const prefix = normalizeTailPart(settings.tailPrefix, TAIL_PART_MAX_CHARS, { edge: "prefix" });
+    const suffix = normalizeTailPart(settings.tailSuffix, TAIL_PART_MAX_CHARS, { edge: "suffix" });
     if (!prefix && !suffix) return false;
     if (isExemptTailSource(hookCtx?.source)) return false;
     if (isAutomatedTailSource(hookCtx) && !settings.tailApplyToAuto) {
@@ -18222,8 +20026,8 @@ header [data-e2e*="unread" i],
       1,
       Math.floor(Number(settings.maxChars ?? DANMAKU_MAX_CHARS) || DANMAKU_MAX_CHARS)
     );
-    const prefix = normalizeTailPart(settings.tailPrefix);
-    const suffix = normalizeTailPart(settings.tailSuffix);
+    const prefix = normalizeTailPart(settings.tailPrefix, TAIL_PART_MAX_CHARS, { edge: "prefix" });
+    const suffix = normalizeTailPart(settings.tailSuffix, TAIL_PART_MAX_CHARS, { edge: "suffix" });
     const hasPrefix = prefix.length > 0 && body.startsWith(prefix);
     const afterPrefixStr = hasPrefix ? body.slice(prefix.length) : body;
     const hasSuffix = suffix.length > 0 && afterPrefixStr.endsWith(suffix);
@@ -18257,19 +20061,31 @@ header [data-e2e*="unread" i],
     if (overrideDoc) return overrideDoc;
     return typeof document !== "undefined" ? document : null;
   }
+  var BYPASS_NATIVE_TTL_MS = 15e3;
   function createManualTailInterceptor({
     doc = resolveDoc2(),
     signal = null,
     getSettings: getSettings2 = () => ({}),
     chatSender: chatSender2 = null,
     onError = () => {
-    }
+    },
+    now = () => Date.now()
   } = {}) {
     let composing = false;
     let reentrant = false;
     let disposed = false;
+    let bypassNextNative = null;
     const isDead = () => disposed || !!signal?.aborted;
-    async function dispatchTailedSend(tailedText) {
+    function restoreRawDraft(editor, rawText, tailedText) {
+      if (isDead() || !rawText) return false;
+      const target = editor && editor.isConnected !== false ? editor : findProChatEditor(doc);
+      if (!target) return false;
+      const current = readEditorRichText(target);
+      if (current === rawText) return true;
+      if (current !== "" && current !== tailedText) return false;
+      return setEditorText(target, rawText, doc);
+    }
+    async function dispatchTailedSend(tailedText, rawText, editor) {
       if (!chatSender2 || typeof chatSender2.sendChat !== "function") return false;
       reentrant = true;
       try {
@@ -18278,31 +20094,49 @@ header [data-e2e*="unread" i],
           source: "manual",
           automated: false,
           allowExpand: false,
-          respectDraft: false
+          respectDraft: false,
+          meta: { skipTail: true }
         });
         if (!ok) {
-          onError("\u5C0F\u5C3E\u5DF4\u53D1\u9001\u5931\u8D25\uFF0C\u8BF7\u786E\u8BA4\u5DF2\u767B\u5F55\u4E14\u804A\u5929\u8F93\u5165\u6846\u53EF\u7528");
+          restoreRawDraft(editor, rawText, tailedText);
+          bypassNextNative = { text: rawText, expiresAt: now() + BYPASS_NATIVE_TTL_MS };
+          onError("\u5C0F\u5C3E\u5DF4\u53D1\u9001\u5931\u8D25\uFF0C\u518D\u6309\u56DE\u8F66\u5C06\u539F\u6837\u53D1\u9001");
+        } else {
+          bypassNextNative = null;
         }
         return ok;
       } catch {
-        onError("\u5C0F\u5C3E\u5DF4\u53D1\u9001\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5");
+        restoreRawDraft(editor, rawText, tailedText);
+        bypassNextNative = { text: rawText, expiresAt: now() + BYPASS_NATIVE_TTL_MS };
+        onError("\u5C0F\u5C3E\u5DF4\u53D1\u9001\u5931\u8D25\uFF0C\u518D\u6309\u56DE\u8F66\u5C06\u539F\u6837\u53D1\u9001");
         return false;
       } finally {
         reentrant = false;
       }
     }
     function tryIntercept(editor, e) {
+      if (!chatSender2 || typeof chatSender2.sendChat !== "function") return false;
+      if (typeof chatSender2.getSenderTiers === "function" && chatSender2.getSenderTiers().length === 0) {
+        return false;
+      }
       const s = getSettings2() || {};
       const hookCtx = { source: "manual", automated: false };
       if (!shouldApplyTail(s, hookCtx)) return false;
       const rawText = readEditorRichText(editor);
       if (!rawText) return false;
+      if (bypassNextNative) {
+        const bp = bypassNextNative;
+        bypassNextNative = null;
+        if (now() <= bp.expiresAt && bp.text === rawText) {
+          return false;
+        }
+      }
       const tailed = applyDanmakuTail(rawText, s, hookCtx);
       if (!tailed || tailed === rawText) return false;
       e.preventDefault?.();
       e.stopPropagation?.();
       e.stopImmediatePropagation?.();
-      dispatchTailedSend(tailed);
+      dispatchTailedSend(tailed, rawText, editor);
       return true;
     }
     function onCompositionStart() {
@@ -18344,6 +20178,7 @@ header [data-e2e*="unread" i],
       disposed = true;
       composing = false;
       reentrant = false;
+      bypassNextNative = null;
       if (doc && typeof doc.removeEventListener === "function") {
         doc.removeEventListener("compositionstart", onCompositionStart, true);
         doc.removeEventListener("compositionend", onCompositionEnd, true);
@@ -18560,18 +20395,26 @@ header [data-e2e*="unread" i],
     }
     return true;
   }
+  var EXCLUDED_SUBTREE_IDS = /* @__PURE__ */ new Set([
+    "chatroom",
+    "dyex-panel-host",
+    "dyex-dm-layer",
+    "DanmakuLayout",
+    "GiftTrayLayout"
+  ]);
+  var EXCLUDED_SUBTREE_SELECTOR = "#chatroom, #dyex-panel-host, .webcast-chatroom, #dyex-dm-layer, #DanmakuLayout, #GiftTrayLayout";
   function isExcludedSubtree(el2) {
     if (!isElement(el2)) return true;
     const tag = el2.tagName;
     if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT") return true;
-    if (el2.id === "chatroom" || el2.id === "dyex-panel-host") return true;
+    if (el2.id && EXCLUDED_SUBTREE_IDS.has(el2.id)) return true;
     try {
-      if (el2.closest("#chatroom, #dyex-panel-host, .webcast-chatroom")) return true;
+      if (typeof el2.closest === "function" && el2.closest(EXCLUDED_SUBTREE_SELECTOR)) return true;
     } catch {
     }
     return false;
   }
-  function findCloseJumpCandidates(doc) {
+  function findCloseJumpCandidatesInRoots(roots, doc) {
     const candidates = [];
     const seen = /* @__PURE__ */ new Set();
     const addCandidate = (el2) => {
@@ -18579,53 +20422,75 @@ header [data-e2e*="unread" i],
       seen.add(el2);
       candidates.push(el2);
     };
-    try {
-      doc.querySelectorAll(SEMANTIC_OVERLAY_SELECTOR).forEach(addCandidate);
-    } catch {
-    }
-    const root = doc.body || doc.documentElement;
-    if (!root || typeof doc.createTreeWalker !== "function") return candidates;
     const FILTER_ACCEPT = 1;
     const FILTER_REJECT = 2;
     const SHOW_TEXT = 4;
-    try {
-      const walker = doc.createTreeWalker(root, SHOW_TEXT, {
-        acceptNode(node) {
-          const parent = node.parentElement;
-          if (!isElement(parent) || isExcludedSubtree(parent)) return FILTER_REJECT;
-          const val = node.nodeValue;
-          if (!val || val.length > 200 || !REDIRECT_TEXT_HINT_RE.test(val)) return FILTER_REJECT;
-          return FILTER_ACCEPT;
+    for (const root of roots || []) {
+      if (!isElement(root) || root.isConnected === false || isExcludedSubtree(root)) continue;
+      try {
+        if (typeof root.matches === "function" && root.matches(SEMANTIC_OVERLAY_SELECTOR)) {
+          addCandidate(root);
         }
-      });
-      let scanned = 0;
-      let textNode;
-      while ((textNode = walker.nextNode()) && scanned < 20) {
-        scanned += 1;
-        let cur = textNode.parentElement;
+        root.querySelectorAll?.(SEMANTIC_OVERLAY_SELECTOR).forEach(addCandidate);
+      } catch {
+      }
+      const subtreeText = String(root.textContent || "");
+      if (!subtreeText || !REDIRECT_TEXT_HINT_RE.test(subtreeText)) continue;
+      if (!doc || typeof doc.createTreeWalker !== "function") {
+        let cur = root;
         for (let depth = 0; depth < 6 && isElement(cur); depth += 1) {
-          if (cur === doc.body || cur === doc.documentElement || cur.id === "_douyin_live_scroll_container_" || cur.id === "chatroom" || cur.id === "dyex-panel-host") {
+          if (cur === doc?.body || cur === doc?.documentElement || cur.id === "_douyin_live_scroll_container_" || EXCLUDED_SUBTREE_IDS.has(cur.id)) {
             break;
           }
           addCandidate(cur);
           cur = cur.parentElement;
         }
+        continue;
       }
-    } catch {
+      try {
+        const walker = doc.createTreeWalker(root, SHOW_TEXT, {
+          acceptNode(node) {
+            const parent = node.parentElement;
+            if (!isElement(parent) || isExcludedSubtree(parent)) return FILTER_REJECT;
+            const val = node.nodeValue;
+            if (!val || val.length > 200 || !REDIRECT_TEXT_HINT_RE.test(val)) return FILTER_REJECT;
+            return FILTER_ACCEPT;
+          }
+        });
+        let scanned = 0;
+        let textNode;
+        while ((textNode = walker.nextNode()) && scanned < 20) {
+          scanned += 1;
+          let cur = textNode.parentElement;
+          for (let depth = 0; depth < 6 && isElement(cur); depth += 1) {
+            if (cur === doc.body || cur === doc.documentElement || cur.id === "_douyin_live_scroll_container_" || EXCLUDED_SUBTREE_IDS.has(cur.id)) {
+              break;
+            }
+            addCandidate(cur);
+            cur = cur.parentElement;
+          }
+        }
+      } catch {
+      }
     }
     return candidates;
   }
+  function findCloseJumpCandidates(doc) {
+    const root = doc?.body || doc?.documentElement;
+    if (!isElement(root)) return [];
+    return findCloseJumpCandidatesInRoots([root], doc);
+  }
   function mountDisableCloseJump(ctx) {
     const { signal } = ctx;
+    const doc = ctx.doc || (typeof document !== "undefined" ? document : null);
+    const MO = ctx.MutationObserverCtor || (typeof MutationObserver === "function" ? MutationObserver : null);
     const clickedCooldown = /* @__PURE__ */ new WeakMap();
+    const pendingRoots = /* @__PURE__ */ new Set();
     let observer = null;
     let scanTimer = null;
     let lastToastAt = 0;
-    const scanAndDismiss = () => {
-      if (signal.aborted || !ctx.getSettings().disableCloseJump) return;
-      if (typeof document === "undefined" || !document.body) return;
+    const dismissFromCandidates = (candidates) => {
       const now = Date.now();
-      const candidates = findCloseJumpCandidates(document);
       for (const el2 of candidates) {
         const result = classifyCloseJumpOverlay(el2);
         if (!result.matched || !isElement(result.cancelButton)) continue;
@@ -18638,47 +20503,60 @@ header [data-e2e*="unread" i],
             lastToastAt = now;
             showSubtleToast(ctx, "\u5DF2\u963B\u6B62\u4E0B\u64AD\u81EA\u52A8\u8DF3\u623F", "info");
           }
-          return;
+          return true;
         }
       }
+      return false;
+    };
+    const scanAndDismiss = (roots = null) => {
+      if (signal?.aborted || !ctx.getSettings().disableCloseJump) return;
+      if (!doc || !doc.body) return;
+      const candidates = roots ? findCloseJumpCandidatesInRoots(roots, doc) : findCloseJumpCandidates(doc);
+      dismissFromCandidates(candidates);
     };
     const scheduleScan = () => {
-      if (signal.aborted || scanTimer !== null) return;
+      if (signal?.aborted || scanTimer !== null) return;
       scanTimer = setTimeout(() => {
         scanTimer = null;
-        scanAndDismiss();
+        if (pendingRoots.size === 0) return;
+        const batch = Array.from(pendingRoots);
+        pendingRoots.clear();
+        scanAndDismiss(batch);
       }, 120);
     };
     const stopObserver = () => {
       observer?.disconnect();
       observer = null;
+      pendingRoots.clear();
       if (scanTimer !== null) {
         clearTimeout(scanTimer);
         scanTimer = null;
       }
     };
     const startObserver = () => {
-      if (signal.aborted || !ctx.getSettings().disableCloseJump) return;
+      if (signal?.aborted || !ctx.getSettings().disableCloseJump) return;
       scanAndDismiss();
-      if (observer || typeof MutationObserver !== "function" || !document.body) return;
-      observer = new MutationObserver((mutations) => {
-        if (signal.aborted) return;
+      if (observer || typeof MO !== "function" || !doc?.body) return;
+      observer = new MO((mutations) => {
+        if (signal?.aborted) return;
+        let added = false;
         for (const m of mutations) {
-          if (m.type === "childList" && m.addedNodes.length === 0) continue;
+          if (m.type !== "childList" || !m.addedNodes || m.addedNodes.length === 0) continue;
           const target = m.target;
           const ownerEl = isElement(target) ? target : target?.parentElement;
           if (isElement(ownerEl) && isExcludedSubtree(ownerEl)) continue;
-          if (m.type === "characterData" && !REDIRECT_TEXT_HINT_RE.test(target?.nodeValue || "")) {
-            continue;
+          for (const n of m.addedNodes) {
+            const addedEl = isElement(n) ? n : n?.parentElement;
+            if (!isElement(addedEl) || isExcludedSubtree(addedEl)) continue;
+            pendingRoots.add(addedEl);
+            added = true;
           }
-          scheduleScan();
-          break;
         }
+        if (added) scheduleScan();
       });
-      observer.observe(document.body, {
+      observer.observe(doc.body, {
         childList: true,
-        subtree: true,
-        characterData: true
+        subtree: true
       });
     };
     const syncWatcher = () => {
@@ -18761,9 +20639,19 @@ header [data-e2e*="unread" i],
     arrowup: "ArrowUp",
     down: "ArrowDown",
     arrowdown: "ArrowDown",
-    plus: "+",
+    plus: "Plus",
+    "+": "Plus",
+    add: "Plus",
+    numpadadd: "Plus",
     minus: "-"
   };
+  function tokenizeCombo2(raw) {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    if (trimmed === "+") return ["Plus"];
+    const normalizedRaw = /\+\s*\+$/.test(trimmed) ? trimmed.replace(/\+\s*\+$/, "+Plus") : trimmed;
+    return normalizedRaw.split("+").map((p) => p.trim()).filter(Boolean);
+  }
   function normalizeKeyToken2(raw) {
     const token = String(raw || "").trim();
     if (!token) return "";
@@ -18777,7 +20665,8 @@ header [data-e2e*="unread" i],
   }
   function normalizeCombo(combo) {
     if (!combo || typeof combo !== "string") return "";
-    const parts = combo.split("+").map((p) => p.trim()).filter(Boolean);
+    if (combo === " ") return "Space";
+    const parts = tokenizeCombo2(combo);
     if (!parts.length) return "";
     const mods = /* @__PURE__ */ new Set();
     let mainKey = "";
@@ -18804,6 +20693,8 @@ header [data-e2e*="unread" i],
       main = e.code.slice(5);
     } else if (e.code === "Space" || key === " ") {
       main = "Space";
+    } else if (e.code === "NumpadAdd" || key === "+") {
+      main = "Plus";
     } else {
       main = normalizeKeyToken2(key || e.code || "");
     }
@@ -18940,9 +20831,11 @@ header [data-e2e*="unread" i],
         }
         try {
           rec.handler(e, { id: rec.id, combo });
-        } catch {
+        } catch (err) {
+          error("hotkey", `handler failed (${rec.id})`, err);
         }
         triggered = true;
+        break;
       }
       return triggered;
     }
@@ -19434,7 +21327,8 @@ header [data-e2e*="unread" i],
     });
     ctx.eventBus?.on?.(
       EVENTS.ROUTE_CHANGE,
-      () => {
+      ({ route } = {}) => {
+        if (route && !route.isRoom) return;
         ctx.setTimeout(() => {
           if (!signal.aborted) applyHotkeyOverrides(ctx, ctx.getSettings().hotkeyOverrides);
         }, 200);
@@ -19469,6 +21363,19 @@ header [data-e2e*="unread" i],
     ctx.onCleanup?.(() => {
       cancelRecording({ rerender: false });
     });
+    const writeSettingsBatch2 = (patch) => {
+      if (typeof ctx.setSettings === "function") {
+        ctx.setSettings(patch);
+        return;
+      }
+      if (typeof ctx.storage?.setSettings === "function") {
+        ctx.storage.setSettings(patch);
+        return;
+      }
+      for (const [k, v] of Object.entries(patch)) {
+        ctx.setSetting(k, v);
+      }
+    };
     const saveOverride = (item, newCombo) => {
       const current = normalizeHotkeyOverrides(ctx.getSettings().hotkeyOverrides);
       const next = { ...current };
@@ -19479,9 +21386,13 @@ header [data-e2e*="unread" i],
         next[item.id] = norm;
       }
       if (item.settingKey) {
-        ctx.setSetting(item.settingKey, norm);
+        writeSettingsBatch2({
+          [item.settingKey]: norm,
+          hotkeyOverrides: next
+        });
+      } else {
+        ctx.setSetting("hotkeyOverrides", next);
       }
-      ctx.setSetting("hotkeyOverrides", next);
       callRebind(ctx, item.id, norm);
       return norm;
     };
@@ -19561,10 +21472,12 @@ header [data-e2e*="unread" i],
       onClick: () => {
         cancelRecording({ rerender: false });
         const items = collectAllActiveHotkeys(ctx);
+        const patch = {};
         for (const item of items) {
-          if (item.settingKey) ctx.setSetting(item.settingKey, item.defaultKey);
+          if (item.settingKey) patch[item.settingKey] = item.defaultKey;
         }
-        ctx.setSetting("hotkeyOverrides", {});
+        patch.hotkeyOverrides = {};
+        writeSettingsBatch2(patch);
         for (const item of items) {
           callRebind(ctx, item.id, item.defaultKey);
         }
@@ -19616,16 +21529,16 @@ header [data-e2e*="unread" i],
           meta.appendChild(desc);
         }
         if (hasConflict) {
-          const warn = document.createElement("span");
-          warn.className = "dyex-hk-warn";
+          const warn2 = document.createElement("span");
+          warn2.className = "dyex-hk-warn";
           const names = peerIds.map((cid) => labelById.get(cid) || cid).join("\u3001");
-          warn.textContent = `\u26A0 \u4E0E\u300C${names}\u300D\u51B2\u7A81`;
-          meta.appendChild(warn);
+          warn2.textContent = `\u26A0 \u4E0E\u300C${names}\u300D\u51B2\u7A81`;
+          meta.appendChild(warn2);
         } else if (nativeCheck.collides) {
-          const warn = document.createElement("span");
-          warn.className = "dyex-hk-warn is-native";
-          warn.textContent = `\u26A0 ${nativeCheck.reason}`;
-          meta.appendChild(warn);
+          const warn2 = document.createElement("span");
+          warn2.className = "dyex-hk-warn is-native";
+          warn2.textContent = `\u26A0 ${nativeCheck.reason}`;
+          meta.appendChild(warn2);
         }
         const actions = document.createElement("div");
         actions.className = "dyex-hk-actions";
@@ -20587,10 +22500,10 @@ header [data-e2e*="unread" i],
   });
 
   // src/lib/loopPresets.js
-  var LOOP_MIN_FLOOR_MS2 = 1e3;
-  var LOOP_MAX_CEIL_MS2 = 6e5;
-  var LOOP_LIMIT_MIN_FLOOR2 = 1;
-  var LOOP_LIMIT_MIN_CEIL2 = 1440;
+  var LOOP_MIN_FLOOR_MS = 1e3;
+  var LOOP_MAX_CEIL_MS = 6e5;
+  var LOOP_LIMIT_MIN_FLOOR = 1;
+  var LOOP_LIMIT_MIN_CEIL = 1440;
   var LOOP_DEFAULT_MIN_MS = 3e3;
   var LOOP_DEFAULT_MAX_MS = 5e3;
   var LOOP_DEFAULT_LIMIT_MIN = 5;
@@ -20613,18 +22526,18 @@ header [data-e2e*="unread" i],
   }
   function clampLoopTiming(raw = {}, fallback = {}) {
     const fbMinRaw = Number(fallback.loopMin);
-    const fbMin = !isBlankNumInput(fallback.loopMin) && Number.isFinite(fbMinRaw) ? Math.min(LOOP_MAX_CEIL_MS2, Math.max(LOOP_MIN_FLOOR_MS2, Math.round(fbMinRaw))) : LOOP_DEFAULT_MIN_MS;
+    const fbMin = !isBlankNumInput(fallback.loopMin) && Number.isFinite(fbMinRaw) ? Math.min(LOOP_MAX_CEIL_MS, Math.max(LOOP_MIN_FLOOR_MS, Math.round(fbMinRaw))) : LOOP_DEFAULT_MIN_MS;
     const minNum = isBlankNumInput(raw.loopMin) ? NaN : Number(raw.loopMin);
-    const loopMin = Number.isFinite(minNum) ? Math.min(LOOP_MAX_CEIL_MS2, Math.max(LOOP_MIN_FLOOR_MS2, Math.round(minNum))) : fbMin;
+    const loopMin = Number.isFinite(minNum) ? Math.min(LOOP_MAX_CEIL_MS, Math.max(LOOP_MIN_FLOOR_MS, Math.round(minNum))) : fbMin;
     const fbMaxRaw = Number(fallback.loopMax);
-    const fbMax = !isBlankNumInput(fallback.loopMax) && Number.isFinite(fbMaxRaw) ? Math.min(LOOP_MAX_CEIL_MS2, Math.max(LOOP_MIN_FLOOR_MS2, Math.round(fbMaxRaw))) : LOOP_DEFAULT_MAX_MS;
+    const fbMax = !isBlankNumInput(fallback.loopMax) && Number.isFinite(fbMaxRaw) ? Math.min(LOOP_MAX_CEIL_MS, Math.max(LOOP_MIN_FLOOR_MS, Math.round(fbMaxRaw))) : LOOP_DEFAULT_MAX_MS;
     const maxNum = isBlankNumInput(raw.loopMax) ? NaN : Number(raw.loopMax);
-    const baseMax = Number.isFinite(maxNum) ? Math.min(LOOP_MAX_CEIL_MS2, Math.max(LOOP_MIN_FLOOR_MS2, Math.round(maxNum))) : fbMax;
+    const baseMax = Number.isFinite(maxNum) ? Math.min(LOOP_MAX_CEIL_MS, Math.max(LOOP_MIN_FLOOR_MS, Math.round(maxNum))) : fbMax;
     const loopMax = Math.max(loopMin, baseMax);
     const fbLimitRaw = Number(fallback.loopLimitMin);
-    const fbLimit = !isBlankNumInput(fallback.loopLimitMin) && Number.isFinite(fbLimitRaw) ? Math.min(LOOP_LIMIT_MIN_CEIL2, Math.max(LOOP_LIMIT_MIN_FLOOR2, Math.round(fbLimitRaw))) : LOOP_DEFAULT_LIMIT_MIN;
+    const fbLimit = !isBlankNumInput(fallback.loopLimitMin) && Number.isFinite(fbLimitRaw) ? Math.min(LOOP_LIMIT_MIN_CEIL, Math.max(LOOP_LIMIT_MIN_FLOOR, Math.round(fbLimitRaw))) : LOOP_DEFAULT_LIMIT_MIN;
     const limitNum = isBlankNumInput(raw.loopLimitMin) ? NaN : Number(raw.loopLimitMin);
-    const loopLimitMin = Number.isFinite(limitNum) ? Math.min(LOOP_LIMIT_MIN_CEIL2, Math.max(LOOP_LIMIT_MIN_FLOOR2, Math.round(limitNum))) : fbLimit;
+    const loopLimitMin = Number.isFinite(limitNum) ? Math.min(LOOP_LIMIT_MIN_CEIL, Math.max(LOOP_LIMIT_MIN_FLOOR, Math.round(limitNum))) : fbLimit;
     const loopRandom = raw.loopRandom !== void 0 ? !!raw.loopRandom : !!fallback.loopRandom;
     return {
       loopMin,
@@ -20807,7 +22720,7 @@ header [data-e2e*="unread" i],
     };
   }
   function randomDelayMs(minMs, maxMs, rng = Math.random) {
-    const lo = Math.max(LOOP_MIN_FLOOR_MS2, Math.round(minMs));
+    const lo = Math.max(LOOP_MIN_FLOOR_MS, Math.round(minMs));
     const hi = Math.max(lo, Math.round(maxMs));
     if (hi === lo) return lo;
     const rawR = Number(rng());
@@ -20826,9 +22739,9 @@ header [data-e2e*="unread" i],
     clearTimeoutFn = (id) => clearTimeout(id),
     rng = Math.random
   } = {}) {
-    let running2 = false;
+    let running = false;
     let tickTimer = null;
-    let stopTimer2 = null;
+    let stopTimer = null;
     let cursor = 0;
     let sentCount = 0;
     let activePresetId = null;
@@ -20836,13 +22749,13 @@ header [data-e2e*="unread" i],
     let lastStopReason = null;
     let runSeq = 0;
     const breaker = createCircuitBreaker(circuitBreakerLimit);
-    const stateListeners3 = /* @__PURE__ */ new Set();
-    function isRoomAborted2() {
+    const stateListeners2 = /* @__PURE__ */ new Set();
+    function isRoomAborted() {
       return !!roomSignal?.aborted;
     }
     function getSnapshot() {
       return {
-        running: running2,
+        running,
         sentCount,
         consecutiveFailures: breaker.getFailures(),
         activePresetId,
@@ -20850,9 +22763,9 @@ header [data-e2e*="unread" i],
         lastStopReason
       };
     }
-    function emitState2() {
+    function emitState() {
       const snap = getSnapshot();
-      for (const fn of Array.from(stateListeners3)) {
+      for (const fn of Array.from(stateListeners2)) {
         try {
           fn(snap);
         } catch {
@@ -20864,19 +22777,19 @@ header [data-e2e*="unread" i],
         clearTimeoutFn(tickTimer);
         tickTimer = null;
       }
-      if (stopTimer2 !== null && stopTimer2 !== void 0) {
-        clearTimeoutFn(stopTimer2);
-        stopTimer2 = null;
+      if (stopTimer !== null && stopTimer !== void 0) {
+        clearTimeoutFn(stopTimer);
+        stopTimer = null;
       }
     }
     function stop(reason = "manual") {
-      const wasRunning = running2;
-      running2 = false;
+      const wasRunning = running;
+      running = false;
       runSeq += 1;
       clearTimers();
       if (wasRunning) {
         lastStopReason = reason;
-        emitState2();
+        emitState();
       }
       return wasRunning;
     }
@@ -20890,7 +22803,7 @@ header [data-e2e*="unread" i],
           }
         });
       }
-      const effectiveMinGapMs = Number.isFinite(Number(minGapMs)) ? Math.min(LOOP_MAX_CEIL_MS2, Math.max(LOOP_MIN_FLOOR_MS2, Math.round(Number(minGapMs)))) : LOOP_DEFAULT_MIN_MS;
+      const effectiveMinGapMs = Number.isFinite(Number(minGapMs)) ? Math.min(LOOP_MAX_CEIL_MS, Math.max(LOOP_MIN_FLOOR_MS, Math.round(Number(minGapMs)))) : LOOP_DEFAULT_MIN_MS;
       try {
         const ok = await sender.sendChat(line, {
           record: false,
@@ -20909,9 +22822,9 @@ header [data-e2e*="unread" i],
         }
       }
     }
-    async function tick2(seq) {
-      if (!running2 || seq !== runSeq || isRoomAborted2()) {
-        if (isRoomAborted2()) stop("room_aborted");
+    async function tick(seq) {
+      if (!running || seq !== runSeq || isRoomAborted()) {
+        if (isRoomAborted()) stop("room_aborted");
         return;
       }
       const rawPreset = typeof getPreset === "function" ? getPreset(activePresetId) : null;
@@ -20935,19 +22848,19 @@ header [data-e2e*="unread" i],
       const { ok, reason } = await sendOneLine(chatSender2, picked.line, {
         minGapMs: preset.loopMin
       });
-      if (!running2 || seq !== runSeq || isRoomAborted2()) {
-        if (isRoomAborted2()) stop("room_aborted");
+      if (!running || seq !== runSeq || isRoomAborted()) {
+        if (isRoomAborted()) stop("room_aborted");
         return;
       }
       if (ok) {
         cursor = picked.nextCursor;
         sentCount += 1;
         breaker.recordSuccess();
-        emitState2();
+        emitState();
       } else if (reason && SOFT_SKIP_REASONS.has(reason)) {
       } else {
         const status = breaker.recordFailure();
-        emitState2();
+        emitState();
         if (status.tripped) {
           onNotify(
             `\u8FDE\u7EED ${breaker.getLimit()} \u6B21\u53D1\u9001\u5931\u8D25\uFF0C\u5DF2\u81EA\u52A8\u7194\u65AD\u505C\u6B62\u5FAA\u73AF\u53D1\u9001`,
@@ -20959,11 +22872,11 @@ header [data-e2e*="unread" i],
       }
       const delay = randomDelayMs(preset.loopMin, preset.loopMax, rng);
       tickTimer = setTimeoutFn(() => {
-        tick2(seq);
+        tick(seq);
       }, delay);
     }
     function start({ presetId = null } = {}) {
-      if (running2 || isRoomAborted2()) return false;
+      if (running || isRoomAborted()) return false;
       if (!chatSender2 || typeof chatSender2.sendChat !== "function") {
         onNotify("\u804A\u5929\u53D1\u9001\u7BA1\u7EBF\u672A\u5C31\u7EEA", "error");
         return false;
@@ -20974,7 +22887,7 @@ header [data-e2e*="unread" i],
         onNotify("\u8BF7\u5148\u5728\u5F53\u524D\u9884\u8BBE\u4E2D\u586B\u5199\u5F39\u5E55\uFF08\u4E00\u884C\u4E00\u6761\uFF09", "info");
         return false;
       }
-      running2 = true;
+      running = true;
       cursor = 0;
       sentCount = 0;
       activePresetId = preset.id;
@@ -20984,41 +22897,41 @@ header [data-e2e*="unread" i],
       runSeq += 1;
       const seq = runSeq;
       const limitMs = preset.loopLimitMin * 60 * 1e3;
-      stopTimer2 = setTimeoutFn(() => {
-        if (running2 && seq === runSeq) {
+      stopTimer = setTimeoutFn(() => {
+        if (running && seq === runSeq) {
           onNotify(`\u5DF2\u8FBE\u5B9A\u65F6\u4E0A\u9650\uFF08${preset.loopLimitMin} \u5206\u949F\uFF09\uFF0C\u5FAA\u73AF\u53D1\u9001\u5DF2\u81EA\u52A8\u505C\u6B62`, "info");
           stop("time_limit");
         }
       }, limitMs);
-      emitState2();
-      tick2(seq);
+      emitState();
+      tick(seq);
       return true;
     }
     function onState(fn) {
       if (typeof fn !== "function") return () => {
       };
-      stateListeners3.add(fn);
-      return () => stateListeners3.delete(fn);
+      stateListeners2.add(fn);
+      return () => stateListeners2.delete(fn);
     }
     const onRoomAbort = () => stop("room_aborted");
     roomSignal?.addEventListener?.("abort", onRoomAbort, { once: true });
     function dispose() {
       roomSignal?.removeEventListener?.("abort", onRoomAbort);
       stop("disposed");
-      stateListeners3.clear();
+      stateListeners2.clear();
     }
     return {
       start,
       stop,
       dispose,
-      isRunning: () => running2,
+      isRunning: () => running,
       getState: getSnapshot,
       onState
     };
   }
 
   // src/packages/LoopPresets/module.js
-  function notify10(ctx, message, type = "info") {
+  function notify8(ctx, message, type = "info") {
     const bus = ctx?.eventBus || eventBus;
     if (bus?.listenerCount?.("ui:toast") > 0) {
       bus.emit("ui:toast", { message, msg: message, text: message, type });
@@ -21081,7 +22994,7 @@ header [data-e2e*="unread" i],
     if (!mountedRunner) return false;
     return mountedRunner.stop(reason);
   }
-  function mountLoopPresets(roomCtx2 = {}) {
+  function mountLoopPresets(roomCtx = {}) {
     if (mountedRunner) {
       try {
         mountedRunner.dispose();
@@ -21089,11 +23002,11 @@ header [data-e2e*="unread" i],
       }
       mountedRunner = null;
     }
-    mountedRoomCtx = roomCtx2 || {};
-    const store = roomCtx2.storage || storage;
-    const sender = roomCtx2.chatSender || chatSender;
+    mountedRoomCtx = roomCtx || {};
+    const store = roomCtx.storage || storage;
+    const sender = roomCtx.chatSender || chatSender;
     const runner = createLoopRunner({
-      roomSignal: roomCtx2.signal || null,
+      roomSignal: roomCtx.signal || null,
       chatSender: sender,
       getPreset: (presetId) => {
         const { presets, active } = readPresetsBundle(store);
@@ -21102,10 +23015,10 @@ header [data-e2e*="unread" i],
         const clamped = clampLoopTiming(target);
         return { ...target, ...clamped };
       },
-      onNotify: (msg, type) => notify10(mountedRoomCtx, msg, type),
-      ...typeof roomCtx2.setTimeoutFn === "function" ? { setTimeoutFn: roomCtx2.setTimeoutFn } : {},
-      ...typeof roomCtx2.clearTimeoutFn === "function" ? { clearTimeoutFn: roomCtx2.clearTimeoutFn } : {},
-      ...typeof roomCtx2.rng === "function" ? { rng: roomCtx2.rng } : {}
+      onNotify: (msg, type) => notify8(mountedRoomCtx, msg, type),
+      ...typeof roomCtx.setTimeoutFn === "function" ? { setTimeoutFn: roomCtx.setTimeoutFn } : {},
+      ...typeof roomCtx.clearTimeoutFn === "function" ? { clearTimeoutFn: roomCtx.clearTimeoutFn } : {},
+      ...typeof roomCtx.rng === "function" ? { rng: roomCtx.rng } : {}
     });
     const offRunnerState = runner.onState(broadcastState2);
     mountedRunner = runner;
@@ -21118,12 +23031,12 @@ header [data-e2e*="unread" i],
       if (mountedRunner === runner) {
         mountedRunner = null;
       }
-      if (mountedRoomCtx === roomCtx2) {
+      if (mountedRoomCtx === roomCtx) {
         mountedRoomCtx = null;
       }
       broadcastState2(getLoopPresetState());
     };
-    roomCtx2.onCleanup?.(dispose);
+    roomCtx.onCleanup?.(dispose);
     return dispose;
   }
   function formatStatusText(runState, activePreset) {
@@ -21195,7 +23108,7 @@ header [data-e2e*="unread" i],
     const minInput = doc.createElement("input");
     minInput.type = "number";
     minInput.className = "dyex-input dyex-input-num";
-    minInput.min = String(LOOP_MIN_FLOOR_MS2);
+    minInput.min = String(LOOP_MIN_FLOOR_MS);
     minInput.step = "500";
     const tilde = doc.createElement("span");
     tilde.className = "dyex-desc";
@@ -21203,7 +23116,7 @@ header [data-e2e*="unread" i],
     const maxInput = doc.createElement("input");
     maxInput.type = "number";
     maxInput.className = "dyex-input dyex-input-num";
-    maxInput.min = String(LOOP_MIN_FLOOR_MS2);
+    maxInput.min = String(LOOP_MIN_FLOOR_MS);
     maxInput.step = "500";
     const msLabel = doc.createElement("span");
     msLabel.className = "dyex-desc";
@@ -21220,8 +23133,8 @@ header [data-e2e*="unread" i],
     const limitInput = doc.createElement("input");
     limitInput.type = "number";
     limitInput.className = "dyex-input dyex-input-num";
-    limitInput.min = String(LOOP_LIMIT_MIN_FLOOR2);
-    limitInput.max = String(LOOP_LIMIT_MIN_CEIL2);
+    limitInput.min = String(LOOP_LIMIT_MIN_FLOOR);
+    limitInput.max = String(LOOP_LIMIT_MIN_CEIL);
     const limitUnit = doc.createElement("span");
     limitUnit.className = "dyex-desc";
     limitUnit.textContent = "\u5206\u949F";
@@ -21299,7 +23212,7 @@ header [data-e2e*="unread" i],
       const { presets: next, preset, changed } = renameLoopPreset(presets, targetId, nextName);
       if (changed) {
         writePresetsBundle(store, next, targetId);
-        notify10(sectionCtx, `\u5DF2\u91CD\u547D\u540D\u4E3A\u300C${preset?.name || nextName}\u300D`, "success");
+        notify8(sectionCtx, `\u5DF2\u91CD\u547D\u540D\u4E3A\u300C${preset?.name || nextName}\u300D`, "success");
       }
       renderFromStore();
       nameInput.value = readPresetsBundle(store).active.name;
@@ -21314,7 +23227,7 @@ header [data-e2e*="unread" i],
       const { presets } = readPresetsBundle(store);
       const { presets: next, preset, limited } = createLoopPreset(presets);
       if (limited) {
-        notify10(sectionCtx, "\u5DF2\u8FBE\u9884\u8BBE\u6570\u91CF\u4E0A\u9650", "info");
+        notify8(sectionCtx, "\u5DF2\u8FBE\u9884\u8BBE\u6570\u91CF\u4E0A\u9650", "info");
         return;
       }
       writePresetsBundle(store, next, preset.id);
@@ -21322,7 +23235,7 @@ header [data-e2e*="unread" i],
       renderFromStore();
       nameInput.value = preset.name;
       textArea.value = "";
-      notify10(sectionCtx, `\u5DF2\u65B0\u5EFA\u300C${preset.name}\u300D`, "success");
+      notify8(sectionCtx, `\u5DF2\u65B0\u5EFA\u300C${preset.name}\u300D`, "success");
     });
     delBtn.addEventListener("click", () => {
       const { presets, active } = readPresetsBundle(store);
@@ -21333,7 +23246,7 @@ header [data-e2e*="unread" i],
       writePresetsBundle(store, next, nextActiveId);
       currentActiveId = nextActiveId;
       renderFromStore();
-      notify10(sectionCtx, target ? `\u5DF2\u5220\u9664\u300C${target.name}\u300D` : "\u5DF2\u91CD\u7F6E\u9ED8\u8BA4\u9884\u8BBE", "info");
+      notify8(sectionCtx, target ? `\u5DF2\u5220\u9664\u300C${target.name}\u300D` : "\u5DF2\u91CD\u7F6E\u9ED8\u8BA4\u9884\u8BBE", "info");
     });
     renameBtn.addEventListener("click", commitRename);
     nameInput.addEventListener("change", commitRename);
@@ -21414,8 +23327,8 @@ header [data-e2e*="unread" i],
       order: 30,
       render: renderLoopPresetsPanel
     },
-    mount(roomCtx2 = {}) {
-      return mountLoopPresets(roomCtx2);
+    mount(roomCtx = {}) {
+      return mountLoopPresets(roomCtx);
     }
   });
   var module_default18 = loopPresetsModule;
@@ -21607,8 +23520,13 @@ header [data-e2e*="unread" i],
       resultBtn: '.QOARtY3v.VA93rNkB.U8EWGi24, [class*="lotteryDialog"] .QOARtY3v'
     })
   });
-  var POLL_MS = 3e3;
-  var NON_LOTTERY_PROMO_RE2 = /小黄车|全部商品|商品|团购|优惠券|小游戏|下载|广告|小时榜|充值|会员/;
+  var POLL_MIN_MS = 2600;
+  var POLL_MAX_MS = 4800;
+  var DRAFT_RETRY_SEC = 10;
+  var ATTR_BACKOFF_STEPS_SEC = Object.freeze([15, 45, 120]);
+  var STRUCTURE_BACKOFF_MIN_SEC = 120;
+  var NON_LOTTERY_PROMO_RE2 = /小黄车|全部商品|商品|团购|优惠券|小游戏|下载|广告|小时榜|充值|会员|红包|PK|任务|宝箱|秒杀|拼团|投票|榜单|礼盒|心愿|赛事|竞猜|点歌|连麦|签到|特惠/i;
+  var PURE_COUNTDOWN_RE = /^(?:(?:倒计时|开奖)?\s*)?(?:\d{1,2}:)?\d{1,2}:[0-5]\d(?:\s*(?:后开奖)?)?$/;
   var STATUS_BADGE_RE = /^(?:未达成|已达成|未完成|已完成)$/;
   var JOINED_TEXT_RE = /^(?:已参与|等待开奖|已成功参与|参与成功|报名成功)$/;
   var CLOSE_TEXT_RE = /^(?:关闭|×|✕|✖)$/;
@@ -21620,7 +23538,7 @@ header [data-e2e*="unread" i],
     }
     toast(msg, type);
   }
-  function getDefaultDoc3() {
+  function getDefaultDoc4() {
     return typeof document !== "undefined" ? document : null;
   }
   function safeQueryAll(root, selector) {
@@ -21678,16 +23596,29 @@ header [data-e2e*="unread" i],
     }
     return null;
   }
-  function dispatchClick(el2) {
+  function computeJitteredClickPoint(rect, rng = Math.random) {
+    const left = Number(rect?.left) || 0;
+    const top = Number(rect?.top) || 0;
+    const width = Math.max(0, Number(rect?.width) || 0);
+    const height = Math.max(0, Number(rect?.height) || 0);
+    const rx = 0.25 + Math.min(1, Math.max(0, Number(rng()) || 0)) * 0.5;
+    const ry = 0.25 + Math.min(1, Math.max(0, Number(rng()) || 0)) * 0.5;
+    return {
+      clientX: left + width * rx,
+      clientY: top + height * ry
+    };
+  }
+  function dispatchClick(el2, { rng = Math.random } = {}) {
     if (!el2) return false;
     const r = typeof el2.getBoundingClientRect === "function" ? el2.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
+    const { clientX, clientY } = computeJitteredClickPoint(r, rng);
     const opts = {
       bubbles: true,
       cancelable: true,
       // 油猴沙箱里的 window 不是页面真实 Window，必须用 unsafeWindow（win）
       view: win,
-      clientX: r.left + r.width / 2,
-      clientY: r.top + r.height / 2
+      clientX,
+      clientY
     };
     const fire = (Ctor, type) => {
       try {
@@ -21745,14 +23676,19 @@ header [data-e2e*="unread" i],
     }
     return cur;
   }
-  function findLotteryEntry({ doc = getDefaultDoc3(), isVisible = isVisibleElement2 } = {}) {
+  function findLotteryEntry({
+    doc = getDefaultDoc4(),
+    isVisible = isVisibleElement2,
+    skipEntry = null
+  } = {}) {
     if (!doc) return null;
+    const shouldSkip = (el2, strategy) => typeof skipEntry === "function" ? !!skipEntry(el2, strategy) : false;
     const containers = safeQueryAll(doc, SELECTORS.primary.shortTouch).filter(isVisible);
     for (const container of containers) {
       for (const rawHit of safeQueryAll(container, SELECTORS.primary.entryIcon)) {
         if (!isVisible(rawHit)) continue;
         const card = promoteToClickableCard(rawHit, container, isVisible);
-        if (!card || !isVisible(card)) continue;
+        if (!card || !isVisible(card) || shouldSkip(card, "semantic-attr")) continue;
         const sec = getCountdownSec(card, { isVisible }) ?? getCountdownSec(container, { isVisible });
         if (sec !== null) return { el: card, remainingSeconds: sec, strategy: "semantic-attr" };
       }
@@ -21761,12 +23697,15 @@ header [data-e2e*="unread" i],
       const candidates = safeQueryAll(container, '[role="button"], button, a, div').filter(isVisible);
       let best = null;
       for (const el2 of candidates) {
+        if (shouldSkip(el2, "semantic-structure")) continue;
         if (!hasIconInside(el2)) continue;
         const txt = getText2(el2);
         if (!txt || txt.length > 48 || NON_LOTTERY_PROMO_RE2.test(txt)) continue;
+        const hasLotteryWord = /福袋/.test(txt);
+        if (!hasLotteryWord && !PURE_COUNTDOWN_RE.test(txt)) continue;
         const sec = getCountdownSec(el2, { isVisible });
         if (sec === null) continue;
-        const score = (/福袋/.test(txt) ? 100 : 0) + (getAttr2(el2, "role") === "button" || String(el2.tagName || "").toUpperCase() === "BUTTON" ? 20 : 0) - safeQueryAll(el2, "*").length;
+        const score = (hasLotteryWord ? 100 : 0) + (getAttr2(el2, "role") === "button" || String(el2.tagName || "").toUpperCase() === "BUTTON" ? 20 : 0) - safeQueryAll(el2, "*").length;
         if (!best || score > best.score) {
           best = { el: el2, remainingSeconds: sec, score };
         }
@@ -21784,6 +23723,7 @@ header [data-e2e*="unread" i],
       for (const rawEl of safeQueryAll(scope, SELECTORS.legacyFallback.icon)) {
         if (!isVisible(rawEl)) continue;
         const inner = queryVisible(".dVxrjT_h", rawEl, isVisible) || rawEl;
+        if (shouldSkip(inner, "legacy-fallback")) continue;
         const sec = getCountdownSec(inner, { isVisible }) ?? (scope !== doc ? getCountdownSec(scope, { isVisible }) : null);
         if (sec !== null) return { el: inner, remainingSeconds: sec, strategy: "legacy-fallback" };
       }
@@ -21813,7 +23753,7 @@ header [data-e2e*="unread" i],
     }
     return false;
   }
-  function findParticipationDialog({ doc = getDefaultDoc3(), isVisible = isVisibleElement2 } = {}) {
+  function findParticipationDialog({ doc = getDefaultDoc4(), isVisible = isVisibleElement2 } = {}) {
     if (!doc) return null;
     for (const el2 of safeQueryAll(doc, SELECTORS.primary.dialog)) {
       if (!isVisible(el2) || isResultDialogNode(el2)) continue;
@@ -21915,7 +23855,7 @@ header [data-e2e*="unread" i],
     }
     return null;
   }
-  function findDialogCloseButton(dialog, { doc = getDefaultDoc3(), isVisible = isVisibleElement2 } = {}) {
+  function findDialogCloseButton(dialog, { doc = getDefaultDoc4(), isVisible = isVisibleElement2 } = {}) {
     const scopes = dialog ? [dialog, doc].filter(Boolean) : [doc].filter(Boolean);
     for (const scope of scopes) {
       const semantic = queryVisible(SELECTORS.primary.closeBtn, scope, isVisible);
@@ -21932,15 +23872,15 @@ header [data-e2e*="unread" i],
     }
     return null;
   }
-  function closeLotteryDialog(dialog) {
-    const closeBtn = findDialogCloseButton(dialog);
+  function closeLotteryDialog(dialog, { doc = getDefaultDoc4(), rng = Math.random } = {}) {
+    const closeBtn = findDialogCloseButton(dialog, { doc });
     if (closeBtn) {
-      dispatchClick(closeBtn);
+      dispatchClick(closeBtn, { rng });
       return true;
     }
     return false;
   }
-  function findResultDialog({ doc = getDefaultDoc3(), isVisible = isVisibleElement2 } = {}) {
+  function findResultDialog({ doc = getDefaultDoc4(), isVisible = isVisibleElement2 } = {}) {
     if (!doc) return null;
     const direct = queryVisible(SELECTORS.primary.resultDialog, doc, isVisible);
     if (direct) return direct;
@@ -21969,47 +23909,124 @@ header [data-e2e*="unread" i],
   }
   function mountLottery(ctx) {
     const signal = ctx?.signal || null;
+    const doc = ctx?.doc || getDefaultDoc4();
     const readSettings4 = ctx?.getSettings || getSettings;
     const sender = ctx?.chatSender || chatSender;
-    let pollTimer = null;
-    let kickTimer = null;
+    const rng = typeof ctx?.rng === "function" ? ctx.rng : Math.random;
+    const nowFn = typeof ctx?.now === "function" ? ctx.now : () => Date.now();
+    const sleepFn = typeof ctx?.sleepFn === "function" ? ctx.sleepFn : sleep;
+    const setTimer = typeof ctx?.setTimeout === "function" ? ctx.setTimeout : (fn, ms) => setTimeout(fn, ms);
+    const clearTimer = typeof ctx?.clearTimeout === "function" ? ctx.clearTimeout : (id) => clearTimeout(id);
+    const pollMinMs = Number.isFinite(Number(ctx?.pollMinMs)) ? Number(ctx.pollMinMs) : POLL_MIN_MS;
+    const pollMaxMs = Number.isFinite(Number(ctx?.pollMaxMs)) ? Number(ctx.pollMaxMs) : POLL_MAX_MS;
+    const dialogTimeoutMs = Number.isFinite(Number(ctx?.dialogTimeoutMs)) ? Number(ctx.dialogTimeoutMs) : 3500;
+    let nextTimer = null;
+    let pollingActive = false;
     let processing = false;
     let cooldownUntil = 0;
     let lastResultSig = "";
-    const clearTimers = () => {
-      if (pollTimer !== null) {
-        clearInterval(pollTimer);
-        pollTimer = null;
+    const failedByElement = /* @__PURE__ */ new WeakMap();
+    const failedBySignature = /* @__PURE__ */ new Map();
+    const computeEntrySignature = (el2, strategy) => {
+      const normalizedText = getText2(el2).replace(/\d/g, "#").slice(0, 48);
+      const cls = getAttr2(el2, "class").slice(0, 48);
+      const aria = getAttr2(el2, "aria-label").slice(0, 32);
+      return `${strategy}|${normalizedText}|${aria}|${cls}`;
+    };
+    const isEntryBackedOff = (el2, strategy) => {
+      const ts = nowFn();
+      const elState = el2 ? failedByElement.get(el2) : null;
+      if (elState && ts < elState.blockedUntil) return true;
+      const sig = computeEntrySignature(el2, strategy);
+      const sigState = failedBySignature.get(sig);
+      if (sigState) {
+        if (ts < sigState.blockedUntil) return true;
+        failedBySignature.delete(sig);
       }
-      if (kickTimer !== null) {
-        clearTimeout(kickTimer);
-        kickTimer = null;
+      return false;
+    };
+    const recordEntryMiss = (entry) => {
+      const ts = nowFn();
+      const el2 = entry?.el;
+      const strategy = entry?.strategy || "semantic-structure";
+      const sig = computeEntrySignature(el2, strategy);
+      const prevMisses = Math.max(
+        el2 ? failedByElement.get(el2)?.misses || 0 : 0,
+        failedBySignature.get(sig)?.misses || 0
+      );
+      const misses = prevMisses + 1;
+      let backoffSec;
+      if (strategy === "semantic-structure") {
+        const rem = Number(entry?.remainingSeconds) || 0;
+        backoffSec = Math.max(STRUCTURE_BACKOFF_MIN_SEC, rem + 5);
+      } else {
+        const idx = Math.min(ATTR_BACKOFF_STEPS_SEC.length - 1, misses - 1);
+        backoffSec = ATTR_BACKOFF_STEPS_SEC[idx];
+      }
+      const state = { misses, blockedUntil: ts + backoffSec * 1e3 };
+      if (el2) failedByElement.set(el2, state);
+      failedBySignature.set(sig, state);
+      while (failedBySignature.size > 64) {
+        failedBySignature.delete(failedBySignature.keys().next().value);
+      }
+      cooldownUntil = Math.max(cooldownUntil, ts + Math.min(backoffSec, 15) * 1e3);
+    };
+    const clearEntryMiss = (entry) => {
+      if (!entry?.el) return;
+      failedByElement.delete(entry.el);
+      failedBySignature.delete(computeEntrySignature(entry.el, entry.strategy || ""));
+    };
+    const nextPollDelay = () => {
+      const span = Math.max(0, pollMaxMs - pollMinMs);
+      return Math.round(pollMinMs + Math.min(1, Math.max(0, Number(rng()) || 0)) * span);
+    };
+    const jitterSleep = (baseMs) => {
+      const factor = 0.85 + Math.min(1, Math.max(0, Number(rng()) || 0)) * 0.3;
+      return sleepFn(Math.max(20, Math.round(baseMs * factor)), signal);
+    };
+    const clearTimers = () => {
+      if (nextTimer !== null && nextTimer !== void 0) {
+        clearTimer(nextTimer);
+        nextTimer = null;
       }
     };
+    const scheduleNextTick = (delayMs = nextPollDelay()) => {
+      if (!pollingActive || signal?.aborted || nextTimer !== null) return;
+      nextTimer = setTimer(() => {
+        nextTimer = null;
+        runTick();
+      }, delayMs);
+    };
     const sendLotteryComment = async (phrase) => {
-      if (!phrase || signal?.aborted) return false;
-      return await sender.sendChat(phrase, {
+      if (!phrase || signal?.aborted) return { ok: false, reason: "empty" };
+      const opts = {
         record: false,
         source: "lottery",
         allowExpand: false,
         respectDraft: true
-      });
+      };
+      if (typeof sender?.sendChatDetailed === "function") {
+        const res = await sender.sendChatDetailed(phrase, opts);
+        return { ok: !!res?.ok, reason: res?.reason || null };
+      }
+      const ok = await sender.sendChat(phrase, opts);
+      return { ok: !!ok, reason: ok ? null : "send_failed" };
     };
-    const waitForDialog = async (timeout = 3500) => {
-      const end = Date.now() + timeout;
-      while (Date.now() < end) {
+    const waitForDialog = async (timeout = dialogTimeoutMs) => {
+      const end = nowFn() + timeout;
+      while (nowFn() < end) {
         if (signal?.aborted) return null;
-        const d = findParticipationDialog();
+        const d = findParticipationDialog({ doc });
         if (d) {
-          await sleep(350, signal);
+          await jitterSleep(350);
           return signal?.aborted ? null : d;
         }
-        await sleep(200, signal);
+        await jitterSleep(200);
       }
       return null;
     };
     const handleResultModal = async () => {
-      const resultDialog = findResultDialog();
+      const resultDialog = findResultDialog({ doc });
       if (!resultDialog) return false;
       const textEl = queryVisible(SELECTORS.legacyFallback.resultText, resultDialog) || resultDialog;
       const parsed = parseLotteryResultText(getText2(textEl));
@@ -22024,78 +24041,89 @@ header [data-e2e*="unread" i],
       cooldownUntil = 0;
       if (parsed.status === "lost") {
         const knowBtn = findResultDismissButton(resultDialog);
-        if (knowBtn) dispatchClick(knowBtn);
-        else closeLotteryDialog(resultDialog);
-        await sleep(200, signal);
+        if (knowBtn) dispatchClick(knowBtn, { rng });
+        else closeLotteryDialog(resultDialog, { doc, rng });
+        await jitterSleep(200);
       }
       return true;
     };
     const executeJoin = async (dialog, decision) => {
       const actionBtn = findModalActionButton(dialog);
       const btnText = actionBtn ? getText2(actionBtn) : "";
-      if (isPaidButtonText(btnText)) return false;
+      if (isPaidButtonText(btnText)) return { ok: false, reason: "paid_blocked" };
       if (decision.action === "follow_then_join") {
-        if (!actionBtn) return false;
-        dispatchClick(actionBtn);
-        await sleep(700, signal);
-        if (signal?.aborted) return false;
-        const refreshedDialog = findParticipationDialog() || dialog;
-        if (isAlreadyJoinedModal(refreshedDialog)) return true;
+        if (!actionBtn) return { ok: false, reason: "no_button" };
+        dispatchClick(actionBtn, { rng });
+        await jitterSleep(700);
+        if (signal?.aborted) return { ok: false, reason: "aborted" };
+        const refreshedDialog = findParticipationDialog({ doc }) || dialog;
+        if (isAlreadyJoinedModal(refreshedDialog)) return { ok: true, reason: null };
         const nextBtn = findModalActionButton(refreshedDialog);
         const nextText = nextBtn ? getText2(nextBtn) : "";
         if (nextBtn && !isPaidButtonText(nextText)) {
-          dispatchClick(nextBtn);
-          await sleep(500, signal);
+          dispatchClick(nextBtn, { rng });
+          await jitterSleep(500);
         }
-        if (signal?.aborted) return false;
-        if (isAlreadyJoinedModal(refreshedDialog)) return true;
+        if (signal?.aborted) return { ok: false, reason: "aborted" };
+        if (isAlreadyJoinedModal(refreshedDialog)) return { ok: true, reason: null };
         if (decision.command) {
           return await sendLotteryComment(decision.command);
         }
-        return false;
+        return { ok: false, reason: "join_unconfirmed" };
       }
       if (actionBtn) {
-        dispatchClick(actionBtn);
-        await sleep(550, signal);
-        if (signal?.aborted) return false;
-        const currentDialog = findParticipationDialog();
+        dispatchClick(actionBtn, { rng });
+        await jitterSleep(550);
+        if (signal?.aborted) return { ok: false, reason: "aborted" };
+        const currentDialog = findParticipationDialog({ doc });
         if (!currentDialog || isAlreadyJoinedModal(currentDialog)) {
-          return true;
+          return { ok: true, reason: null };
         }
       }
       if (decision.action === "join_comment" && decision.command) {
-        const sent = await sendLotteryComment(decision.command);
-        if (!sent || signal?.aborted) return false;
-        await sleep(450, signal);
-        if (signal?.aborted) return false;
-        const currentDialog = findParticipationDialog();
+        const sendRes = await sendLotteryComment(decision.command);
+        if (!sendRes.ok || signal?.aborted) return sendRes;
+        await jitterSleep(450);
+        if (signal?.aborted) return { ok: false, reason: "aborted" };
+        const currentDialog = findParticipationDialog({ doc });
         if (currentDialog && !isAlreadyJoinedModal(currentDialog)) {
           const retryBtn = findModalActionButton(currentDialog);
           if (retryBtn && !isPaidButtonText(getText2(retryBtn))) {
-            dispatchClick(retryBtn);
-            await sleep(400, signal);
+            dispatchClick(retryBtn, { rng });
+            await jitterSleep(400);
           }
         }
-        return true;
+        return { ok: true, reason: null };
       }
-      return false;
+      return { ok: false, reason: "join_failed" };
     };
     const runTick = async () => {
       const s = readSettings4();
-      if (signal?.aborted || !s.autoLottery || processing) return;
+      if (signal?.aborted || !s.autoLottery || processing) {
+        if (pollingActive && !signal?.aborted && s.autoLottery) scheduleNextTick();
+        return;
+      }
       processing = true;
       try {
         if (await handleResultModal()) return;
-        if (signal?.aborted || Date.now() < cooldownUntil) return;
-        let dialog = findParticipationDialog();
+        if (signal?.aborted || nowFn() < cooldownUntil) return;
+        let dialog = findParticipationDialog({ doc });
         let entrySec = null;
         if (!dialog) {
-          const entry = findLotteryEntry();
+          const entry = findLotteryEntry({
+            doc,
+            skipEntry: isEntryBackedOff
+          });
           if (!entry) return;
           entrySec = entry.remainingSeconds;
-          dispatchClick(entry.el);
+          dispatchClick(entry.el, { rng });
           dialog = await waitForDialog();
-          if (!dialog || signal?.aborted) return;
+          if (signal?.aborted) return;
+          if (!dialog) {
+            recordEntryMiss(entry);
+            return;
+          }
+          clearEntryMiss(entry);
         }
         const modalSec = getCountdownSec(dialog) ?? entrySec;
         const alreadyJoined = isAlreadyJoinedModal(dialog);
@@ -22111,25 +24139,29 @@ header [data-e2e*="unread" i],
         });
         const lockRound = (sec) => {
           const waitSec = sec && sec > 0 ? sec + 2 : 45;
-          cooldownUntil = Date.now() + waitSec * 1e3;
+          cooldownUntil = nowFn() + waitSec * 1e3;
         };
         if (decision.action === "already_joined" || decision.action === "skip") {
-          closeLotteryDialog(dialog);
+          closeLotteryDialog(dialog, { doc, rng });
           lockRound(modalSec);
           return;
         }
         if (decision.action === "wait_watch") {
-          closeLotteryDialog(dialog);
-          cooldownUntil = Date.now() + (decision.retryDelaySec || 30) * 1e3;
+          closeLotteryDialog(dialog, { doc, rng });
+          cooldownUntil = nowFn() + (decision.retryDelaySec || 30) * 1e3;
           return;
         }
         if (decision.action === "join_comment" || decision.action === "join_direct" || decision.action === "follow_then_join") {
-          const ok = await executeJoin(dialog, decision);
+          const joinRes = await executeJoin(dialog, decision);
           if (signal?.aborted) return;
-          const afterDialog = findParticipationDialog();
-          if (afterDialog) closeLotteryDialog(afterDialog);
+          const afterDialog = findParticipationDialog({ doc });
+          if (afterDialog) closeLotteryDialog(afterDialog, { doc, rng });
+          if (!joinRes.ok && joinRes.reason === "draft_active") {
+            cooldownUntil = nowFn() + DRAFT_RETRY_SEC * 1e3;
+            return;
+          }
           lockRound(modalSec);
-          if (ok) {
+          if (joinRes.ok) {
             showToast2(
               ctx,
               decision.command ? `\u5DF2\u81EA\u52A8\u53C2\u4E0E\u798F\u888B\uFF08\u53E3\u4EE4\uFF1A${decision.command}\uFF09` : "\u5DF2\u81EA\u52A8\u53C2\u4E0E\u514D\u8D39\u798F\u888B",
@@ -22140,14 +24172,18 @@ header [data-e2e*="unread" i],
       } catch {
       } finally {
         processing = false;
+        if (pollingActive && !signal?.aborted && readSettings4().autoLottery) {
+          scheduleNextTick();
+        }
       }
     };
     const startPolling = () => {
-      if (signal?.aborted || pollTimer !== null) return;
-      pollTimer = ctx?.setInterval ? ctx.setInterval(runTick, POLL_MS) : setInterval(runTick, POLL_MS);
-      kickTimer = ctx?.setTimeout ? ctx.setTimeout(runTick, 3500) : setTimeout(runTick, 3500);
+      if (signal?.aborted || pollingActive) return;
+      pollingActive = true;
+      scheduleNextTick(nextPollDelay());
     };
     const stopPolling = () => {
+      pollingActive = false;
       clearTimers();
       cooldownUntil = 0;
     };
@@ -22170,6 +24206,13 @@ header [data-e2e*="unread" i],
     ctx?.onCleanup?.(() => {
       stopPolling();
     });
+    if (ctx?._exposeTestApi) {
+      ctx._exposeTestApi({
+        runTick,
+        getCooldownUntil: () => cooldownUntil,
+        isEntryBackedOff
+      });
+    }
     return stopPolling;
   }
 
@@ -22335,14 +24378,22 @@ header [data-e2e*="unread" i],
     const collapsedState = /* @__PURE__ */ new Map();
     let tabRenderController = null;
     let tabCleanups = [];
+    const tabActiveTimeouts = /* @__PURE__ */ new Set();
+    const tabActiveIntervals = /* @__PURE__ */ new Set();
     const toastTimers = /* @__PURE__ */ new Set();
+    let legacyToastStyleInjected = false;
     const host = document.createElement("div");
     host.id = HOST_ID;
     const shadowRoot = host.attachShadow({ mode: "open" });
     ctx?.styles?.applyStyle?.(shadowRoot, STYLE_ID4, Panel_default);
-    if (document.head) {
-      ctx?.styles?.applyStyle?.(document.head, LEGACY_TOAST_STYLE_ID, LEGACY_TOAST_CSS);
+    function ensureLegacyToastStyle() {
+      if (legacyToastStyleInjected || !document.head) return;
+      if (document.getElementById("dyex-toast")) {
+        ctx?.styles?.applyStyle?.(document.head, LEGACY_TOAST_STYLE_ID, LEGACY_TOAST_CSS);
+        legacyToastStyleInjected = true;
+      }
     }
+    ensureLegacyToastStyle();
     const root = document.createElement("div");
     root.className = "dyex-root";
     const ball = document.createElement("div");
@@ -22466,10 +24517,10 @@ header [data-e2e*="unread" i],
       updateBallVisibility();
       return changed;
     }
-    function hideBall({ notify: notify11 = false } = {}) {
+    function hideBall({ notify: notify9 = false } = {}) {
       if (disposed) return false;
       const changed = setBallHidden(true);
-      if (changed && notify11) {
+      if (changed && notify9) {
         const toolbarEnabled = ctx?.getSettings?.()?.showVideoToolbar !== false;
         const tip = toolbarEnabled ? "\u60AC\u6D6E\u7403\u5DF2\u9690\u85CF\uFF0C\u70B9\u51FB\u64AD\u653E\u5668\u5E95\u680F DouyinEX \u56FE\u6807\u53EF\u91CD\u65B0\u663E\u793A" : "\u60AC\u6D6E\u7403\u5DF2\u9690\u85CF\uFF1B\u5F53\u524D\u672A\u5F00\u542F\u5E95\u680F\u56FE\u6807\uFF0C\u53EF\u6309 Alt+P \u6253\u5F00\u8BBE\u7F6E\u6062\u590D";
         showShadowToast(tip, "info", 2800);
@@ -22552,6 +24603,10 @@ header [data-e2e*="unread" i],
         }
         tabRenderController = null;
       }
+      for (const id of tabActiveTimeouts) clearTimeout(id);
+      tabActiveTimeouts.clear();
+      for (const id of tabActiveIntervals) clearInterval(id);
+      tabActiveIntervals.clear();
       while (tabCleanups.length) {
         const fn = tabCleanups.pop();
         try {
@@ -22585,22 +24640,34 @@ header [data-e2e*="unread" i],
         if (tabSignal.aborted) return null;
         const id = setInterval(() => {
           if (tabSignal.aborted) {
+            tabActiveIntervals.delete(id);
             clearInterval(id);
             return;
           }
           fn();
         }, ms);
-        registerTabCleanup(() => clearInterval(id));
+        tabActiveIntervals.add(id);
         return id;
+      };
+      const scopedClearInterval = (id) => {
+        if (id === null || id === void 0) return;
+        tabActiveIntervals.delete(id);
+        clearInterval(id);
       };
       const scopedSetTimeout = (fn, ms) => {
         if (tabSignal.aborted) return null;
         const id = setTimeout(() => {
+          tabActiveTimeouts.delete(id);
           if (tabSignal.aborted) return;
           fn();
         }, ms);
-        registerTabCleanup(() => clearTimeout(id));
+        tabActiveTimeouts.add(id);
         return id;
+      };
+      const scopedClearTimeout = (id) => {
+        if (id === null || id === void 0) return;
+        tabActiveTimeouts.delete(id);
+        clearTimeout(id);
       };
       const scopedWaitFor = (selector, timeout = 1e4, interval = 250) => {
         if (tabSignal.aborted || typeof document === "undefined") return Promise.resolve(null);
@@ -22636,11 +24703,14 @@ header [data-e2e*="unread" i],
         signal: tabSignal,
         getSettings: () => storageSvc?.getSettings?.() || {},
         setSetting: (k, v) => storageSvc?.setSetting?.(k, v),
+        setSettings: (patch) => storageSvc?.setSettings?.(patch),
         onSettingChange: scopedOnSettingChange,
         onCleanup: registerTabCleanup,
         waitFor: scopedWaitFor,
         setInterval: scopedSetInterval,
+        clearInterval: scopedClearInterval,
         setTimeout: scopedSetTimeout,
+        clearTimeout: scopedClearTimeout,
         toast: showShadowToast,
         panel: {
           open,
@@ -23113,8 +25183,9 @@ header [data-e2e*="unread" i],
       unsubHideBall();
       unsubToast();
       ctx?.styles?.removeStyle?.(shadowRoot, STYLE_ID4);
-      if (document.head) {
+      if (legacyToastStyleInjected && document.head) {
         ctx?.styles?.removeStyle?.(document.head, LEGACY_TOAST_STYLE_ID);
+        legacyToastStyleInjected = false;
       }
       host.remove();
       if (activeController3 === controller) activeController3 = null;
@@ -23141,6 +25212,8 @@ header [data-e2e*="unread" i],
 
   // src/packages/Panel/module.js
   var handleMenuToggle = (services) => {
+    services?.ensureHotkeysRegistered?.();
+    services?.lifecycle?.ensureModuleMounted?.("panel");
     services?.eventBus?.emit?.("panel:toggle");
   };
   var module_default20 = defineModule({
@@ -23364,7 +25437,8 @@ header [data-e2e*="unread" i],
   var HOTKEY_RECALL_BACK = "playback-control:recall-back";
   var HOTKEY_RECALL_FORWARD = "playback-control:recall-forward";
   var activeOsd = null;
-  function resolveServices3(ctx) {
+  var speedLockedVideos = /* @__PURE__ */ new WeakSet();
+  function resolveServices2(ctx) {
     return {
       storage: ctx?.storage || storage,
       player: ctx?.player || player,
@@ -23375,11 +25449,11 @@ header [data-e2e*="unread" i],
   }
   function readSettings2(ctx) {
     if (typeof ctx?.getSettings === "function") return ctx.getSettings() || {};
-    return resolveServices3(ctx).storage?.getSettings?.() || {};
+    return resolveServices2(ctx).storage?.getSettings?.() || {};
   }
   function writeSetting2(ctx, key, val) {
     if (typeof ctx?.setSetting === "function") return ctx.setSetting(key, val);
-    return resolveServices3(ctx).storage?.setSetting?.(key, val);
+    return resolveServices2(ctx).storage?.setSetting?.(key, val);
   }
   function notifyToast2(ctx, msg, type = "info", duration = 2200) {
     if (!msg) return;
@@ -23387,7 +25461,7 @@ header [data-e2e*="unread" i],
       ctx.toast(msg, type, duration);
       return;
     }
-    const { eventBus: eventBus2 } = resolveServices3(ctx);
+    const { eventBus: eventBus2 } = resolveServices2(ctx);
     if (eventBus2?.listenerCount?.("ui:toast") > 0) {
       eventBus2.emit("ui:toast", { message: msg, msg, text: msg, type, duration });
       return;
@@ -23396,7 +25470,7 @@ header [data-e2e*="unread" i],
   }
   function showOsd(ctx, payload) {
     if (!activeOsd) return;
-    const { player: player2 } = resolveServices3(ctx);
+    const { player: player2 } = resolveServices2(ctx);
     const container = player2?.getPlayerContainer?.();
     if (isElement(container)) {
       activeOsd.show(container, payload);
@@ -23411,16 +25485,45 @@ header [data-e2e*="unread" i],
   function isMediaStreamSurface(surface, video) {
     return Boolean(video?.srcObject) || surface?.streamMode === "mediastream";
   }
-  function setPlaybackRate(ctx, rate, { silent = false } = {}) {
-    const { player: player2, eventBus: eventBus2 } = resolveServices3(ctx);
-    const nextRate = normalizePlaybackRate(rate, DEFAULT_PLAYBACK_RATE);
+  function getCapabilities(ctx) {
+    const { player: player2 } = resolveServices2(ctx);
     const surface = player2?.getMediaSurface?.();
     const video = player2?.getVideo?.() || surface?.video || null;
+    const proxy = player2?.getPlayerProxy?.() || null;
+    return {
+      surface,
+      video,
+      proxy,
+      caps: getPlaybackCapabilities(surface, video, proxy, speedLockedVideos)
+    };
+  }
+  function setPlaybackRate(ctx, rate, { silent = false } = {}) {
+    const { eventBus: eventBus2 } = resolveServices2(ctx);
+    const nextRate = normalizePlaybackRate(rate, DEFAULT_PLAYBACK_RATE);
+    const { surface, video, caps } = getCapabilities(ctx);
+    if (caps.streamMode === "mediastream" || video && !caps.canChangeSpeed) {
+      if (video?.dataset) {
+        delete video.dataset.dyexPlaybackRate;
+      }
+      if (getCurrentRate(ctx) !== DEFAULT_PLAYBACK_RATE) {
+        writeSetting2(ctx, "playbackRate", DEFAULT_PLAYBACK_RATE);
+      }
+      if (!silent) {
+        const msg = caps.streamMode === "wasm-canvas" ? "\u5F53\u524D\u76F4\u64AD\u4E3A\u8F6F\u89E3\u753B\u5E03\u6A21\u5F0F\uFF0C\u4E0D\u652F\u6301\u500D\u901F\u64AD\u653E" : MEDIASTREAM_SPEED_UNSUPPORTED_MSG;
+        notifyToast2(ctx, msg, "warn", 3200);
+      }
+      return DEFAULT_PLAYBACK_RATE;
+    }
     if (video) {
       const res = applyPlaybackRateSafely(video, nextRate, {
         streamMode: surface?.streamMode || ""
       });
       if (res.rejected) {
+        if (res.reason === "rate_rejected" || res.reason === "set_error") {
+          speedLockedVideos.add(video);
+          eventBus2?.emit?.("playback:capabilityChange");
+          eventBus2?.emit?.("toolbar:refresh");
+        }
         if (getCurrentRate(ctx) !== DEFAULT_PLAYBACK_RATE) {
           writeSetting2(ctx, "playbackRate", DEFAULT_PLAYBACK_RATE);
         }
@@ -23437,15 +25540,6 @@ header [data-e2e*="unread" i],
       }
       return nextRate;
     }
-    if (nextRate !== DEFAULT_PLAYBACK_RATE && surface?.streamMode === "mediastream") {
-      if (getCurrentRate(ctx) !== DEFAULT_PLAYBACK_RATE) {
-        writeSetting2(ctx, "playbackRate", DEFAULT_PLAYBACK_RATE);
-      }
-      if (!silent) {
-        notifyToast2(ctx, MEDIASTREAM_SPEED_UNSUPPORTED_MSG, "warn", 3200);
-      }
-      return DEFAULT_PLAYBACK_RATE;
-    }
     writeSetting2(ctx, "playbackRate", nextRate);
     eventBus2?.emit?.("playback:rateChange", { rate: nextRate, manual: true });
     if (!silent) {
@@ -23460,39 +25554,40 @@ header [data-e2e*="unread" i],
     return setPlaybackRate(ctx, next);
   }
   function performRecall(ctx, direction) {
-    const { player: player2, router } = resolveServices3(ctx);
+    const { router } = resolveServices2(ctx);
     if (router?.getCurrentRoute && !router.getCurrentRoute()?.isRoom) {
       return { ok: false, reason: "not_room" };
     }
     const stepSec = getRecallStep(ctx);
     const deltaSec = (direction >= 0 ? 1 : -1) * stepSec;
-    const surface = player2?.getMediaSurface?.();
-    const video = player2?.getVideo?.() || surface?.video || null;
+    const { surface, video, caps } = getCapabilities(ctx);
     if (!video) {
       const degrade = shouldDegradeMediaSurface(surface);
       notifyToast2(ctx, degrade.message || "\u672A\u68C0\u6D4B\u5230\u6D3B\u8DC3\u89C6\u9891\u64AD\u653E\u5668\uFF0C\u6682\u65E0\u6CD5\u56DE\u770B", "warn");
       return { ok: false, reason: "no_video" };
     }
-    if (surface && (surface.renderMode === "wasm-canvas" || surface.mode === "canvas")) {
+    if (caps.streamMode === "wasm-canvas") {
       notifyToast2(ctx, "\u5F53\u524D\u76F4\u64AD\u4E3A\u8F6F\u89E3\u753B\u5E03\u6A21\u5F0F\uFF0C\u4E0D\u652F\u6301\u7F13\u51B2\u56DE\u770B", "warn");
       return { ok: false, reason: "wasm_canvas" };
     }
-    const mediaStreamActive = isMediaStreamSurface(surface, video);
+    const mediaStreamActive = isMediaStreamSurface(surface, video) || caps.streamMode === "mediastream";
     const bufferedLen = Number(video.buffered?.length) || 0;
+    const msRecallMsg = formatMediaStreamRecallUnsupportedMsg(stepSec);
     if (mediaStreamActive && bufferedLen === 0) {
-      notifyToast2(ctx, MEDIASTREAM_RECALL_UNSUPPORTED_MSG, "warn", 3e3);
+      notifyToast2(ctx, msRecallMsg, "warn", 3e3);
       return {
         ok: false,
         reason: "mediastream_no_buffer",
-        message: MEDIASTREAM_RECALL_UNSUPPORTED_MSG
+        message: msRecallMsg
       };
     }
     const res = computeRecallSeek({
       currentTime: video.currentTime,
       deltaSec,
       buffered: video.buffered,
+      seekable: video.seekable,
       hasSrcObject: Boolean(video.srcObject),
-      streamMode: surface?.streamMode || ""
+      streamMode: surface?.streamMode || caps.streamMode || ""
     });
     if (!res.ok) {
       notifyToast2(ctx, res.message, "warn");
@@ -23504,20 +25599,26 @@ header [data-e2e*="unread" i],
       notifyToast2(ctx, edgeText, "info", 1600);
       return res;
     }
-    try {
-      video.currentTime = res.targetTime;
-    } catch {
-      notifyToast2(ctx, "\u5F53\u524D\u76F4\u64AD\u6D41\u62D2\u7EDD\u65F6\u95F4\u8DF3\u8F6C\uFF08\u53EF\u80FD\u4E3A WebCodecs \u6D41\uFF09", "warn");
-      return { ok: false, reason: "seek_failed" };
+    const seekRes = applyRecallSeekSafely(video, res.targetTime, {
+      beforeTime: video.currentTime
+    });
+    if (seekRes.rejected) {
+      notifyToast2(
+        ctx,
+        mediaStreamActive ? msRecallMsg : "\u5F53\u524D\u76F4\u64AD\u6D41\u62D2\u7EDD\u65F6\u95F4\u8DF3\u8F6C\uFF08\u53EF\u80FD\u4E3A WebCodecs \u6D41\u6216\u4E0D\u53EF\u5BFB\u5740\uFF09",
+        "warn"
+      );
+      return { ok: false, reason: seekRes.reason || "seek_failed" };
     }
-    const absDelta = Math.abs(res.actualDelta).toFixed(1).replace(/\.0$/, "");
-    const dirLabel = res.actualDelta < 0 ? `\u540E\u9000 ${absDelta}s` : `\u524D\u8FDB ${absDelta}s`;
+    const actualDelta = Number.isFinite(seekRes.actualDelta) && Math.abs(seekRes.actualDelta) >= 0.05 ? seekRes.actualDelta : res.actualDelta;
+    const absDelta = Math.abs(actualDelta).toFixed(1).replace(/\.0$/, "");
+    const dirLabel = actualDelta < 0 ? `\u540E\u9000 ${absDelta}s` : `\u524D\u8FDB ${absDelta}s`;
     const edgeSuffix = res.boundary === "start" ? " (\u8D77\u70B9)" : res.boundary === "end" ? " (\u6700\u65B0)" : "";
     showOsd(ctx, { text: `${dirLabel}${edgeSuffix}`, kind: "recall", duration: 900 });
-    return res;
+    return { ...res, actualDelta };
   }
   function getBindingComboLabel(ctx, id, fallback) {
-    const { hotkey: hotkey2 } = resolveServices3(ctx);
+    const { hotkey: hotkey2 } = resolveServices2(ctx);
     const rec = hotkey2?.getBindings?.()?.find((b) => b.id === id);
     const combo = rec ? rec.combo : fallback;
     if (!combo) return "\u672A\u7ED1\u5B9A";
@@ -23525,7 +25626,7 @@ header [data-e2e*="unread" i],
   }
   function renderPlaybackPanel(container, ctx) {
     const ui = ctx.ui;
-    const { player: player2 } = resolveServices3(ctx);
+    const { eventBus: eventBus2 } = resolveServices2(ctx);
     const wheelSwitch = ui.createSwitchRow({
       key: "wheelVolume",
       label: "\u64AD\u653E\u5668\u5185\u6EDA\u8F6E\u8C03\u97F3\u91CF",
@@ -23547,17 +25648,6 @@ header [data-e2e*="unread" i],
     const streamModeHint = ui.createHint("");
     streamModeHint.style.display = "none";
     streamModeHint.style.color = "var(--dyex-warn, #f59e0b)";
-    const syncStreamModeHint = () => {
-      const surface = player2?.getMediaSurface?.();
-      const video = player2?.getVideo?.() || surface?.video || null;
-      if (isMediaStreamSurface(surface, video)) {
-        streamModeHint.textContent = "\u5F53\u524D\u76F4\u64AD\u4E3A WebCodecs \u5B9E\u65F6\u6D41 (MediaStream)\uFF1A\u6EDA\u8F6E\u8C03\u97F3\u91CF\u6B63\u5E38\u53EF\u7528\uFF0C\u53D7\u6D4F\u89C8\u5668\u539F\u751F\u9650\u5236\u6682\u4E0D\u652F\u6301\u500D\u901F\u64AD\u653E\u4E0E\u7F13\u51B2\u56DE\u770B\u3002";
-        streamModeHint.style.display = "";
-      } else {
-        streamModeHint.textContent = "";
-        streamModeHint.style.display = "none";
-      }
-    };
     container.append(wheelSwitch, stepSlider, osdSwitch, ui.createDivider(), streamModeHint);
     const speedHeader = ui.el("div", { className: "dyex-row" });
     const speedTitleWrap = ui.el("div", { className: "dyex-row-inline" });
@@ -23573,7 +25663,7 @@ header [data-e2e*="unread" i],
       variant: "ghost",
       onClick: () => {
         setPlaybackRate(ctx, 1);
-        syncSpeedUi(getCurrentRate(ctx));
+        syncCapabilitiesUi();
       }
     });
     speedHeader.append(speedTitleWrap, resetSpeedBtn);
@@ -23586,24 +25676,20 @@ header [data-e2e*="unread" i],
         title: `\u5207\u6362\u64AD\u653E\u901F\u5EA6\u4E3A ${formatPlaybackRate(rate)}`,
         onClick: () => {
           setPlaybackRate(ctx, rate);
-          syncSpeedUi(getCurrentRate(ctx));
+          syncCapabilitiesUi();
         }
       });
       chipMap.set(rate, chip);
       chipRow.appendChild(chip);
     }
-    const syncSpeedUi = (rate) => {
-      const norm = normalizePlaybackRate(rate, DEFAULT_PLAYBACK_RATE);
-      speedBadge.textContent = formatPlaybackRate(norm);
-      for (const [r, chip] of chipMap.entries()) {
-        chip.setActive(Math.abs(r - norm) < 1e-6);
-      }
-      resetSpeedBtn.disabled = Math.abs(norm - 1) < 1e-6;
-    };
-    syncSpeedUi(getCurrentRate(ctx));
-    syncStreamModeHint();
-    ctx.setInterval?.(syncStreamModeHint, 2e3);
     container.append(speedHeader, chipRow, ui.createDivider());
+    const recallHeader = ui.el("div", { className: "dyex-row" });
+    const recallTitleWrap = ui.el("div", { className: "dyex-row-inline" });
+    const recallTitle = ui.el("span", { className: "dyex-label", text: "\u76F4\u64AD\u7F13\u51B2\u56DE\u770B" });
+    const recallBadge = ui.el("span", { className: "dyex-badge", text: "" });
+    recallBadge.style.display = "none";
+    recallTitleWrap.append(recallTitle, recallBadge);
+    recallHeader.append(recallTitleWrap);
     const recallSlider = ui.createSliderRow({
       key: "recallStepSec",
       label: "\u76F4\u64AD\u56DE\u770B\u6B65\u8FDB",
@@ -23628,19 +25714,96 @@ header [data-e2e*="unread" i],
       backBtn.textContent = `\u23EA \u540E\u9000 ${step}s (${backKey})`;
       forwardBtn.textContent = `\u23E9 \u524D\u8FDB ${step}s (${fwdKey})`;
     };
+    const syncSpeedUi = (rate, caps) => {
+      const norm = normalizePlaybackRate(rate, DEFAULT_PLAYBACK_RATE);
+      const speedBlocked = Boolean(caps && !caps.canChangeSpeed && caps.reason !== "no_video");
+      const isMs = caps?.streamMode === "mediastream";
+      if (speedBlocked) {
+        speedBadge.textContent = isMs ? "\u5B9E\u65F6\u6D41\u4E0D\u53EF\u7528" : caps.streamMode === "wasm-canvas" ? "\u8F6F\u89E3\u4E0D\u53EF\u7528" : "\u6D4F\u89C8\u5668\u9650\u5236";
+        speedBadge.style.background = "rgba(245, 158, 11, 0.16)";
+        speedBadge.style.color = "#fcd34d";
+        speedBadge.style.border = "1px solid rgba(251, 191, 36, 0.35)";
+      } else {
+        speedBadge.textContent = formatPlaybackRate(norm);
+        speedBadge.style.background = "";
+        speedBadge.style.color = "";
+        speedBadge.style.border = "";
+      }
+      for (const [r, chip] of chipMap.entries()) {
+        chip.setActive(!speedBlocked && Math.abs(r - norm) < 1e-6);
+        chip.disabled = speedBlocked;
+        chip.title = speedBlocked ? isMs ? MEDIASTREAM_SPEED_UNSUPPORTED_MSG : "\u5F53\u524D\u76F4\u64AD\u6D41\u4E0D\u652F\u6301\u500D\u901F\u64AD\u653E" : `\u5207\u6362\u64AD\u653E\u901F\u5EA6\u4E3A ${formatPlaybackRate(r)}`;
+      }
+      resetSpeedBtn.disabled = speedBlocked || Math.abs(norm - 1) < 1e-6;
+    };
+    const syncCapabilitiesUi = () => {
+      const { caps } = getCapabilities(ctx);
+      const isMs = caps.streamMode === "mediastream";
+      const isWasm = caps.streamMode === "wasm-canvas";
+      const seekBlocked = !caps.canSeek && caps.reason !== "no_video";
+      if (isMs) {
+        streamModeHint.textContent = "\u5F53\u524D\u76F4\u64AD\u4E3A WebCodecs \u5B9E\u65F6\u6D41 (MediaStream)\uFF1A\u6EDA\u8F6E\u8C03\u97F3\u91CF\u6B63\u5E38\u53EF\u7528\uFF0C\u53D7\u6D4F\u89C8\u5668\u539F\u751F\u9650\u5236\u6682\u4E0D\u652F\u6301\u500D\u901F\u64AD\u653E\u4E0E\u7F13\u51B2\u56DE\u770B\u3002";
+        streamModeHint.style.display = "";
+      } else if (isWasm) {
+        streamModeHint.textContent = "\u5F53\u524D\u76F4\u64AD\u4E3A\u8F6F\u89E3\u753B\u5E03\u6A21\u5F0F\uFF1A\u6EDA\u8F6E\u8C03\u97F3\u91CF\u6B63\u5E38\u53EF\u7528\uFF0C\u6682\u4E0D\u652F\u6301\u500D\u901F\u64AD\u653E\u4E0E\u7F13\u51B2\u56DE\u770B\u3002";
+        streamModeHint.style.display = "";
+      } else {
+        streamModeHint.textContent = "";
+        streamModeHint.style.display = "none";
+      }
+      syncSpeedUi(getCurrentRate(ctx), caps);
+      if (seekBlocked) {
+        recallBadge.textContent = isMs ? "\u5B9E\u65F6\u6D41\u4E0D\u53EF\u7528" : isWasm ? "\u8F6F\u89E3\u4E0D\u53EF\u7528" : "\u4E0D\u53EF\u5BFB\u5740";
+        recallBadge.style.display = "";
+        recallBadge.style.background = "rgba(245, 158, 11, 0.16)";
+        recallBadge.style.color = "#fcd34d";
+        recallBadge.style.border = "1px solid rgba(251, 191, 36, 0.35)";
+      } else {
+        recallBadge.textContent = "";
+        recallBadge.style.display = "none";
+      }
+      if (recallSlider?.input) {
+        recallSlider.input.disabled = seekBlocked;
+      }
+      backBtn.disabled = seekBlocked;
+      forwardBtn.disabled = seekBlocked;
+      const seekTip = seekBlocked ? isMs ? formatMediaStreamRecallUnsupportedMsg(getRecallStep(ctx)) : "\u5F53\u524D\u76F4\u64AD\u6D41\u4E0D\u652F\u6301\u7F13\u51B2\u56DE\u770B" : "";
+      backBtn.title = seekTip;
+      forwardBtn.title = seekTip;
+    };
     syncRecallButtons();
+    syncCapabilitiesUi();
     const recallBtnGrid = ui.el("div", { className: "dyex-grid-2" }, backBtn, forwardBtn);
     const recallHint = ui.createHint(
       "\u63D0\u793A\uFF1A\u7F13\u51B2\u56DE\u770B\u4EC5\u9002\u7528\u4E8E MSE \u89C6\u9891\u6D41\uFF0C\u5FEB\u6377\u952E\u53EF\u5728\u300C\u7CFB\u7EDF\u4E0E\u914D\u7F6E\u300D\u81EA\u5B9A\u4E49\u3002"
     );
-    container.append(recallSlider, recallBtnGrid, recallHint);
+    container.append(recallHeader, recallSlider, recallBtnGrid, recallHint);
+    const onMediaEvent = () => {
+      if (ctx.signal?.aborted) return;
+      syncCapabilitiesUi();
+    };
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("loadedmetadata", onMediaEvent, true);
+      document.addEventListener("playing", onMediaEvent, true);
+    }
+    const offRoute = eventBus2?.on?.("routeChange", syncCapabilitiesUi, { signal: ctx.signal });
+    const offCap = eventBus2?.on?.("playback:capabilityChange", syncCapabilitiesUi, {
+      signal: ctx.signal
+    });
     const offSettings = ctx.onSettingChange((key, val) => {
-      if (key === "playbackRate") syncSpeedUi(val);
+      if (key === "playbackRate") syncSpeedUi(val, getCapabilities(ctx).caps);
       if (key === "recallStepSec" || key === "hotkeyRecallBack" || key === "hotkeyRecallForward") {
         syncRecallButtons();
+        syncCapabilitiesUi();
       }
     });
     return () => {
+      if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+        document.removeEventListener("loadedmetadata", onMediaEvent, true);
+        document.removeEventListener("playing", onMediaEvent, true);
+      }
+      offRoute?.();
+      offCap?.();
       offSettings?.();
     };
   }
@@ -23681,17 +25844,32 @@ header [data-e2e*="unread" i],
     if (typeof document !== "undefined") {
       document.addEventListener("wheel", onWheel, { passive: false, capture: true, signal });
     }
+    let lastCapSig = "";
+    const notifyCapabilityIfChanged = () => {
+      const { caps } = getCapabilities(ctx);
+      const sig = `${caps.streamMode}|${caps.canChangeSpeed}|${caps.canSeek}|${caps.reason || ""}`;
+      if (sig !== lastCapSig) {
+        lastCapSig = sig;
+        ctx.eventBus?.emit?.("playback:capabilityChange", caps);
+        ctx.eventBus?.emit?.("toolbar:refresh");
+      }
+    };
     const syncSavedRateToVideo = () => {
       if (signal.aborted) return;
       const desired = getCurrentRate(ctx);
       const surface = ctx.player?.getMediaSurface?.();
       const video = ctx.player?.getVideo?.() || surface?.video || null;
+      notifyCapabilityIfChanged();
       if (!video) return;
       if (desired !== DEFAULT_PLAYBACK_RATE) {
         const res = applyPlaybackRateSafely(video, desired, {
           streamMode: surface?.streamMode || ""
         });
         if (res.rejected) {
+          if (res.reason === "rate_rejected" || res.reason === "set_error") {
+            speedLockedVideos.add(video);
+            notifyCapabilityIfChanged();
+          }
           writeSetting2(ctx, "playbackRate", DEFAULT_PLAYBACK_RATE);
         }
       }
@@ -23705,12 +25883,17 @@ header [data-e2e*="unread" i],
       const surface = ctx.player?.getMediaSurface?.();
       const video = ctx.player?.getVideo?.() || surface?.video || null;
       if (!video || e.target !== video) return;
+      notifyCapabilityIfChanged();
       const desired = getCurrentRate(ctx);
       if (desired !== DEFAULT_PLAYBACK_RATE && Math.abs((video.playbackRate || 1) - desired) > 1e-4) {
         const res = applyPlaybackRateSafely(video, desired, {
           streamMode: surface?.streamMode || ""
         });
         if (res.rejected) {
+          if (res.reason === "rate_rejected" || res.reason === "set_error") {
+            speedLockedVideos.add(video);
+            notifyCapabilityIfChanged();
+          }
           writeSetting2(ctx, "playbackRate", DEFAULT_PLAYBACK_RATE);
         }
       }
@@ -23784,9 +25967,29 @@ header [data-e2e*="unread" i],
         order: 20,
         label: "\u500D\u901F\u5207\u6362",
         getLabel: (ctx) => `\u500D\u901F ${formatPlaybackRate(getCurrentRate(ctx))}`,
-        getBadge: (ctx) => formatPlaybackRate(getCurrentRate(ctx)),
+        getBadge: (ctx) => {
+          const { caps } = getCapabilities(ctx);
+          if (!caps.canChangeSpeed && caps.reason !== "no_video") {
+            return caps.streamMode === "mediastream" ? "\u5B9E\u65F6\u6D41" : "\u4E0D\u53EF\u7528";
+          }
+          return formatPlaybackRate(getCurrentRate(ctx));
+        },
+        disabled: (ctx) => {
+          const { caps } = getCapabilities(ctx);
+          return !caps.canChangeSpeed && caps.reason !== "no_video";
+        },
+        getTooltip: (ctx) => {
+          const { caps } = getCapabilities(ctx);
+          if (!caps.canChangeSpeed && caps.reason !== "no_video") {
+            return caps.streamMode === "mediastream" ? MEDIASTREAM_SPEED_UNSUPPORTED_MSG : "\u5F53\u524D\u76F4\u64AD\u6D41\u4E0D\u652F\u6301\u500D\u901F\u64AD\u653E";
+          }
+          return "\u70B9\u51FB\u5FAA\u73AF\u5207\u6362\u500D\u901F\uFF080.5x\u20132.0x\uFF09";
+        },
         title: "\u70B9\u51FB\u5FAA\u73AF\u5207\u6362\u500D\u901F\uFF080.5x\u20132.0x\uFF09",
-        isActive: (ctx) => Math.abs(getCurrentRate(ctx) - 1) > 1e-6,
+        isActive: (ctx) => {
+          const { caps } = getCapabilities(ctx);
+          return caps.canChangeSpeed && Math.abs(getCurrentRate(ctx) - 1) > 1e-6;
+        },
         onClick: (ctx) => cyclePlaybackRate(ctx),
         action: (ctx) => cyclePlaybackRate(ctx)
       },
@@ -23794,6 +25997,17 @@ header [data-e2e*="unread" i],
         id: "playback-control:speed-reset",
         order: 21,
         label: "\u91CD\u7F6E 1.0x",
+        disabled: (ctx) => {
+          const { caps } = getCapabilities(ctx);
+          return !caps.canChangeSpeed && caps.reason !== "no_video";
+        },
+        getTooltip: (ctx) => {
+          const { caps } = getCapabilities(ctx);
+          if (!caps.canChangeSpeed && caps.reason !== "no_video") {
+            return caps.streamMode === "mediastream" ? MEDIASTREAM_SPEED_UNSUPPORTED_MSG : "\u5F53\u524D\u76F4\u64AD\u6D41\u4E0D\u652F\u6301\u500D\u901F\u64AD\u653E";
+          }
+          return "\u6062\u590D 1.0x \u6B63\u5E38\u64AD\u653E\u901F\u5EA6";
+        },
         title: "\u6062\u590D 1.0x \u6B63\u5E38\u64AD\u653E\u901F\u5EA6",
         onClick: (ctx) => setPlaybackRate(ctx, 1),
         action: (ctx) => setPlaybackRate(ctx, 1)
@@ -23803,6 +26017,21 @@ header [data-e2e*="unread" i],
         order: 22,
         label: "\u56DE\u770B -3s",
         getLabel: (ctx) => `\u56DE\u770B -${getRecallStep(ctx)}s`,
+        getBadge: (ctx) => {
+          const { caps } = getCapabilities(ctx);
+          return !caps.canSeek && caps.reason !== "no_video" && caps.streamMode === "mediastream" ? "\u5B9E\u65F6\u6D41" : "";
+        },
+        disabled: (ctx) => {
+          const { caps } = getCapabilities(ctx);
+          return !caps.canSeek && caps.reason !== "no_video";
+        },
+        getTooltip: (ctx) => {
+          const { caps } = getCapabilities(ctx);
+          if (!caps.canSeek && caps.reason !== "no_video") {
+            return caps.streamMode === "mediastream" ? formatMediaStreamRecallUnsupportedMsg(getRecallStep(ctx)) : "\u5F53\u524D\u76F4\u64AD\u6D41\u4E0D\u652F\u6301\u7F13\u51B2\u56DE\u770B";
+          }
+          return "\u5728\u76F4\u64AD\u7F13\u51B2\u5185\u540E\u9000\u6307\u5B9A\u79D2\u6570\uFF08Alt+\u2190\uFF09";
+        },
         title: "\u5728\u76F4\u64AD\u7F13\u51B2\u5185\u540E\u9000\u6307\u5B9A\u79D2\u6570\uFF08Alt+\u2190\uFF09",
         onClick: (ctx) => performRecall(ctx, -1),
         action: (ctx) => performRecall(ctx, -1)
@@ -23812,6 +26041,21 @@ header [data-e2e*="unread" i],
         order: 23,
         label: "\u524D\u8FDB +3s",
         getLabel: (ctx) => `\u524D\u8FDB +${getRecallStep(ctx)}s`,
+        getBadge: (ctx) => {
+          const { caps } = getCapabilities(ctx);
+          return !caps.canSeek && caps.reason !== "no_video" && caps.streamMode === "mediastream" ? "\u5B9E\u65F6\u6D41" : "";
+        },
+        disabled: (ctx) => {
+          const { caps } = getCapabilities(ctx);
+          return !caps.canSeek && caps.reason !== "no_video";
+        },
+        getTooltip: (ctx) => {
+          const { caps } = getCapabilities(ctx);
+          if (!caps.canSeek && caps.reason !== "no_video") {
+            return caps.streamMode === "mediastream" ? formatMediaStreamRecallUnsupportedMsg(getRecallStep(ctx)) : "\u5F53\u524D\u76F4\u64AD\u6D41\u4E0D\u652F\u6301\u7F13\u51B2\u56DE\u770B";
+          }
+          return "\u5728\u76F4\u64AD\u7F13\u51B2\u5185\u524D\u8FDB\u6307\u5B9A\u79D2\u6570\uFF08Alt+\u2192\uFF09";
+        },
         title: "\u5728\u76F4\u64AD\u7F13\u51B2\u5185\u524D\u8FDB\u6307\u5B9A\u79D2\u6570\uFF08Alt+\u2192\uFF09",
         onClick: (ctx) => performRecall(ctx, 1),
         action: (ctx) => performRecall(ctx, 1)
@@ -24302,574 +26546,7 @@ header [data-e2e*="unread" i],
     }
   }
 
-  // src/packages/Player/wheelVolume.js
-  function mountWheelVolume(ctx) {
-    const { signal } = ctx;
-    const onWheel = (e) => {
-      if (!ctx.getSettings().wheelVolume) return;
-      const playerEl = ctx.player?.getPlayerContainer?.() || document.querySelector(".douyin-player");
-      const video = ctx.player?.getVideo?.() || document.querySelector(".douyin-player video");
-      if (!playerEl || !video || !e.target || !playerEl.contains(e.target)) return;
-      e.preventDefault();
-      const step = e.deltaY < 0 ? 0.05 : -0.05;
-      video.muted = false;
-      video.volume = Math.min(1, Math.max(0, Math.round((video.volume + step) * 100) / 100));
-    };
-    document.addEventListener("wheel", onWheel, { passive: false, capture: true, signal });
-  }
-
-  // src/packages/Player/syncTime.js
-  var SYNC_TIME_CSS = `
-.dyex-sync-time {
-  position: relative;
-  width: 32px;
-  height: 32px;
-  margin-left: 8px;
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  opacity: .88;
-  /* \u539F\u751F\u63A7\u5236\u680F\u6574\u4F53\u4E3A pointer-events:none\uFF0C\u4EA4\u4E92\u9879\u5404\u81EA\u7F6E\u4E3A auto */
-  pointer-events: auto;
-  transition: opacity .15s, transform .1s;
-  -webkit-tap-highlight-color: transparent;
-}
-.dyex-sync-time:hover { opacity: 1; }
-.dyex-sync-time:active { transform: scale(.9); }
-.dyex-sync-time svg { width: 22px; height: 22px; display: block; }
-.dyex-sync-time::after {
-  content: "\u540C\u6B65\u65F6\u95F4";
-  position: absolute;
-  left: 50%;
-  bottom: 40px;
-  transform: translateX(-50%);
-  padding: 4px 8px;
-  border-radius: 4px;
-  background: rgba(0, 0, 0, .78);
-  color: #fff;
-  font-size: 12px;
-  line-height: 18px;
-  white-space: nowrap;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity .15s;
-}
-.dyex-sync-time:hover::after { opacity: 1; }
-`;
-  var SYNC_ICON = `
-<svg viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-  <path d="M938.1888 534.016h-80.7936c0.4096-7.3728 0.6144-14.6432 0.6144-22.016 0-218.624-176.8448-400.7936-389.12-400.7936C257.024 111.2064 80.6912 293.1712 80.6912 512c0 218.7264 176.4352 400.7936 388.1984 400.7936 74.752 0 149.0944-22.016 208.1792-60.0064l42.7008 68.608c-75.0592 48.9472-161.9968 74.8544-250.7776 74.752C209.8176 996.1472 0 779.264 0 512S209.8176 27.8528 468.8896 27.8528C728.3712 27.8528 938.7008 244.736 938.7008 512c0 7.3728-0.2048 14.6432-0.512 22.016z m-26.4192-158.1056L426.7008 556.032V291.9424h64v226.5088L689.5616 635.904l-38.912 58.7776z m245.3504-6.656L768 512h256L896 688.0256z" fill="#fff"/>
-</svg>`;
-  var STYLE_ID5 = "dyex-sync-time";
-  var lastSyncAt = 0;
-  function findRefreshSlot(left) {
-    if (!left) return null;
-    const byText = Array.from(left.children).find(
-      (el2) => (el2.textContent || "").trim().startsWith("\u5237\u65B0")
-    );
-    if (byText) return byText;
-    const second = left.children[1];
-    return second && second.querySelector("svg") ? second : null;
-  }
-  function triggerClick5(el2) {
-    if (!el2) return false;
-    try {
-      el2.dispatchEvent(
-        new MouseEvent("click", {
-          bubbles: true,
-          cancelable: true,
-          view: win
-        })
-      );
-      return true;
-    } catch {
-      if (typeof el2.click === "function") {
-        el2.click();
-        return true;
-      }
-    }
-    return false;
-  }
-  function syncToLive(ctx = null) {
-    if (Date.now() - lastSyncAt < 1500) return false;
-    lastSyncAt = Date.now();
-    const proxy = ctx?.player?.getPlayerProxy?.() || (() => {
-      const el2 = document.querySelector(".douyin-player");
-      const raw = el2 ? el2.wrappedJSObject || el2 : null;
-      return raw?._player?.proxy || null;
-    })();
-    if (proxy && typeof proxy.refresh === "function") {
-      try {
-        proxy.refresh();
-        return true;
-      } catch {
-      }
-    }
-    const slot = findRefreshSlot(document.querySelector(".douyin-player-controls-left"));
-    const refreshIcon = slot && (slot.querySelector("svg") || slot);
-    if (refreshIcon && triggerClick5(refreshIcon)) return true;
-    const video = ctx?.player?.getVideo?.() || document.querySelector(".douyin-player video");
-    if (video && video.buffered && video.buffered.length) {
-      try {
-        video.currentTime = video.buffered.end(video.buffered.length - 1);
-        return true;
-      } catch {
-      }
-    }
-    return false;
-  }
-  function createSyncTimeButton(ctx) {
-    const btn = document.createElement("div");
-    btn.className = "dyex-sync-time";
-    btn.setAttribute("role", "button");
-    btn.setAttribute("aria-label", "\u540C\u6B65\u65F6\u95F4");
-    btn.innerHTML = SYNC_ICON;
-    btn.addEventListener("click", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      syncToLive(ctx);
-    });
-    return btn;
-  }
-  function ensureSyncTimeButton(ctx) {
-    const left = document.querySelector(".douyin-player-controls-left");
-    if (!left) return false;
-    const slot = findRefreshSlot(left);
-    if (!slot) return false;
-    const existing = left.querySelector(".dyex-sync-time");
-    if (existing) {
-      if (existing.previousElementSibling !== slot) slot.insertAdjacentElement("afterend", existing);
-      return true;
-    }
-    slot.insertAdjacentElement("afterend", createSyncTimeButton(ctx));
-    return true;
-  }
-  function mountSyncTime(ctx) {
-    ctx.styles?.applyStyle?.(document.head, STYLE_ID5, SYNC_TIME_CSS);
-    ensureSyncTimeButton(ctx);
-    ctx.setInterval(() => ensureSyncTimeButton(ctx), 1200);
-    ctx.onCleanup(() => {
-      document.querySelectorAll(".dyex-sync-time").forEach((el2) => {
-        try {
-          el2.remove();
-        } catch {
-        }
-      });
-      ctx.styles?.removeStyle?.(document.head, STYLE_ID5);
-    });
-  }
-
-  // src/packages/Player/cleanMode.js
-  var SIMPLE_BASE_CSS = `
-[data-e2e="exhibition-banner"],
-[data-e2e="yellowCart-container"],
-[data-e2e*="cart" i],
-[data-e2e="hour-rank-entrance"],
-#GiftTrayLayout,
-#GiftEffectLayout,
-.GiftTrayPlugin,
-.GiftEffectPlugin,
-/* \u753B\u9762\u5185\u7684\u63A8\u5E7F / \u6D3B\u52A8\u5361\u7247\uFF08\u90E8\u5206\u7531 iframe \u5BB9\u5668\u6E32\u67D3\uFF09 */
-#EcmoCardLayout,
-#__living_right_panel_id,
-iframe[data-container-id^="@annie/"],
-.tab-microgame,
-.douyin-player-controls > :not(.douyin-player-controls-inner) { display: none !important; }
-`;
-  var SIMPLE_SHORT_TOUCH_CSS = `
-#ShortTouchLayout { display: none !important; }
-`;
-  var HIDE_GIFT_BAR_CSS = `
-#BottomLayout,
-[data-e2e="gifts-container"],
-#giftPanelEntrance,
-[data-e2e="recharge-btn"],
-.douyin-player-controls > :not(.douyin-player-controls-inner) { display: none !important; }
-`;
-  var SIMPLE_STYLE_ID = "dyex-simple-mode";
-  var HIDE_GIFT_STYLE_ID = "dyex-hide-gift-bar";
-  var LOTTERY_KEYWORD_RE2 = /福袋|lottery|lucky.?bag/i;
-  var NON_LOTTERY_PROMO_RE3 = /小黄车|全部商品|商品|团购|优惠券|小游戏|下载|广告|小时榜|充值|会员/;
-  var COUNTDOWN_RE2 = /\b(?:\d{1,2}:)?\d{1,2}:[0-5]\d\b/;
-  var LEGACY_LOTTERY_CLASSES = ["dVxrjT_h", "LMUtLyr9", "ycjwPFJI", "VWPnhGkt", "qR53KhLu"];
-  function buildSimpleModeCss({ simpleMode = false, autoLottery = false } = {}) {
-    if (!simpleMode) return "";
-    return autoLottery ? SIMPLE_BASE_CSS : `${SIMPLE_BASE_CSS}
-${SIMPLE_SHORT_TOUCH_CSS}`;
-  }
-  function getAttr3(el2, name) {
-    if (!el2) return "";
-    if (typeof el2.getAttribute === "function") return String(el2.getAttribute(name) || "");
-    if (el2.attributes && name in el2.attributes) return String(el2.attributes[name] || "");
-    return String(el2[name] || "");
-  }
-  function getClassString2(el2) {
-    if (!el2) return "";
-    if (typeof el2.className === "string") return el2.className;
-    return getAttr3(el2, "class");
-  }
-  function getTagUpper2(el2) {
-    return String(el2?.tagName || "").toUpperCase();
-  }
-  function getChildren3(el2) {
-    return Array.isArray(el2?.children) ? el2.children : Array.from(el2?.children || []);
-  }
-  function walkSubtree2(root, visitor) {
-    if (!root) return false;
-    if (visitor(root)) return true;
-    for (const child of getChildren3(root)) {
-      if (walkSubtree2(child, visitor)) return true;
-    }
-    return false;
-  }
-  function nodeHasExplicitLotterySignal(el2) {
-    const attrs = [
-      el2.id || getAttr3(el2, "id"),
-      getAttr3(el2, "aria-label"),
-      getAttr3(el2, "title"),
-      getAttr3(el2, "alt"),
-      getAttr3(el2, "data-e2e"),
-      getAttr3(el2, "data-short-touch-landing")
-    ].join(" ");
-    if (LOTTERY_KEYWORD_RE2.test(attrs)) return true;
-    const cls = getClassString2(el2);
-    if (cls) {
-      if (LOTTERY_KEYWORD_RE2.test(cls)) return true;
-      for (const legacy of LEGACY_LOTTERY_CLASSES) {
-        if (cls.includes(legacy)) return true;
-      }
-    }
-    return false;
-  }
-  function hasIconNode2(el2) {
-    return walkSubtree2(el2, (n) => {
-      const tag = getTagUpper2(n);
-      return tag === "IMG" || tag === "SVG";
-    });
-  }
-  function isPureIconPart2(el2) {
-    const tag = getTagUpper2(el2);
-    if (tag === "IMG" || tag === "SVG") return true;
-    const text = String(el2?.textContent || "").trim();
-    return !text && hasIconNode2(el2);
-  }
-  function isPureCountdownPart2(el2) {
-    if (hasIconNode2(el2)) return false;
-    const text = String(el2?.textContent || "").trim();
-    return text.length > 0 && text.length <= 16 && COUNTDOWN_RE2.test(text);
-  }
-  function isLotteryShortTouchNode2(el2) {
-    if (!el2) return false;
-    if (walkSubtree2(el2, nodeHasExplicitLotterySignal)) return true;
-    const text = String(el2.textContent || "").trim();
-    if (LOTTERY_KEYWORD_RE2.test(text)) return true;
-    if (COUNTDOWN_RE2.test(text) && !NON_LOTTERY_PROMO_RE3.test(text) && hasIconNode2(el2)) {
-      return true;
-    }
-    return false;
-  }
-  function isShortTouchListWrapper2(el2) {
-    const kids = getChildren3(el2);
-    if (kids.length === 0) return false;
-    if (kids.some((c) => isPureIconPart2(c) || isPureCountdownPart2(c))) {
-      return false;
-    }
-    if (kids.length === 1) return true;
-    return kids.some((c) => getChildren3(c).length > 0 && isLotteryShortTouchNode2(c));
-  }
-  function setHiddenByUs2(el2, hiddenSet) {
-    if (!el2 || !el2.style) return;
-    if (el2.style.display !== "none") {
-      el2.style.display = "none";
-    }
-    hiddenSet.add(el2);
-  }
-  function unhideByUs2(el2, hiddenSet) {
-    if (!el2 || !el2.style) return;
-    if (hiddenSet.has(el2)) {
-      el2.style.display = "";
-      hiddenSet.delete(el2);
-    }
-  }
-  function syncShortTouchVisibility2(root, { simpleMode = false, autoLottery = false, hiddenSet = /* @__PURE__ */ new Set() } = {}) {
-    if (!simpleMode || !autoLottery) {
-      hiddenSet.forEach((el2) => {
-        if (el2?.style) el2.style.display = "";
-      });
-      hiddenSet.clear();
-      return hiddenSet;
-    }
-    if (!root) return hiddenSet;
-    unhideByUs2(root, hiddenSet);
-    const filterContainer = (container) => {
-      const kids = getChildren3(container);
-      if (!kids.length) return;
-      if (kids.length === 1) {
-        const only = kids[0];
-        if (isLotteryShortTouchNode2(only)) {
-          unhideByUs2(only, hiddenSet);
-          if (isShortTouchListWrapper2(only)) filterContainer(only);
-        } else {
-          setHiddenByUs2(only, hiddenSet);
-        }
-        return;
-      }
-      for (const child of kids) {
-        if (isLotteryShortTouchNode2(child)) {
-          unhideByUs2(child, hiddenSet);
-          if (isShortTouchListWrapper2(child)) {
-            filterContainer(child);
-          }
-        } else {
-          setHiddenByUs2(child, hiddenSet);
-        }
-      }
-    };
-    filterContainer(root);
-    return hiddenSet;
-  }
-  var DANMAKU_ICON2 = '[data-e2e="danmaku-setting-icon"]';
-  var GIFT_ICON2 = '[data-e2e="gift-setting"]';
-  var ON_COLOR2 = "rgb(254, 44, 85)";
-  function hover2(el2, type) {
-    const isEnter = type === "mouseover";
-    const fire = (Ctor, eventType, opts) => {
-      try {
-        el2.dispatchEvent(new Ctor(eventType, opts));
-      } catch {
-      }
-    };
-    const base = { bubbles: true, cancelable: true, view: win };
-    fire(PointerEvent, isEnter ? "pointerover" : "pointerout", base);
-    fire(MouseEvent, type, base);
-    fire(MouseEvent, isEnter ? "mouseenter" : "mouseleave", {
-      bubbles: false,
-      cancelable: false,
-      view: win
-    });
-  }
-  async function withPopup2(selector, fn, signal = null) {
-    const icon = await waitFor(selector, 1e4, 300, signal);
-    if (!icon || signal?.aborted) return null;
-    hover2(icon, "mouseover");
-    await sleep(450, signal);
-    if (signal?.aborted) {
-      hover2(icon, "mouseout");
-      return null;
-    }
-    try {
-      return await fn();
-    } catch {
-      return null;
-    } finally {
-      hover2(icon, "mouseout");
-    }
-  }
-  var isOn2 = (sw) => !!sw && getComputedStyle(sw).backgroundColor === ON_COLOR2;
-  function danmakuRow2(text) {
-    const label = Array.from(document.querySelectorAll("span")).find(
-      (e) => e.children.length === 0 && e.textContent.trim() === text
-    );
-    return label ? label.parentElement : null;
-  }
-  function danmakuSwitch2(text) {
-    const row = danmakuRow2(text);
-    return row && row.children[1] ? row.children[1].firstElementChild : null;
-  }
-  async function waitForDanmakuSwitch2(text, timeout = 2e3, signal = null) {
-    const end = Date.now() + timeout;
-    while (Date.now() < end) {
-      if (signal?.aborted) return null;
-      const sw = danmakuSwitch2(text);
-      if (sw) return sw;
-      await sleep(100, signal);
-    }
-    return null;
-  }
-  async function setSwitch2(sw, want, signal = null) {
-    if (!sw || signal?.aborted) return null;
-    const before = isOn2(sw);
-    if (before !== want) {
-      sw.click();
-      await sleep(400, signal);
-    }
-    return { before, after: isOn2(sw) };
-  }
-  async function applyDanmakuSwitches2(wantGift, wantLucky, signal = null) {
-    const only = async (text, want) => want === null || want === void 0 ? null : setSwitch2(await waitForDanmakuSwitch2(text, 2e3, signal), want, signal);
-    return withPopup2(
-      DANMAKU_ICON2,
-      async () => ({
-        gift: await only("\u9001\u793C\u4FE1\u606F", wantGift),
-        lucky: await only("\u798F\u888B\u53E3\u4EE4", wantLucky)
-      }),
-      signal
-    );
-  }
-  async function applyEffectSwitch2(want, signal = null) {
-    return withPopup2(
-      GIFT_ICON2,
-      async () => setSwitch2(await waitFor('[data-e2e="effect-switch"] > div', 2e3, 100, signal), want, signal),
-      signal
-    );
-  }
-  function mountCleanMode(ctx) {
-    const { signal } = ctx;
-    const hiddenCart = /* @__PURE__ */ new Set();
-    const hiddenShortTouch = /* @__PURE__ */ new Set();
-    let simpleBusy = false;
-    let shortTouchObserver = null;
-    let observedShortTouchEl = null;
-    const hideCartNodes = () => {
-      if (!ctx.getSettings().simpleMode) return;
-      document.querySelectorAll('[data-e2e="yellowCart-container"], [data-e2e*="cart" i]').forEach((el2) => {
-        if (el2.style.display !== "none") el2.style.display = "none";
-        hiddenCart.add(el2);
-      });
-      document.querySelectorAll('.douyin-player [class*="ToolbarPlugin"] > div').forEach((item) => {
-        if (item.textContent.includes("\u5168\u90E8\u5546\u54C1") && item.style.display !== "none") {
-          item.style.display = "none";
-          hiddenCart.add(item);
-        }
-      });
-    };
-    const unhideCartNodes = () => {
-      hiddenCart.forEach((el2) => {
-        if (el2?.style) el2.style.display = "";
-      });
-      hiddenCart.clear();
-    };
-    const disconnectShortTouchObserver = () => {
-      shortTouchObserver?.disconnect();
-      shortTouchObserver = null;
-      observedShortTouchEl = null;
-    };
-    const refreshShortTouch = () => {
-      const s = ctx.getSettings();
-      const root = document.getElementById("ShortTouchLayout");
-      syncShortTouchVisibility2(root, {
-        simpleMode: !!s.simpleMode,
-        autoLottery: !!s.autoLottery,
-        hiddenSet: hiddenShortTouch
-      });
-      if (s.simpleMode && s.autoLottery && root && typeof MutationObserver === "function") {
-        if (observedShortTouchEl !== root) {
-          disconnectShortTouchObserver();
-          observedShortTouchEl = root;
-          shortTouchObserver = new MutationObserver(() => {
-            if (signal.aborted) return;
-            const cur = ctx.getSettings();
-            syncShortTouchVisibility2(root, {
-              simpleMode: !!cur.simpleMode,
-              autoLottery: !!cur.autoLottery,
-              hiddenSet: hiddenShortTouch
-            });
-          });
-          shortTouchObserver.observe(root, { childList: true, subtree: true });
-        }
-      } else {
-        disconnectShortTouchObserver();
-      }
-    };
-    const syncSimpleSwitches = async () => {
-      if (simpleBusy || signal.aborted || !ctx.getSettings().simpleMode) return;
-      if (!await waitFor(DANMAKU_ICON2, 15e3, 300, signal) || signal.aborted) return;
-      simpleBusy = true;
-      try {
-        const dm = await applyDanmakuSwitches2(false, false, signal);
-        if (signal.aborted) return;
-        const fx = await applyEffectSwitch2(true, signal);
-        if (signal.aborted) return;
-        const changed = dm && (dm.gift && dm.gift.before !== dm.gift.after || dm.lucky && dm.lucky.before !== dm.lucky.after) || fx && fx.before !== fx.after;
-        if (changed && !ctx.getSettings().simpleRestore) {
-          ctx.setSetting("simpleRestore", {
-            gift: dm && dm.gift ? dm.gift.before : null,
-            lucky: dm && dm.lucky ? dm.lucky.before : null,
-            effect: fx ? fx.before : null
-          });
-        }
-      } finally {
-        simpleBusy = false;
-      }
-    };
-    const restoreSimpleSwitches = async () => {
-      const prev = ctx.getSettings().simpleRestore;
-      if (!prev || signal.aborted) return;
-      if (!await waitFor(DANMAKU_ICON2, 15e3, 300, signal) || signal.aborted) return;
-      await applyDanmakuSwitches2(prev.gift, prev.lucky, signal);
-      if (signal.aborted) return;
-      if (prev.effect !== null && prev.effect !== void 0) {
-        await applyEffectSwitch2(!!prev.effect, signal);
-      }
-      if (!signal.aborted) ctx.setSetting("simpleRestore", null);
-    };
-    const applyHideGiftBar = () => {
-      const on = !!ctx.getSettings().hideGiftBar;
-      if (on) ctx.styles?.applyStyle?.(document.head, HIDE_GIFT_STYLE_ID, HIDE_GIFT_BAR_CSS);
-      else ctx.styles?.removeStyle?.(document.head, HIDE_GIFT_STYLE_ID);
-    };
-    const applySimpleMode = ({ syncNative = true } = {}) => {
-      const s = ctx.getSettings();
-      const css = buildSimpleModeCss({
-        simpleMode: !!s.simpleMode,
-        autoLottery: !!s.autoLottery
-      });
-      if (css) ctx.styles?.applyStyle?.(document.head, SIMPLE_STYLE_ID, css);
-      else ctx.styles?.removeStyle?.(document.head, SIMPLE_STYLE_ID);
-      if (s.simpleMode) {
-        hideCartNodes();
-      } else {
-        unhideCartNodes();
-      }
-      refreshShortTouch();
-      if (syncNative) {
-        if (s.simpleMode) syncSimpleSwitches();
-        else restoreSimpleSwitches();
-      }
-    };
-    applyHideGiftBar();
-    applySimpleMode({ syncNative: true });
-    ctx.setInterval(() => {
-      if (ctx.getSettings().simpleMode) {
-        hideCartNodes();
-        refreshShortTouch();
-      }
-    }, 1200);
-    ctx.onSettingChange((key) => {
-      if (signal.aborted) return;
-      if (key === "hideGiftBar") {
-        applyHideGiftBar();
-      } else if (key === "simpleMode") {
-        applySimpleMode({ syncNative: true });
-      } else if (key === "autoLottery") {
-        if (ctx.getSettings().simpleMode) {
-          applySimpleMode({ syncNative: false });
-        }
-      }
-    });
-    ctx.onCleanup(() => {
-      disconnectShortTouchObserver();
-      unhideCartNodes();
-      syncShortTouchVisibility2(null, {
-        simpleMode: false,
-        autoLottery: false,
-        hiddenSet: hiddenShortTouch
-      });
-      ctx.styles?.removeStyle?.(document.head, SIMPLE_STYLE_ID);
-      ctx.styles?.removeStyle?.(document.head, HIDE_GIFT_STYLE_ID);
-    });
-  }
-
   // src/packages/Player/module.js
-  function showToast3(ctx, msg, type = "info") {
-    if (ctx?.eventBus?.listenerCount?.("ui:toast") > 0) {
-      ctx.eventBus.emit("ui:toast", { message: msg, msg, text: msg, type });
-      return;
-    }
-    toast(msg, type);
-  }
   function renderSwitchList2(container, ctx, items) {
     const inputs = /* @__PURE__ */ new Map();
     const readSettings4 = () => ctx.storage?.getSettings?.() || ctx.getSettings?.() || {};
@@ -24947,94 +26624,7 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
       mountFullscreen(ctx);
     }
   });
-  var legacyWheelVolumeModule = defineModule({
-    id: "legacy-wheel-volume",
-    name: "\u6EDA\u8F6E\u8C03\u97F3\u91CF",
-    tab: "player",
-    order: 20,
-    routes: ["room"],
-    settings: {
-      wheelVolume: { type: "boolean", default: true }
-    },
-    panel: {
-      title: "\u6EDA\u8F6E\u8C03\u97F3\u91CF",
-      order: 20,
-      render(container, ctx) {
-        return renderSwitchList2(container, ctx, [
-          { key: "wheelVolume", label: "\u64AD\u653E\u5668\u5185\u6EDA\u8F6E\u8C03\u97F3\u91CF", desc: "\u6BCF\u6B21\u6EDA\u52A8 \xB15% \u97F3\u91CF" }
-        ]);
-      }
-    },
-    mount(ctx) {
-      mountWheelVolume(ctx);
-    }
-  });
-  var legacySyncTimeModule = defineModule({
-    id: "legacy-sync-time",
-    name: "\u540C\u6B65\u65F6\u95F4",
-    tab: "player",
-    order: 30,
-    routes: ["room"],
-    panel: {
-      title: "\u540C\u6B65\u65F6\u95F4",
-      order: 30,
-      render(container, ctx) {
-        const row = document.createElement("div");
-        row.className = "dyex-row";
-        const hint = document.createElement("span");
-        hint.className = "dyex-hint";
-        hint.textContent = "\u63A7\u5236\u680F\u300C\u5237\u65B0\u300D\u53F3\u4FA7\u5DF2\u6CE8\u5165\u540C\u6B65\u6309\u94AE";
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "dyex-btn";
-        btn.textContent = "\u7ACB\u5373\u540C\u6B65\u6700\u65B0\u753B\u9762";
-        btn.addEventListener("click", () => {
-          const ok = syncToLive(ctx);
-          showToast3(ctx, ok ? "\u5DF2\u540C\u6B65\u81F3\u76F4\u64AD\u6700\u65B0\u753B\u9762" : "\u540C\u6B65\u51B7\u5374\u4E2D\u6216\u64AD\u653E\u5668\u672A\u5C31\u7EEA", ok ? "success" : "info");
-        });
-        row.append(hint, btn);
-        container.appendChild(row);
-      }
-    },
-    mount(ctx) {
-      mountSyncTime(ctx);
-    }
-  });
-  var legacyCleanModeModule = defineModule({
-    id: "legacy-clean-mode",
-    name: "\u7B80\u6D01\u6A21\u5F0F\u4E0E\u51C0\u5316",
-    tab: "player",
-    order: 40,
-    routes: ["room"],
-    settings: {
-      hideGiftBar: { type: "boolean", default: false },
-      simpleMode: { type: "boolean", default: false },
-      simpleRestore: { type: "any", default: null }
-    },
-    panel: {
-      title: "\u7B80\u6D01\u6A21\u5F0F\u4E0E\u51C0\u5316",
-      order: 40,
-      render(container, ctx) {
-        return renderSwitchList2(container, ctx, [
-          { key: "hideGiftBar", label: "\u9690\u85CF\u5E95\u90E8\u793C\u7269\u680F" },
-          {
-            key: "simpleMode",
-            label: "\u7B80\u6D01\u6A21\u5F0F",
-            desc: "\u9690\u85CF\u6A2A\u5E45/\u5C0F\u9EC4\u8F66/\u699C\u5355/\u793C\u7269\u7279\u6548\uFF1B\u5F00\u542F\u81EA\u52A8\u62A2\u798F\u888B\u65F6\u4FDD\u7559\u798F\u888B\u5165\u53E3"
-          }
-        ]);
-      }
-    },
-    mount(ctx) {
-      mountCleanMode(ctx);
-    }
-  });
-  var module_default22 = [
-    legacyFullscreenModule,
-    legacyWheelVolumeModule,
-    legacySyncTimeModule,
-    legacyCleanModeModule
-  ];
+  var module_default22 = [legacyFullscreenModule];
 
   // src/packages/QualityPref/module.js
   var module_exports23 = {};
@@ -25056,7 +26646,7 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
   var isRememberingManualClick = false;
   var activeApplyToken = 0;
   var activeRoomSignal = null;
-  function showToast4(ctx, msg, type = "info") {
+  function showToast3(ctx, msg, type = "info") {
     if (typeof ctx?.toast === "function") {
       ctx.toast(msg, type);
       return;
@@ -25249,13 +26839,13 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
     });
     if (res.ok) {
       const tag = res.label || QUALITY_TIER_LABEL[res.tier] || QUALITY_TIER_LABEL[pref];
-      showToast4(
+      showToast3(
         ctx,
         res.alreadyMatched ? `\u5F53\u524D\u5DF2\u662F\u76EE\u6807\u753B\u8D28\uFF1A${tag}` : `\u5DF2\u5207\u6362\u753B\u8D28\u81F3\uFF1A${tag}`,
         "success"
       );
     } else {
-      showToast4(ctx, "\u672A\u627E\u5230\u53EF\u5207\u6362\u753B\u8D28\u6863\u4F4D\uFF08\u6216\u53EF\u7528\u6863\u4F4D\u5747\u9700\u767B\u5F55\uFF09", "info");
+      showToast3(ctx, "\u672A\u627E\u5230\u53EF\u5207\u6362\u753B\u8D28\u6863\u4F4D\uFF08\u6216\u53EF\u7528\u6863\u4F4D\u5747\u9700\u767B\u5F55\uFF09", "info");
     }
     return res;
   }
@@ -25374,7 +26964,7 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
             } finally {
               isRememberingManualClick = false;
             }
-            showToast4(ctx, `\u5DF2\u8BB0\u4F4F\u753B\u8D28\u504F\u597D\uFF1A${QUALITY_TIER_LABEL[tier]}`, "info");
+            showToast3(ctx, `\u5DF2\u8BB0\u4F4F\u753B\u8D28\u504F\u597D\uFF1A${QUALITY_TIER_LABEL[tier]}`, "info");
           }
           if (settings.syncQualityCookie) {
             writeQualityCookie(tier);
@@ -25452,282 +27042,13 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
     }
   });
 
-  // src/packages/Stream/module.js
+  // src/packages/StreamPro/module.js
   var module_exports24 = {};
   __export(module_exports24, {
     default: () => module_default24
   });
-
-  // src/packages/Stream/Stream.js
-  function showToast5(ctx, msg, type = "info") {
-    if (ctx?.eventBus?.listenerCount?.("ui:toast") > 0) {
-      ctx.eventBus.emit("ui:toast", { message: msg, msg, text: msg, type });
-      return;
-    }
-    toast(msg, type);
-  }
-  function resolveWebRid2(ctxOrWebRid) {
-    if (typeof ctxOrWebRid === "string" && ctxOrWebRid.trim()) {
-      return ctxOrWebRid.trim();
-    }
-    if (ctxOrWebRid && typeof ctxOrWebRid === "object") {
-      if (ctxOrWebRid.webRid) return String(ctxOrWebRid.webRid);
-      const route = ctxOrWebRid.router?.getCurrentRoute?.();
-      if (route?.webRid) return String(route.webRid);
-    }
-    if (typeof location !== "undefined" && location?.href) {
-      return parseLiveRoute(location.href).webRid;
-    }
-    return null;
-  }
-  function getStreams(ctxOrOpts = null) {
-    const webRid = resolveWebRid2(ctxOrOpts);
-    const hooks = ctxOrOpts && typeof ctxOrOpts === "object" && ctxOrOpts.earlyHooks || earlyHooks;
-    if (hooks && typeof hooks.getCachedRoomEnter === "function") {
-      const cached = hooks.getCachedRoomEnter(webRid);
-      if (cached) {
-        const fromEnter = parseStreamsFromRoomEnter(cached);
-        if (fromEnter) return fromEnter;
-      }
-    }
-    return extractStreamFromPaceF(win.__pace_f, webRid);
-  }
-  async function copyStream(type = "flv", quality = null, ctx = null) {
-    const streams = getStreams(ctx);
-    const picked = pickUrl(streams, type, quality);
-    if (!picked) {
-      showToast5(ctx, "\u672A\u83B7\u53D6\u5230\u76F4\u64AD\u6D41\uFF08\u623F\u95F4\u672A\u5F00\u64AD\u6216\u9875\u9762\u6570\u636E\u672A\u5C31\u7EEA\uFF09", "error");
-      return false;
-    }
-    await copyText(picked.url);
-    showToast5(ctx, `\u5DF2\u590D\u5236 ${QUALITY_LABEL[picked.quality]} ${type.toUpperCase()} \u5730\u5740`, "success");
-    return true;
-  }
-  function getStreamMenuItems(ctx = null) {
-    const streams = getStreams(ctx);
-    const items = [];
-    for (const type of ["flv", "hls"]) {
-      for (const q of listQualities(streams, type)) {
-        items.push({ type, quality: q.quality, label: `${q.label} ${type.toUpperCase()}` });
-      }
-    }
-    return items;
-  }
-  async function autoHighestQuality(opts = {}) {
-    const signal = opts?.signal || null;
-    const waitFn = opts?.waitFor || ((sel, t) => waitFor(sel, t, 300, signal));
-    if (signal?.aborted) return false;
-    const current = await waitFn('[data-e2e="quality"]', 2e4);
-    if (signal?.aborted) return false;
-    const selector = document.querySelector('[data-e2e="quality-selector"]');
-    if (!current || !selector) return false;
-    const before = current.textContent.trim();
-    const isLoginGated = (el2) => Array.from(el2.parentElement?.children || []).some(
-      (sib) => sib !== el2 && sib.textContent.includes("\u767B\u5F55\u5373\u4EAB")
-    );
-    const options = Array.from(selector.querySelectorAll("div")).filter(
-      (el2) => el2.children.length === 0 && /原画|蓝光|超清|高清|标清/.test(el2.textContent) && !isLoginGated(el2)
-    );
-    if (!options.length) return false;
-    if (options[0].textContent.trim() === before) return true;
-    for (const opt of options) {
-      if (signal?.aborted) return false;
-      if (opt.textContent.trim() === before) return true;
-      opt.click();
-      await sleep(1200, signal);
-      if (signal?.aborted) return false;
-      const now = document.querySelector('[data-e2e="quality"]')?.textContent.trim();
-      if (now && now !== before) return true;
-    }
-    return false;
-  }
-
-  // src/packages/Stream/module.js
-  function showToast6(ctx, msg, type = "info") {
-    if (ctx?.eventBus?.listenerCount?.("ui:toast") > 0) {
-      ctx.eventBus.emit("ui:toast", { message: msg, msg, text: msg, type });
-      return;
-    }
-    toast(msg, type);
-  }
-  var legacyQualityModule = defineModule({
-    id: "legacy-quality",
-    name: "\u81EA\u52A8\u6700\u9AD8\u753B\u8D28",
-    tab: "stream",
-    order: 10,
-    routes: ["room"],
-    settings: {
-      autoQuality: { type: "boolean", default: true }
-    },
-    panel: {
-      title: "\u753B\u8D28\u63A7\u5236",
-      order: 10,
-      render(container, ctx) {
-        const readSettings4 = () => ctx.storage?.getSettings?.() || ctx.getSettings?.() || {};
-        const writeSetting4 = (k, v) => ctx.storage?.setSetting ? ctx.storage.setSetting(k, v) : ctx.setSetting?.(k, v);
-        const row = document.createElement("label");
-        row.className = "dyex-row";
-        const labelWrap = document.createElement("span");
-        labelWrap.className = "dyex-label";
-        labelWrap.textContent = "\u8FDB\u623F\u81EA\u52A8\u6700\u9AD8\u753B\u8D28";
-        const desc = document.createElement("span");
-        desc.className = "dyex-desc";
-        desc.textContent = "\u81EA\u52A8\u8DF3\u8FC7\u300C\u767B\u5F55\u5373\u4EAB\u300D\u6863\u4F4D\uFF0C\u5E76\u6392\u5728\u81EA\u52A8\u5168\u5C4F\u4E4B\u524D\u6267\u884C";
-        labelWrap.appendChild(desc);
-        const input = document.createElement("input");
-        input.type = "checkbox";
-        input.className = "dyex-switch";
-        input.dataset.key = "autoQuality";
-        input.checked = !!readSettings4().autoQuality;
-        input.addEventListener("change", () => writeSetting4("autoQuality", input.checked));
-        row.append(labelWrap, input);
-        container.appendChild(row);
-        const actionRow = document.createElement("div");
-        actionRow.className = "dyex-row";
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "dyex-btn dyex-btn-primary";
-        btn.textContent = "\u7ACB\u5373\u5207\u6700\u9AD8\u753B\u8D28";
-        btn.addEventListener("click", async () => {
-          btn.disabled = true;
-          try {
-            const ok = await autoHighestQuality();
-            showToast6(ctx, ok ? "\u5DF2\u5207\u6362\u81F3\u5F53\u524D\u6700\u9AD8\u53EF\u7528\u753B\u8D28" : "\u672A\u627E\u5230\u53EF\u5207\u6362\u753B\u8D28\u6863\u4F4D", ok ? "success" : "info");
-          } finally {
-            btn.disabled = false;
-          }
-        });
-        actionRow.appendChild(btn);
-        container.appendChild(actionRow);
-        let unsub = () => {
-        };
-        const onChange = (key, val) => {
-          if (!container.isConnected) {
-            unsub();
-            return;
-          }
-          if (key === "autoQuality") input.checked = !!val;
-        };
-        if (ctx.storage?.onSettingChange) unsub = ctx.storage.onSettingChange(onChange);
-        else if (ctx.onSettingChange) unsub = ctx.onSettingChange(onChange);
-        ctx.signal?.addEventListener?.("abort", unsub, { once: true });
-        return unsub;
-      }
-    },
-    mount(ctx) {
-      const { signal, roomEpoch } = ctx;
-      (async () => {
-        await Promise.resolve();
-        if (signal.aborted) return;
-        const enabled = !!ctx.getSettings().autoQuality;
-        let ok = false;
-        try {
-          if (enabled) {
-            ok = await autoHighestQuality({ signal, waitFor: ctx.waitFor });
-          }
-        } catch {
-        }
-        if (!signal.aborted) {
-          ctx.eventBus?.emit?.("quality:settled", {
-            roomEpoch,
-            ok,
-            skipped: !enabled
-          });
-        }
-      })();
-      ctx.onSettingChange((key, val) => {
-        if (signal.aborted) return;
-        if (key === "autoQuality" && val) {
-          autoHighestQuality({ signal, waitFor: ctx.waitFor });
-        }
-      });
-    }
-  });
-  var legacyStreamCopyModule = defineModule({
-    id: "legacy-stream-copy",
-    name: "\u76F4\u64AD\u6D41\u5730\u5740",
-    tab: "stream",
-    order: 20,
-    routes: ["room"],
-    panel: {
-      title: "\u76F4\u64AD\u6D41\u5730\u5740",
-      order: 20,
-      render(container, ctx) {
-        const grid = document.createElement("div");
-        grid.className = "dyex-grid";
-        const renderButtons = () => {
-          if (ctx.signal?.aborted) return;
-          grid.replaceChildren();
-          const items = getStreamMenuItems(ctx);
-          if (!items.length) {
-            const empty = document.createElement("span");
-            empty.className = "dyex-hint";
-            empty.textContent = "\u6682\u672A\u83B7\u53D6\u5230\u6D41\u5730\u5740\uFF08\u672A\u5F00\u64AD\u6216\u9875\u9762\u6570\u636E\u672A\u5C31\u7EEA\uFF09";
-            grid.appendChild(empty);
-            return;
-          }
-          for (const it of items) {
-            const btn = document.createElement("button");
-            btn.type = "button";
-            btn.className = "dyex-btn";
-            btn.textContent = it.label;
-            btn.addEventListener("click", () => copyStream(it.type, it.quality, ctx));
-            grid.appendChild(btn);
-          }
-        };
-        const toolbar = document.createElement("div");
-        toolbar.className = "dyex-row";
-        const hint = document.createElement("span");
-        hint.className = "dyex-hint";
-        hint.textContent = "\u70B9\u51FB\u590D\u5236\u6D41\u5730\u5740\uFF0C\u53EF\u7528 PotPlayer / VLC \u64AD\u653E";
-        const refreshBtn = document.createElement("button");
-        refreshBtn.type = "button";
-        refreshBtn.className = "dyex-btn";
-        refreshBtn.textContent = "\u5237\u65B0";
-        refreshBtn.addEventListener("click", renderButtons);
-        toolbar.append(hint, refreshBtn);
-        container.append(grid, toolbar);
-        renderButtons();
-        const unsubs = [];
-        const cleanup = () => {
-          while (unsubs.length) {
-            try {
-              unsubs.pop()();
-            } catch {
-            }
-          }
-        };
-        if (ctx.eventBus?.on) {
-          const refreshIfConnected = () => {
-            if (ctx.signal?.aborted || !container.isConnected) {
-              cleanup();
-              return;
-            }
-            renderButtons();
-          };
-          unsubs.push(
-            ctx.eventBus.on(EVENTS.ROOM_ENTER, refreshIfConnected, { signal: ctx.signal })
-          );
-          unsubs.push(
-            ctx.eventBus.on(EVENTS.ROUTE_CHANGE, refreshIfConnected, { signal: ctx.signal })
-          );
-        }
-        ctx.signal?.addEventListener?.("abort", cleanup, { once: true });
-        return cleanup;
-      }
-    },
-    mount() {
-    }
-  });
-  var module_default24 = [legacyQualityModule, legacyStreamCopyModule];
-
-  // src/packages/StreamPro/module.js
-  var module_exports25 = {};
-  __export(module_exports25, {
-    default: () => module_default25
-  });
   var latestRoomEnterEntry2 = null;
-  function showToast7(ctx, msg, type = "info") {
+  function showToast4(ctx, msg, type = "info") {
     if (typeof ctx?.toast === "function") {
       ctx.toast(msg, type);
       return;
@@ -25738,7 +27059,7 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
     }
     toast(msg, type);
   }
-  function resolveWebRid3(ctx) {
+  function resolveWebRid2(ctx) {
     if (ctx?.webRid) return String(ctx.webRid).trim();
     const route = ctx?.router?.getCurrentRoute?.();
     if (route?.webRid) return String(route.webRid).trim();
@@ -25748,7 +27069,7 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
     return null;
   }
   function getCurrentBundle(ctx) {
-    const webRid = resolveWebRid3(ctx);
+    const webRid = resolveWebRid2(ctx);
     const hooks = ctx?.earlyHooks || earlyHooks;
     const cachedRoomEnter = typeof hooks?.getCachedRoomEnter === "function" ? hooks.getCachedRoomEnter(webRid) || (!webRid ? hooks.getLatestRoomEnter?.() : null) : null;
     return resolveStreamBundle({
@@ -25819,20 +27140,20 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
         container.appendChild(root);
         const copyWithToast = async (text, successMsg) => {
           if (!text) {
-            showToast7(ctx, "\u5F53\u524D\u6863\u4F4D/\u7EBF\u8DEF\u6682\u65E0\u53EF\u7528\u5730\u5740", "error");
+            showToast4(ctx, "\u5F53\u524D\u6863\u4F4D/\u7EBF\u8DEF\u6682\u65E0\u53EF\u7528\u5730\u5740", "error");
             return;
           }
           try {
             await copyText(text);
-            showToast7(ctx, successMsg, "success");
+            showToast4(ctx, successMsg, "success");
           } catch {
-            showToast7(ctx, "\u526A\u8D34\u677F\u5199\u5165\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u6D4F\u89C8\u5668\u6743\u9650", "error");
+            showToast4(ctx, "\u526A\u8D34\u677F\u5199\u5165\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u6D4F\u89C8\u5668\u6743\u9650", "error");
           }
         };
         const renderView = () => {
           if (ctx.signal?.aborted) return;
           root.replaceChildren();
-          const webRid = resolveWebRid3(ctx);
+          const webRid = resolveWebRid2(ctx);
           const bundle = getCurrentBundle(ctx);
           const topRow = document.createElement("div");
           topRow.className = "dyex-row";
@@ -25995,11 +27316,11 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
           potBtn.addEventListener("click", () => {
             const potUrl = buildPotPlayerUrl(primaryUrl);
             if (!potUrl) {
-              showToast7(ctx, "\u6D41\u5730\u5740\u65E0\u6548\uFF0C\u65E0\u6CD5\u62C9\u8D77 PotPlayer", "error");
+              showToast4(ctx, "\u6D41\u5730\u5740\u65E0\u6548\uFF0C\u65E0\u6CD5\u62C9\u8D77 PotPlayer", "error");
               return;
             }
             const ok = launchExternalProtocol(potUrl);
-            showToast7(
+            showToast4(
               ctx,
               ok ? `\u5DF2\u5C1D\u8BD5\u901A\u8FC7 PotPlayer \u6253\u5F00 ${picked.qualityLabel} (${primaryProto.toUpperCase()})` : "\u62C9\u8D77\u5916\u90E8\u534F\u8BAE\u5931\u8D25\uFF0C\u8BF7\u590D\u5236\u6D41\u5730\u5740\u624B\u52A8\u6253\u5F00",
               ok ? "success" : "error"
@@ -26091,16 +27412,16 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
       });
     }
   });
-  var module_default25 = streamProModule;
+  var module_default24 = streamProModule;
 
   // src/packages/SyncTimePro/module.js
-  var module_exports26 = {};
-  __export(module_exports26, {
-    default: () => module_default26,
+  var module_exports25 = {};
+  __export(module_exports25, {
+    default: () => module_default25,
     getSyncTimeTelemetry: () => getSyncTimeTelemetry,
-    syncToLive: () => syncToLive2
+    syncToLive: () => syncToLive
   });
-  var STYLE_ID6 = "dyex-sync-time-pro";
+  var STYLE_ID5 = "dyex-sync-time-pro";
   var SYNC_TIME_PRO_CSS = `
 .dyex-sync-time {
   position: relative;
@@ -26181,17 +27502,21 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
   opacity: 1;
 }
 `;
-  var SYNC_ICON2 = `
+  var SYNC_ICON = `
 <svg viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <path d="M938.1888 534.016h-80.7936c0.4096-7.3728 0.6144-14.6432 0.6144-22.016 0-218.624-176.8448-400.7936-389.12-400.7936C257.024 111.2064 80.6912 293.1712 80.6912 512c0 218.7264 176.4352 400.7936 388.1984 400.7936 74.752 0 149.0944-22.016 208.1792-60.0064l42.7008 68.608c-75.0592 48.9472-161.9968 74.8544-250.7776 74.752C209.8176 996.1472 0 779.264 0 512S209.8176 27.8528 468.8896 27.8528C728.3712 27.8528 938.7008 244.736 938.7008 512c0 7.3728-0.2048 14.6432-0.512 22.016z m-26.4192-158.1056L426.7008 556.032V291.9424h64v226.5088L689.5616 635.904l-38.912 58.7776z m245.3504-6.656L768 512h256L896 688.0256z" fill="#fff"/>
 </svg>`;
   var activeRoomCtx2 = null;
-  var lastSyncAt2 = 0;
+  var lastSyncAt = 0;
+  var lastTelemetrySig = "";
+  var cachedSyncButton = null;
   var catchupMachine = createSmoothCatchupMachine();
+  var speedLockedVideos2 = /* @__PURE__ */ new WeakSet();
   var telemetryListeners = /* @__PURE__ */ new Set();
   var telemetry = {
     valid: false,
     isMediaStream: false,
+    speedLocked: false,
     bufferSource: "none",
     latencySec: null,
     latencyText: "--",
@@ -26211,7 +27536,7 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
     const raw = el2 ? el2.wrappedJSObject || el2 : null;
     return raw?._player?.proxy || null;
   }
-  function showToast8(ctx, msg, type = "info") {
+  function showToast5(ctx, msg, type = "info") {
     if (typeof ctx?.toast === "function") {
       ctx.toast(msg, type);
       return;
@@ -26232,7 +27557,7 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
       }
     });
   }
-  function findRefreshSlot2(left) {
+  function findRefreshSlot(left) {
     if (!isElement(left)) return null;
     const byText = Array.from(left.children).find(
       (el2) => (el2.textContent || "").trim().startsWith("\u5237\u65B0")
@@ -26241,7 +27566,7 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
     const second = left.children[1];
     return second && second.querySelector("svg") ? second : null;
   }
-  function triggerClick6(el2) {
+  function triggerClick5(el2) {
     if (!isElement(el2)) return false;
     try {
       el2.dispatchEvent(
@@ -26273,9 +27598,9 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
     telemetry.catchingUp = false;
     telemetry.reason = "idle";
   }
-  function syncToLive2(ctx = null) {
-    if (Date.now() - lastSyncAt2 < 1500) return false;
-    lastSyncAt2 = Date.now();
+  function syncToLive(ctx = null) {
+    if (Date.now() - lastSyncAt < 1500) return false;
+    lastSyncAt = Date.now();
     const targetCtx = activeRoomCtx2 || ctx;
     restoreRateIfCatchingUp(targetCtx);
     const proxy = resolvePlayerProxy(targetCtx);
@@ -26286,9 +27611,9 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
       } catch {
       }
     }
-    const slot = typeof document !== "undefined" ? findRefreshSlot2(document.querySelector(".douyin-player-controls-left")) : null;
+    const slot = typeof document !== "undefined" ? findRefreshSlot(document.querySelector(".douyin-player-controls-left")) : null;
     const refreshIcon = slot && (slot.querySelector("svg") || slot);
-    if (refreshIcon && triggerClick6(refreshIcon)) return true;
+    if (refreshIcon && triggerClick5(refreshIcon)) return true;
     const video = targetCtx?.player?.getVideo?.() || (typeof document !== "undefined" ? document.querySelector(".douyin-player video") : null);
     if (video && video.buffered && video.buffered.length) {
       try {
@@ -26311,6 +27636,9 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
     }
     if (telemetry.isMediaStream) {
       return `\u540C\u6B65\u65F6\u95F4 \xB7 \u5B9E\u65F6\u6D41\u5EF6\u8FDF ${telemetry.latencyText}\uFF08\u70B9\u51FB\u5237\u65B0\u540C\u6B65\uFF09`;
+    }
+    if (telemetry.speedLocked) {
+      return `\u540C\u6B65\u65F6\u95F4 \xB7 \u7F13\u51B2\u5EF6\u8FDF ${telemetry.latencyText}\uFF08\u6D4F\u89C8\u5668\u9650\u5236\u500D\u901F\uFF09`;
     }
     if (telemetry.reason === "user-speed" || telemetry.reason === "user-override") {
       return `\u540C\u6B65\u65F6\u95F4 \xB7 \u7F13\u51B2\u5EF6\u8FDF ${telemetry.latencyText}\uFF08\u5DF2\u793C\u8BA9\u624B\u52A8\u500D\u901F\uFF09`;
@@ -26342,39 +27670,60 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
     btn.setAttribute("data-tip", tip);
     btn.setAttribute("aria-label", tip);
   }
-  function createSyncTimeButton2(ctx) {
+  function createSyncTimeButton(ctx) {
     const btn = document.createElement("div");
     btn.className = "dyex-sync-time";
     btn.setAttribute("role", "button");
     btn.setAttribute("data-tip", "\u540C\u6B65\u65F6\u95F4 \xB7 \u7F13\u51B2\u672A\u5C31\u7EEA");
     btn.setAttribute("aria-label", "\u540C\u6B65\u65F6\u95F4");
-    btn.innerHTML = `${SYNC_ICON2}<span class="dyex-sync-hud">--</span>`;
+    btn.innerHTML = `${SYNC_ICON}<span class="dyex-sync-hud">--</span>`;
     btn.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      const ok = syncToLive2(ctx);
+      const ok = syncToLive(ctx);
       if (ok) updateButtonHud(btn);
     });
     updateButtonHud(btn);
     return btn;
   }
-  function ensureSyncTimeButton2(ctx) {
+  function ensureSyncTimeButton(ctx, { changed = true } = {}) {
     if (typeof document === "undefined") return null;
+    if (isElement(cachedSyncButton) && cachedSyncButton.isConnected) {
+      if (changed) updateButtonHud(cachedSyncButton);
+      return cachedSyncButton;
+    }
     const left = document.querySelector(".douyin-player-controls-left");
     if (!isElement(left)) return null;
-    const slot = findRefreshSlot2(left);
+    const slot = findRefreshSlot(left);
     if (!isElement(slot)) return null;
     let btn = left.querySelector(".dyex-sync-time");
     if (isElement(btn)) {
       if (btn.previousElementSibling !== slot) {
         slot.insertAdjacentElement("afterend", btn);
       }
+      cachedSyncButton = btn;
       updateButtonHud(btn);
       return btn;
     }
-    btn = createSyncTimeButton2(ctx);
+    btn = createSyncTimeButton(ctx);
     slot.insertAdjacentElement("afterend", btn);
+    cachedSyncButton = btn;
     return btn;
+  }
+  function buildTelemetrySignature() {
+    const highLatency = !telemetry.catchingUp && telemetry.valid && telemetry.latencySec > 3;
+    return [
+      telemetry.valid ? "1" : "0",
+      telemetry.isMediaStream ? "1" : "0",
+      telemetry.speedLocked ? "1" : "0",
+      telemetry.bufferSource,
+      telemetry.latencyText,
+      telemetry.catchingUp ? "1" : "0",
+      telemetry.reason,
+      telemetry.currentRate,
+      telemetry.smoothCatchup ? "1" : "0",
+      highLatency ? "1" : "0"
+    ].join("|");
   }
   function sampleAndStep(ctx) {
     if (!ctx || ctx.signal?.aborted) return;
@@ -26385,32 +27734,49 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
     const userSpeed = detectUserConfiguredSpeed(settings, video);
     const info = computeBufferLatency(video, proxy);
     const currentRate = Number(video?.playbackRate) || NORMAL_RATE;
-    const step = catchupMachine.step({
-      enabled: smoothEnabled && !info.isMediaStream,
-      latencySec: info.valid && !info.isMediaStream ? info.latencySec : null,
+    let speedLocked = Boolean(video && speedLockedVideos2.has(video));
+    let step = catchupMachine.step({
+      enabled: smoothEnabled && !info.isMediaStream && !speedLocked,
+      latencySec: info.valid && !info.isMediaStream && !speedLocked ? info.latencySec : null,
       currentRate,
       userSpeed,
       paused: !!video?.paused
     });
     let appliedRate = currentRate;
     if (video && step.changed && step.rate !== null) {
-      try {
-        video.playbackRate = step.rate;
-        appliedRate = Number(video.playbackRate) || step.rate;
-      } catch {
+      const applyRes = applyPlaybackRateSafely(video, step.rate, {
+        streamMode: info.isMediaStream ? "mediastream" : "",
+        writeDataset: false
+      });
+      if (applyRes.rejected && step.rate !== NORMAL_RATE) {
+        catchupMachine.reset();
+        speedLockedVideos2.add(video);
+        speedLocked = true;
+        appliedRate = Number.isFinite(applyRes.actualRate) ? applyRes.actualRate : NORMAL_RATE;
+        step = { active: false, rate: null, changed: false, reason: "speed-locked" };
+      } else {
+        appliedRate = Number.isFinite(applyRes.actualRate) ? applyRes.actualRate : step.rate;
       }
     }
     telemetry.valid = info.valid;
     telemetry.isMediaStream = !!info.isMediaStream;
+    telemetry.speedLocked = speedLocked;
     telemetry.bufferSource = info.source || "none";
     telemetry.latencySec = info.latencySec;
     telemetry.latencyText = formatLatencyText(info.latencySec, info);
     telemetry.catchingUp = !!step.active;
-    telemetry.reason = info.isMediaStream && !step.active ? "mediastream" : step.reason;
+    telemetry.reason = speedLocked ? "speed-locked" : info.isMediaStream && !step.active ? "mediastream" : step.reason;
     telemetry.currentRate = appliedRate;
     telemetry.smoothCatchup = smoothEnabled;
-    ensureSyncTimeButton2(ctx);
-    notifyTelemetry();
+    const nextSig = buildTelemetrySignature();
+    const changed = nextSig !== lastTelemetrySig;
+    if (changed) {
+      lastTelemetrySig = nextSig;
+    }
+    ensureSyncTimeButton(ctx, { changed });
+    if (changed) {
+      notifyTelemetry();
+    }
   }
   var syncTimeProModule = defineModule({
     id: "sync-time-pro",
@@ -26431,16 +27797,16 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
         type: "action",
         getBadge: () => telemetry.valid ? telemetry.latencyText : telemetry.isMediaStream ? "\u5B9E\u65F6\u6D41" : "",
         onClick: (toolbarCtx) => {
-          const ok = syncToLive2(toolbarCtx);
-          showToast8(
+          const ok = syncToLive(toolbarCtx);
+          showToast5(
             toolbarCtx,
             ok ? "\u5DF2\u540C\u6B65\u81F3\u76F4\u64AD\u6700\u65B0\u753B\u9762" : "\u540C\u6B65\u51B7\u5374\u4E2D\u6216\u64AD\u653E\u5668\u672A\u5C31\u7EEA",
             ok ? "success" : "info"
           );
         },
         action: (toolbarCtx) => {
-          const ok = syncToLive2(toolbarCtx);
-          showToast8(
+          const ok = syncToLive(toolbarCtx);
+          showToast5(
             toolbarCtx,
             ok ? "\u5DF2\u540C\u6B65\u81F3\u76F4\u64AD\u6700\u65B0\u753B\u9762" : "\u540C\u6B65\u51B7\u5374\u4E2D\u6216\u64AD\u653E\u5668\u672A\u5C31\u7EEA",
             ok ? "success" : "info"
@@ -26496,6 +27862,12 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
             statusBadge.style.background = "var(--dyex-accent-soft, rgba(254, 44, 85, 0.16))";
             statusBadge.style.color = "#ff8fa3";
             statusBadge.style.border = "1px solid var(--dyex-accent-border, rgba(254, 44, 85, 0.42))";
+          } else if (snap.speedLocked) {
+            statusBadge.textContent = "\u6D4F\u89C8\u5668\u9650\u5236\u500D\u901F";
+            statusBadge.style.display = "";
+            statusBadge.style.background = "rgba(245, 158, 11, 0.16)";
+            statusBadge.style.color = "#fcd34d";
+            statusBadge.style.border = "1px solid rgba(251, 191, 36, 0.35)";
           } else if (snap.isMediaStream) {
             statusBadge.textContent = snap.valid ? "WebCodecs \u5B9E\u65F6\u6D41" : "WebCodecs";
             statusBadge.style.display = "";
@@ -26517,6 +27889,18 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
           } else {
             statusBadge.style.display = "none";
           }
+          const disableCatchup = !!(snap.isMediaStream || snap.speedLocked);
+          if (catchupInput) {
+            catchupInput.disabled = disableCatchup;
+          }
+          catchupSwitch.style.opacity = disableCatchup ? "0.65" : "";
+          if (disableCatchup) {
+            catchupModeBadge.textContent = snap.speedLocked ? "\u6D4F\u89C8\u5668\u9650\u5236\u500D\u901F" : "\u4EC5 MSE";
+            catchupModeBadge.style.display = "";
+          } else {
+            catchupModeBadge.textContent = "";
+            catchupModeBadge.style.display = "none";
+          }
         };
         const catchupSwitch = ctx.ui?.createSwitchRow ? ctx.ui.createSwitchRow({
           label: "\u5E73\u6ED1\u8FFD\u5E27\uFF08\u4EC5 MSE \u7F13\u51B2\u6D41\uFF09",
@@ -26537,8 +27921,23 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
             () => ctx.setSetting?.("smoothCatchup", input.checked)
           );
           row.append(lbl, input);
+          row.input = input;
           return row;
         })();
+        const catchupInput = catchupSwitch.input || catchupSwitch.querySelector?.('input[type="checkbox"]') || null;
+        const catchupModeBadge = document.createElement("span");
+        catchupModeBadge.className = "dyex-badge";
+        catchupModeBadge.style.display = "none";
+        catchupModeBadge.style.marginLeft = "6px";
+        catchupModeBadge.style.background = "rgba(245, 158, 11, 0.16)";
+        catchupModeBadge.style.color = "#fcd34d";
+        catchupModeBadge.style.border = "1px solid rgba(251, 191, 36, 0.35)";
+        const catchupLabelEl = catchupSwitch.querySelector?.(".dyex-label");
+        if (catchupLabelEl) {
+          catchupLabelEl.appendChild(catchupModeBadge);
+        } else {
+          catchupSwitch.appendChild(catchupModeBadge);
+        }
         const actionRow = document.createElement("div");
         actionRow.className = "dyex-row";
         const hint = document.createElement("span");
@@ -26549,8 +27948,8 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
         syncBtn.className = "dyex-btn dyex-btn-primary";
         syncBtn.textContent = "\u7ACB\u5373\u540C\u6B65\u6700\u65B0\u753B\u9762";
         syncBtn.addEventListener("click", () => {
-          const ok = syncToLive2(ctx);
-          showToast8(
+          const ok = syncToLive(ctx);
+          showToast5(
             ctx,
             ok ? "\u5DF2\u540C\u6B65\u81F3\u76F4\u64AD\u6700\u65B0\u753B\u9762" : "\u540C\u6B65\u51B7\u5374\u4E2D\u6216\u64AD\u653E\u5668\u672A\u5C31\u7EEA",
             ok ? "success" : "info"
@@ -26576,10 +27975,12 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
     },
     mount(ctx) {
       activeRoomCtx2 = ctx;
-      lastSyncAt2 = 0;
+      lastSyncAt = 0;
+      lastTelemetrySig = "";
+      cachedSyncButton = null;
       catchupMachine.reset();
       if (typeof document !== "undefined") {
-        ctx.styles?.applyStyle?.(document.head, STYLE_ID6, SYNC_TIME_PRO_CSS);
+        ctx.styles?.applyStyle?.(document.head, STYLE_ID5, SYNC_TIME_PRO_CSS);
       }
       sampleAndStep(ctx);
       ctx.setInterval(() => sampleAndStep(ctx), 1e3);
@@ -26590,9 +27991,9 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
         "sync:now",
         () => {
           if (ctx.signal?.aborted) return;
-          const ok = syncToLive2(ctx);
+          const ok = syncToLive(ctx);
           if (ok) sampleAndStep(ctx);
-          showToast8(
+          showToast5(
             ctx,
             ok ? "\u5DF2\u540C\u6B65\u81F3\u76F4\u64AD\u6700\u65B0\u753B\u9762" : "\u540C\u6B65\u51B7\u5374\u4E2D\u6216\u64AD\u653E\u5668\u672A\u5C31\u7EEA",
             ok ? "success" : "info"
@@ -26615,15 +28016,18 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
             } catch {
             }
           });
-          ctx.styles?.removeStyle?.(document.head, STYLE_ID6);
+          ctx.styles?.removeStyle?.(document.head, STYLE_ID5);
         }
         telemetry.valid = false;
         telemetry.isMediaStream = false;
+        telemetry.speedLocked = false;
         telemetry.bufferSource = "none";
         telemetry.latencySec = null;
         telemetry.latencyText = "--";
         telemetry.catchingUp = false;
         telemetry.reason = "idle";
+        lastTelemetrySig = "";
+        cachedSyncButton = null;
         if (activeRoomCtx2 === ctx) {
           activeRoomCtx2 = null;
         }
@@ -26631,14 +28035,14 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
       });
     }
   });
-  var module_default26 = syncTimeProModule;
+  var module_default25 = syncTimeProModule;
 
   // src/packages/VideoToolbar/module.js
-  var module_exports27 = {};
-  __export(module_exports27, {
-    default: () => module_default27
+  var module_exports26 = {};
+  __export(module_exports26, {
+    default: () => module_default26
   });
-  var STYLE_ID7 = "dyex-video-toolbar";
+  var STYLE_ID6 = "dyex-video-toolbar";
   var BTN_ID = "dyex-toolbar-btn";
   var MENU_ID = "dyex-toolbar-menu";
   var CONTROLS_RIGHT_SELECTOR = ".douyin-player-controls-right";
@@ -27421,13 +28825,13 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
       listEl = null;
       countEl = null;
       if (document.head) {
-        ctx.styles?.removeStyle?.(document.head, STYLE_ID7);
+        ctx.styles?.removeStyle?.(document.head, STYLE_ID6);
       }
     }
     function activate() {
       if (disposed || !enabled) return;
       if (document.head) {
-        ctx.styles?.applyStyle?.(document.head, STYLE_ID7, TOOLBAR_CSS);
+        ctx.styles?.applyStyle?.(document.head, STYLE_ID6, TOOLBAR_CSS);
       }
       if (!ensureInjected()) {
         ctx.waitFor?.(CONTROLS_RIGHT_SELECTOR, 15e3, 300)?.then((bar) => {
@@ -27489,7 +28893,7 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
     ctx.onCleanup?.(cleanup);
     return cleanup;
   }
-  var module_default27 = defineModule({
+  var module_default26 = defineModule({
     id: "video-toolbar",
     name: "\u64AD\u653E\u5668\u5FEB\u6377\u5DE5\u5177\u680F",
     tab: "player",
@@ -27522,9 +28926,9 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
   });
 
   // src/packages/VideoVisual/module.js
-  var module_exports28 = {};
-  __export(module_exports28, {
-    default: () => module_default28
+  var module_exports27 = {};
+  __export(module_exports27, {
+    default: () => module_default27
   });
 
   // src/lib/videoVisual.js
@@ -28932,6 +30336,17 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
     if (typeof ctx?.storage?.setSetting === "function") return ctx.storage.setSetting(key, val);
     return storage.setSetting(key, val);
   }
+  function writeSettingsBatch(ctx, patch) {
+    if (typeof ctx?.setSettings === "function") return ctx.setSettings(patch);
+    if (typeof ctx?.storage?.setSettings === "function") return ctx.storage.setSettings(patch);
+    if (typeof storage?.setSettings === "function" && !ctx?.setSetting && !ctx?.storage?.setSetting) {
+      return storage.setSettings(patch);
+    }
+    for (const [k, v] of Object.entries(patch)) {
+      writeSetting3(ctx, k, v);
+    }
+    return readSettings3(ctx);
+  }
   function triggerFlip(ctx) {
     const ctrl = getActiveVideoVisual();
     if (ctrl) return ctrl.toggleFlipX();
@@ -28953,17 +30368,19 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
       return;
     }
     const def = resolveFilterPreset("default");
-    writeSetting3(ctx, "videoFitMode", "default");
-    writeSetting3(ctx, "videoFitForceVertical", false);
-    writeSetting3(ctx, "videoFlipX", false);
-    writeSetting3(ctx, "videoRotate", 0);
-    writeSetting3(ctx, "videoBrightness", def.brightness);
-    writeSetting3(ctx, "videoContrast", def.contrast);
-    writeSetting3(ctx, "videoSaturate", def.saturate);
-    writeSetting3(ctx, "videoHue", def.hue);
-    writeSetting3(ctx, "videoGrayscale", def.grayscale);
-    writeSetting3(ctx, "videoSepia", def.sepia);
-    writeSetting3(ctx, "videoFilterPreset", "default");
+    writeSettingsBatch(ctx, {
+      videoFitMode: "default",
+      videoFitForceVertical: false,
+      videoFlipX: false,
+      videoRotate: 0,
+      videoBrightness: def.brightness,
+      videoContrast: def.contrast,
+      videoSaturate: def.saturate,
+      videoHue: def.hue,
+      videoGrayscale: def.grayscale,
+      videoSepia: def.sepia,
+      videoFilterPreset: "default"
+    });
   }
   function renderPanel2(container, ctx) {
     const ui = ctx.ui;
@@ -29000,8 +30417,10 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
           const active = getActiveVideoVisual();
           if (active) active.resetFit();
           else {
-            writeSetting3(ctx, "videoFitMode", "default");
-            writeSetting3(ctx, "videoFitForceVertical", false);
+            writeSettingsBatch(ctx, {
+              videoFitMode: "default",
+              videoFitForceVertical: false
+            });
           }
           ctx.toast?.("\u5DF2\u6062\u590D\u9ED8\u8BA4\u753B\u9762\u6BD4\u4F8B", "info");
         }
@@ -29072,8 +30491,10 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
         const active = getActiveVideoVisual();
         if (active) active.resetTransform();
         else {
-          writeSetting3(ctx, "videoFlipX", false);
-          writeSetting3(ctx, "videoRotate", 0);
+          writeSettingsBatch(ctx, {
+            videoFlipX: false,
+            videoRotate: 0
+          });
         }
         zoomSliderRow.setValue(ZOOM_MIN);
         ctx.toast?.("\u5DF2\u91CD\u7F6E\u7F29\u653E\u3001\u65CB\u8F6C\u4E0E\u955C\u50CF", "info");
@@ -29103,13 +30524,15 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
             active.applyFilterPreset(preset.id);
           } else {
             const resolved = resolveFilterPreset(preset.id);
-            writeSetting3(ctx, "videoBrightness", resolved.brightness);
-            writeSetting3(ctx, "videoContrast", resolved.contrast);
-            writeSetting3(ctx, "videoSaturate", resolved.saturate);
-            writeSetting3(ctx, "videoHue", resolved.hue);
-            writeSetting3(ctx, "videoGrayscale", resolved.grayscale);
-            writeSetting3(ctx, "videoSepia", resolved.sepia);
-            writeSetting3(ctx, "videoFilterPreset", resolved.preset);
+            writeSettingsBatch(ctx, {
+              videoBrightness: resolved.brightness,
+              videoContrast: resolved.contrast,
+              videoSaturate: resolved.saturate,
+              videoHue: resolved.hue,
+              videoGrayscale: resolved.grayscale,
+              videoSepia: resolved.sepia,
+              videoFilterPreset: resolved.preset
+            });
           }
         }
       });
@@ -29185,13 +30608,15 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
           if (active) active.resetFilter();
           else {
             const def = resolveFilterPreset("default");
-            writeSetting3(ctx, "videoBrightness", def.brightness);
-            writeSetting3(ctx, "videoContrast", def.contrast);
-            writeSetting3(ctx, "videoSaturate", def.saturate);
-            writeSetting3(ctx, "videoHue", def.hue);
-            writeSetting3(ctx, "videoGrayscale", def.grayscale);
-            writeSetting3(ctx, "videoSepia", def.sepia);
-            writeSetting3(ctx, "videoFilterPreset", "default");
+            writeSettingsBatch(ctx, {
+              videoBrightness: def.brightness,
+              videoContrast: def.contrast,
+              videoSaturate: def.saturate,
+              videoHue: def.hue,
+              videoGrayscale: def.grayscale,
+              videoSepia: def.sepia,
+              videoFilterPreset: "default"
+            });
           }
           ctx.toast?.("\u5DF2\u91CD\u7F6E\u8272\u5F69\u6EE4\u955C", "info");
         }
@@ -29245,7 +30670,7 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
       }
     });
   }
-  var module_default28 = defineModule({
+  var module_default27 = defineModule({
     id: "video-visual",
     name: "\u753B\u9762\u4E0E\u6EE4\u955C",
     tab: "player",
@@ -29314,7 +30739,7 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
     if (Array.isArray(val)) return val.filter(Boolean);
     return val && typeof val === "object" ? [val] : [];
   }
-  var virtual_dyex_modules_default = [...unwrap(module_exports), ...unwrap(module_exports2), ...unwrap(module_exports3), ...unwrap(module_exports4), ...unwrap(module_exports5), ...unwrap(module_exports6), ...unwrap(module_exports7), ...unwrap(module_exports8), ...unwrap(module_exports9), ...unwrap(module_exports10), ...unwrap(module_exports11), ...unwrap(module_exports12), ...unwrap(module_exports13), ...unwrap(module_exports14), ...unwrap(module_exports15), ...unwrap(module_exports16), ...unwrap(module_exports17), ...unwrap(module_exports18), ...unwrap(module_exports19), ...unwrap(module_exports20), ...unwrap(module_exports21), ...unwrap(module_exports22), ...unwrap(module_exports23), ...unwrap(module_exports24), ...unwrap(module_exports25), ...unwrap(module_exports26), ...unwrap(module_exports27), ...unwrap(module_exports28)];
+  var virtual_dyex_modules_default = [...unwrap(module_exports), ...unwrap(module_exports2), ...unwrap(module_exports3), ...unwrap(module_exports4), ...unwrap(module_exports5), ...unwrap(module_exports6), ...unwrap(module_exports7), ...unwrap(module_exports8), ...unwrap(module_exports9), ...unwrap(module_exports10), ...unwrap(module_exports11), ...unwrap(module_exports12), ...unwrap(module_exports13), ...unwrap(module_exports14), ...unwrap(module_exports15), ...unwrap(module_exports16), ...unwrap(module_exports17), ...unwrap(module_exports18), ...unwrap(module_exports19), ...unwrap(module_exports20), ...unwrap(module_exports21), ...unwrap(module_exports22), ...unwrap(module_exports23), ...unwrap(module_exports24), ...unwrap(module_exports25), ...unwrap(module_exports26), ...unwrap(module_exports27)];
 
   // src/core/lifecycle.js
   var ROOM_READY_SELECTORS = Object.freeze([
@@ -29401,24 +30826,36 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
       });
     };
   }
-  function invokeCleanup(disposer, ctx, mod) {
+  function invokeDisposer(disposer, ctx, entry) {
+    if (!disposer) return;
     try {
       if (typeof disposer === "function") {
+        if (entry?.disposedFns?.has(disposer)) return;
+        entry?.disposedFns?.add(disposer);
         disposer(ctx);
-      } else if (disposer && typeof disposer.dispose === "function") {
+      } else if (typeof disposer.dispose === "function") {
+        if (entry?.disposedFns?.has(disposer)) return;
+        entry?.disposedFns?.add(disposer);
         disposer.dispose(ctx);
       }
-    } catch {
+    } catch (err) {
+      error("lifecycle", `disposer failed (${entry?.mod?.id || "unknown"})`, err);
     }
-    if (typeof mod?.unmount === "function") {
+  }
+  function invokeModuleUnmount(mod, ctx, entry) {
+    if (!mod || entry?.unmounted) return;
+    if (entry) entry.unmounted = true;
+    if (typeof mod.unmount === "function") {
       try {
         mod.unmount(ctx);
-      } catch {
+      } catch (err) {
+        error("lifecycle", `unmount failed (${mod.id})`, err);
       }
-    } else if (typeof mod?.dispose === "function") {
+    } else if (typeof mod.dispose === "function") {
       try {
         mod.dispose(ctx);
-      } catch {
+      } catch (err) {
+        error("lifecycle", `dispose failed (${mod.id})`, err);
       }
     }
   }
@@ -29440,38 +30877,59 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
     function buildContext(mod, route, epoch, controller) {
       const signal = controller.signal;
       const cleanups = [];
+      const activeTimeouts = /* @__PURE__ */ new Set();
+      const activeIntervals = /* @__PURE__ */ new Set();
       const storageSvc = services.storage;
       const registerCleanup = (fn) => {
         if (typeof fn !== "function") return;
         if (signal.aborted) {
           try {
             fn();
-          } catch {
+          } catch (err) {
+            error("lifecycle", `late cleanup failed (${mod.id})`, err);
           }
           return;
         }
         cleanups.push(fn);
       };
+      registerCleanup(() => {
+        for (const id of activeTimeouts) clearTimeout(id);
+        activeTimeouts.clear();
+        for (const id of activeIntervals) clearInterval(id);
+        activeIntervals.clear();
+      });
       const managedSetInterval = (fn, ms) => {
         if (signal.aborted) return null;
         const id = setInterval(() => {
           if (signal.aborted) {
+            activeIntervals.delete(id);
             clearInterval(id);
             return;
           }
           fn();
         }, ms);
-        registerCleanup(() => clearInterval(id));
+        activeIntervals.add(id);
         return id;
+      };
+      const managedClearInterval = (id) => {
+        if (id === null || id === void 0) return;
+        activeIntervals.delete(id);
+        clearInterval(id);
       };
       const managedSetTimeout = (fn, ms) => {
         if (signal.aborted) return null;
         const id = setTimeout(() => {
+          activeTimeouts.delete(id);
           if (signal.aborted) return;
           fn();
         }, ms);
-        registerCleanup(() => clearTimeout(id));
+        activeTimeouts.add(id);
         return id;
+      };
+      const managedClearTimeout = (id) => {
+        if (id === null || id === void 0) return;
+        activeTimeouts.delete(id);
+        clearTimeout(id);
       };
       const onSettingChange2 = (fn) => {
         if (!storageSvc?.onSettingChange) return () => {
@@ -29491,29 +30949,47 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
         signal,
         getSettings: () => storageSvc?.getSettings?.() || {},
         setSetting: (k, v) => storageSvc?.setSetting?.(k, v),
+        setSettings: (patch) => storageSvc?.setSettings?.(patch),
         onSettingChange: onSettingChange2,
         onCleanup: registerCleanup,
         waitFor: createAbortableWaitFor(doc, signal),
         setInterval: managedSetInterval,
-        setTimeout: managedSetTimeout
+        clearInterval: managedClearInterval,
+        setTimeout: managedSetTimeout,
+        clearTimeout: managedClearTimeout
       };
       return { ctx, cleanups };
     }
-    function runCleanupEntry(entry) {
+    function drainCleanups(entry) {
       if (!entry) return;
       while (entry.cleanups.length) {
         const fn = entry.cleanups.pop();
+        if (entry.disposedFns.has(fn)) continue;
+        entry.disposedFns.add(fn);
         try {
           fn();
-        } catch {
+        } catch (err) {
+          error("lifecycle", `cleanup failed (${entry.mod?.id || "unknown"})`, err);
         }
       }
-      invokeCleanup(entry.disposer, entry.ctx, entry.mod);
+    }
+    function runCleanupEntry(entry) {
+      if (!entry) return;
+      drainCleanups(entry);
+      invokeDisposer(entry.disposer, entry.ctx, entry);
+      invokeModuleUnmount(entry.mod, entry.ctx, entry);
     }
     function mountSingle(mod, targetMap, route, epoch, controller) {
       if (targetMap.has(mod.id)) return;
       const { ctx, cleanups } = buildContext(mod, route, epoch, controller);
-      const entry = { mod, ctx, disposer: null, cleanups };
+      const entry = {
+        mod,
+        ctx,
+        disposer: null,
+        cleanups,
+        unmounted: false,
+        disposedFns: /* @__PURE__ */ new Set()
+      };
       targetMap.set(mod.id, entry);
       if (typeof mod.mount !== "function") return;
       try {
@@ -29521,16 +30997,27 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
         if (ret && typeof ret.then === "function") {
           ret.then((resolved) => {
             if (controller.signal.aborted || targetMap.get(mod.id) !== entry) {
-              invokeCleanup(resolved, ctx, mod);
+              invokeDisposer(resolved, ctx, entry);
+              invokeModuleUnmount(mod, ctx, entry);
             } else {
               entry.disposer = resolved;
             }
-          }).catch(() => {
+          }).catch((err) => {
+            error("lifecycle", `async mount failed (${mod.id})`, err);
+            drainCleanups(entry);
+            if (targetMap.get(mod.id) === entry) {
+              targetMap.delete(mod.id);
+            }
           });
         } else {
           entry.disposer = ret;
         }
-      } catch {
+      } catch (err) {
+        error("lifecycle", `mount failed (${mod.id})`, err);
+        drainCleanups(entry);
+        if (targetMap.get(mod.id) === entry) {
+          targetMap.delete(mod.id);
+        }
       }
     }
     function disposeRouteModules() {
@@ -29554,6 +31041,7 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
       routeController = controller;
       services.eventBus?.emit?.("routeChange", { route, roomEpoch: epoch });
       if (!registry) return;
+      if (!isLiveActiveRoute(route)) return;
       const candidates = registry.getActiveModules(route.type);
       if (!appController) appController = new AbortController();
       for (const mod of candidates) {
@@ -29616,10 +31104,28 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
       }
       appMounted.clear();
     }
+    function ensureModuleMounted(moduleId) {
+      if (!registry || !moduleId) return false;
+      if (appMounted.has(moduleId) || routeMounted.has(moduleId)) return true;
+      const mod = registry.getModule?.(moduleId);
+      if (!mod || !registry.isActive?.(moduleId)) return false;
+      if (!appController) appController = new AbortController();
+      const curRoute = router?.getCurrentRoute?.() || {
+        type: "non-room",
+        isRoom: false,
+        webRid: null,
+        key: "non-room:www"
+      };
+      const targetMap = mod.persist ? appMounted : routeMounted;
+      const ctrl = mod.persist ? appController : routeController || (routeController = new AbortController());
+      mountSingle(mod, targetMap, curRoute, roomEpoch || 1, ctrl);
+      return targetMap.has(moduleId);
+    }
     return {
       start,
       stop,
       applyRoute,
+      ensureModuleMounted,
       getRoomEpoch: () => roomEpoch,
       getMountedModuleIds: () => [
         ...Array.from(appMounted.keys()),
@@ -29629,16 +31135,15 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
   }
 
   // src/main.js
-  var VERSION = true ? "0.2.2" : "0.2.0";
-  earlyHooks.installEarlyHooks();
+  var VERSION = true ? "0.2.3" : "0.2.3";
   try {
     const initialHref = win?.location?.href || (typeof location !== "undefined" ? location.href : "");
     const earlyRoute = parseLiveRoute(initialHref);
     if (isLiveActiveRoute(earlyRoute)) {
-      const earlySettings = storage.getSettings();
-      if (earlySettings.keepalive) earlyHooks.enableKeepalive();
-      if (earlySettings.blockP2P) earlyHooks.enableBlockP2P();
-      if (earlySettings.preserveDrawingBuffer !== false) {
+      earlyHooks.installEarlyHooks();
+      if (storage.peekFlag("keepalive", false)) earlyHooks.enableKeepalive();
+      if (storage.peekFlag("blockP2P", false)) earlyHooks.enableBlockP2P();
+      if (storage.peekFlag("preserveDrawingBuffer", true) !== false) {
         earlyHooks.enablePreserveDrawingBuffer();
       }
     }
@@ -29653,6 +31158,7 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
       return;
     }
     try {
+      earlyHooks.installEarlyHooks();
       const s = storage.getSettings();
       if (s.keepalive) earlyHooks.enableKeepalive();
       else earlyHooks.disableKeepalive();
@@ -29680,15 +31186,15 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
     };
     tryConnect();
     let attempts = 0;
-    const timer2 = setInterval(() => {
+    const timer = setInterval(() => {
       attempts += 1;
       if (signal?.aborted || attempts > 40) {
-        clearInterval(timer2);
+        clearInterval(timer);
         return;
       }
       tryConnect();
     }, 500);
-    signal?.addEventListener?.("abort", () => clearInterval(timer2), { once: true });
+    signal?.addEventListener?.("abort", () => clearInterval(timer), { once: true });
   }
   function bootStage2() {
     if (stage2Started) return;
@@ -29720,36 +31226,34 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
       hotkey,
       player,
       chatSender,
-      danmakuBridge
+      danmakuBridge,
+      chatObserver
     };
-    for (const hk of registry.getHotkeys()) {
-      const savedCombo = hk.settingKey ? storage.getSettings()[hk.settingKey] : void 0;
-      hotkey.register({
-        id: hk.id,
-        combo: savedCombo !== void 0 ? savedCombo : hk.defaultKey || hk.combo || "",
-        defaultKey: hk.defaultKey || hk.combo || "",
-        label: hk.label,
-        description: hk.description,
-        allowInInput: hk.allowInInput,
-        allowUnfocused: hk.allowUnfocused,
-        preventDefault: hk.preventDefault,
-        stopPropagation: hk.stopPropagation,
-        handler: (e, info) => {
-          const fn = hk.handler || hk.onTrigger;
-          if (typeof fn === "function") fn(services, e, info);
-        }
-      });
-    }
-    if (typeof GM_registerMenuCommand === "function") {
-      for (const item of registry.getMenuItems()) {
-        const handler = typeof item.onClick === "function" ? item.onClick : typeof item.action === "function" ? item.action : null;
-        if (!handler) continue;
-        try {
-          GM_registerMenuCommand(item.label || item.id, () => handler(services));
-        } catch {
-        }
+    let hotkeysRegistered = false;
+    function ensureHotkeysRegistered() {
+      if (hotkeysRegistered) return;
+      hotkeysRegistered = true;
+      const settings = storage.getSettings();
+      for (const hk of registry.getHotkeys()) {
+        const savedCombo = hk.settingKey ? settings[hk.settingKey] : void 0;
+        hotkey.register({
+          id: hk.id,
+          combo: savedCombo !== void 0 ? savedCombo : hk.defaultKey || hk.combo || "",
+          defaultKey: hk.defaultKey || hk.combo || "",
+          label: hk.label,
+          description: hk.description,
+          allowInInput: hk.allowInInput,
+          allowUnfocused: hk.allowUnfocused,
+          preventDefault: hk.preventDefault,
+          stopPropagation: hk.stopPropagation,
+          handler: (e, info) => {
+            const fn = hk.handler || hk.onTrigger;
+            if (typeof fn === "function") fn(services, e, info);
+          }
+        });
       }
     }
+    services.ensureHotkeysRegistered = ensureHotkeysRegistered;
     let imController = null;
     let stopFsMonitor = null;
     let hasHandledInitialRoute = false;
@@ -29759,6 +31263,7 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
       const liveActive = isLiveActiveRoute(route);
       syncEarlyLiveHooks(route);
       if (liveActive) {
+        ensureHotkeysRegistered();
         if (!stopFsMonitor) {
           stopFsMonitor = player.startFullscreenMonitor({ eventBus });
         }
@@ -29791,6 +31296,16 @@ ${SIMPLE_SHORT_TOUCH_CSS}`;
       services
     });
     services.lifecycle = lifecycle;
+    if (typeof GM_registerMenuCommand === "function") {
+      for (const item of registry.getMenuItems()) {
+        const handler = typeof item.onClick === "function" ? item.onClick : typeof item.action === "function" ? item.action : null;
+        if (!handler) continue;
+        try {
+          GM_registerMenuCommand(item.label || item.id, () => handler(services));
+        } catch {
+        }
+      }
+    }
     lifecycle.start();
   }
   if (typeof document !== "undefined") {

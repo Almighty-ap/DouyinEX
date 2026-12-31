@@ -111,6 +111,7 @@ function readPluginState(fiber) {
 
 /** 挂载悬浮弹幕层实例，返回清理函数（绑定至 ctx.signal 与 SPA 房间生命周期） */
 export function mountDanmakuLayer(ctx = {}) {
+  const doc = ctx.doc || (typeof document !== "undefined" ? document : null);
   const store = ctx.storage || storage;
   const hooks = ctx.earlyHooks || earlyHooks;
   const bus = ctx.eventBus || eventBus;
@@ -119,8 +120,32 @@ export function mountDanmakuLayer(ctx = {}) {
   const bridge = ctx.danmakuBridge || danmakuBridge;
   const signal = ctx.signal || null;
 
+  const registerInterval =
+    typeof ctx.setInterval === "function" ? ctx.setInterval : (fn, ms) => setInterval(fn, ms);
+  const clearInt =
+    typeof ctx.clearInterval === "function" ? ctx.clearInterval : (id) => clearInterval(id);
+  const rafFn =
+    typeof ctx.requestAnimationFrame === "function"
+      ? ctx.requestAnimationFrame
+      : typeof requestAnimationFrame === "function"
+        ? (cb) => requestAnimationFrame(cb)
+        : null;
+  const cancelRafFn =
+    typeof ctx.cancelAnimationFrame === "function"
+      ? ctx.cancelAnimationFrame
+      : typeof cancelAnimationFrame === "function"
+        ? (id) => cancelAnimationFrame(id)
+        : null;
+  const ResizeObserverCtor =
+    ctx.ResizeObserverCtor !== undefined
+      ? ctx.ResizeObserverCtor
+      : typeof ResizeObserver === "function"
+        ? ResizeObserver
+        : null;
+
   const getS = () => (typeof ctx.getSettings === "function" ? ctx.getSettings() : store.getSettings());
-  const isAborted = () => !!signal?.aborted;
+  let cleaned = false;
+  const isAborted = () => !!signal?.aborted || cleaned;
 
   let hookedInst = null;
   let hookedOrigSend = null;
@@ -135,6 +160,105 @@ export function mountDanmakuLayer(ctx = {}) {
   let lanes = [];
   let laneKey = "";
   const anims = new WeakMap();
+
+  // 容器尺寸缓存（ResizeObserver 驱动，避免每条弹幕同步读 clientWidth/clientHeight）
+  let observedLayer = null;
+  let layerResizeObserver = null;
+  let cachedCw = 0;
+  let cachedCh = 0;
+
+  // rAF 批处理队列（写-读-写三阶段消除每条弹幕强制同步回流）
+  let pendingBatch = [];
+  let batchRafId = null;
+  let batchTimerId = null;
+
+  // 仅在存在悬停条目时按需运行的 250ms 悬停失焦巡检定时器
+  let hoverId = null;
+
+  function startHoverTimer() {
+    if (isAborted() || hoverId !== null) return;
+    hoverId = registerInterval(dropStaleHover, 250);
+  }
+
+  function stopHoverTimer() {
+    if (hoverId !== null) {
+      clearInt(hoverId);
+      hoverId = null;
+    }
+  }
+
+  function disconnectLayerResizeObserver() {
+    if (layerResizeObserver) {
+      try {
+        layerResizeObserver.disconnect();
+      } catch {}
+      layerResizeObserver = null;
+    }
+    observedLayer = null;
+    cachedCw = 0;
+    cachedCh = 0;
+  }
+
+  function syncLayerSizeCache(layer) {
+    if (!isElement(layer)) return;
+    const w = layer.clientWidth || 0;
+    const h = layer.clientHeight || 0;
+    if (w > 0) cachedCw = w;
+    if (h > 0) cachedCh = h;
+  }
+
+  function attachLayerResizeObserver(layer) {
+    if (!isElement(layer)) return;
+    if (observedLayer === layer && layer.isConnected !== false) return;
+    disconnectLayerResizeObserver();
+    observedLayer = layer;
+    syncLayerSizeCache(layer);
+
+    if (typeof ResizeObserverCtor === "function") {
+      try {
+        layerResizeObserver = new ResizeObserverCtor((entries) => {
+          const entry = entries && entries[0];
+          const rect = entry?.contentRect;
+          if (rect && rect.width > 0 && rect.height > 0) {
+            cachedCw = rect.width;
+            cachedCh = rect.height;
+          } else if (observedLayer && observedLayer.isConnected !== false) {
+            syncLayerSizeCache(observedLayer);
+          }
+        });
+        layerResizeObserver.observe(layer);
+      } catch {
+        layerResizeObserver = null;
+      }
+    }
+  }
+
+  function notifyBatchDrop(item) {
+    const fn = item?._dyexOnBatchDrop;
+    if (typeof fn === "function") {
+      try {
+        fn();
+      } catch {}
+    }
+  }
+
+  function cancelPendingBatch() {
+    if (batchRafId !== null && typeof cancelRafFn === "function") {
+      try {
+        cancelRafFn(batchRafId);
+      } catch {}
+      batchRafId = null;
+    }
+    if (batchTimerId !== null) {
+      clearTimeout(batchTimerId);
+      batchTimerId = null;
+    }
+    const dropped = pendingBatch;
+    pendingBatch = [];
+    for (let i = 0; i < dropped.length; i += 1) {
+      notifyBatchDrop(dropped[i]?.item);
+    }
+  }
 
   function refreshRules() {
     const raw = getS().shieldKeywords;
@@ -187,6 +311,7 @@ export function mountDanmakuLayer(ctx = {}) {
           anim.pause();
         } catch {}
       }
+      startHoverTimer();
     },
     onRelease(el, layer) {
       el.classList.remove("is-hover");
@@ -203,14 +328,19 @@ export function mountDanmakuLayer(ctx = {}) {
           anim.play();
         } catch {}
       }
+      stopHoverTimer();
     },
     onPlaceActions: placeActions,
   });
 
   function dropStaleHover() {
-    if (isAborted() || !hoverCtrl.getHoverEl()) return;
-    const layer = document.getElementById(LAYER_ID);
+    if (isAborted() || !hoverCtrl.getHoverEl()) {
+      stopHoverTimer();
+      return;
+    }
+    const layer = doc?.getElementById?.(LAYER_ID) || null;
     hoverCtrl.dropStale(layer);
+    if (!hoverCtrl.getHoverEl()) stopHoverTimer();
   }
 
   function currentBaseStyle(s, itemColor) {
@@ -277,19 +407,25 @@ export function mountDanmakuLayer(ctx = {}) {
   }
 
   function ensureLayer() {
-    const existing = document.getElementById(LAYER_ID);
-    if (existing && existing.isConnected) return existing;
-    const host = document.getElementById("DanmakuLayout") || document.querySelector(".douyin-player");
+    if (!doc) return null;
+    const existing = doc.getElementById?.(LAYER_ID);
+    if (existing && existing.isConnected !== false) {
+      attachLayerResizeObserver(existing);
+      return existing;
+    }
+    const host =
+      doc.getElementById?.("DanmakuLayout") || doc.querySelector?.(".douyin-player");
     if (!host) return null;
-    const layer = document.createElement("div");
+    const layer = doc.createElement("div");
     layer.id = LAYER_ID;
     host.append(layer);
     laneKey = "";
+    attachLayerResizeObserver(layer);
     return layer;
   }
 
   function makePlusBtn(text) {
-    const btn = document.createElement("span");
+    const btn = doc.createElement("span");
     btn.className = PLUS_CLS;
     btn.textContent = "+1";
     btn.title = "跟发这条弹幕";
@@ -307,7 +443,7 @@ export function mountDanmakuLayer(ctx = {}) {
   }
 
   function makeBridgeActionBtn(spec, item, el, layer) {
-    const btn = document.createElement("span");
+    const btn = doc.createElement("span");
     btn.className = spec.className ? `${ACTION_CLS} ${spec.className}` : ACTION_CLS;
     btn.textContent = spec.label || spec.text || spec.id || "";
     if (spec.title) btn.title = spec.title;
@@ -325,34 +461,38 @@ export function mountDanmakuLayer(ctx = {}) {
     return btn;
   }
 
-  function renderItem(rawItem) {
-    const layer = ensureLayer();
-    if (!layer) return false;
-
-    const s = getS();
-
-    // 1. 接入 danmakuBridge 预处理器（支持 Wave 2 DanmakuCombo 返回 { suppress: true } / { action: "consume"|"drop" } / false）
-    const pre = bridge.runPreprocessors(rawItem, {
-      layer,
-      roomEpoch: ctx.roomEpoch,
-      webRid: ctx.webRid,
-      settings: s,
-    });
-    if (
-      pre.drop ||
-      pre.item?.suppress === true ||
-      pre.item?.drop === true ||
-      pre.item?.action === "drop" ||
-      pre.item?.action === "consume"
-    ) {
-      return true;
+  function flushBatch() {
+    batchRafId = null;
+    if (batchTimerId !== null) {
+      clearTimeout(batchTimerId);
+      batchTimerId = null;
     }
-    const item = pre.item && typeof pre.item === "object" ? pre.item : rawItem;
+    if (isAborted() || !pendingBatch.length) {
+      const dropped = pendingBatch;
+      pendingBatch = [];
+      for (let i = 0; i < dropped.length; i += 1) {
+        notifyBatchDrop(dropped[i]?.item);
+      }
+      return;
+    }
 
-    // 2. BUG-9 修复：满屏裁切最早元素时，若该元素正处于悬停态，先取消 leaveTimer 并完整复位悬停状态
-    if (layer.childElementCount >= MAX_ITEMS) {
-      const oldest = layer.firstElementChild;
-      if (oldest) {
+    const batch = pendingBatch;
+    pendingBatch = [];
+
+    const layer = ensureLayer();
+    if (!layer) {
+      for (let i = 0; i < batch.length; i += 1) {
+        notifyBatchDrop(batch[i]?.item);
+      }
+      return;
+    }
+
+    // Phase 1（纯 DOM 写）：统一裁切超额旧节点，并通过 DocumentFragment 一次性挂载本帧全部新弹幕
+    const overflow = layer.childElementCount + batch.length - MAX_ITEMS;
+    if (overflow > 0) {
+      for (let i = 0; i < overflow; i += 1) {
+        const oldest = layer.firstElementChild;
+        if (!oldest) break;
         hoverCtrl.beforeRemove(layer, oldest);
         const oldAnim = anims.get(oldest);
         if (oldAnim) {
@@ -364,7 +504,143 @@ export function mountDanmakuLayer(ctx = {}) {
       }
     }
 
-    // 3. 接入 danmakuBridge 样式覆写（字号 / 描边 / 单色 / 区域 / 去炫彩底框）
+    if (typeof doc.createDocumentFragment === "function") {
+      const frag = doc.createDocumentFragment();
+      for (let i = 0; i < batch.length; i += 1) {
+        frag.append(batch[i].el);
+      }
+      layer.append(frag);
+    } else {
+      for (let i = 0; i < batch.length; i += 1) {
+        layer.append(batch[i].el);
+      }
+    }
+
+    // Phase 2（集中布局读）：复用 ResizeObserver 缓存尺寸 + 单次循环读取全部 offsetWidth（每帧最多 1 次回流）
+    if (!cachedCw || !cachedCh) {
+      syncLayerSizeCache(layer);
+    }
+    const cw = cachedCw || layer.clientWidth || 1;
+    const ch = cachedCh || layer.clientHeight || 1;
+    const widths = new Array(batch.length);
+    for (let i = 0; i < batch.length; i += 1) {
+      widths[i] = batch[i].el.offsetWidth || 40;
+    }
+
+    // Phase 3（纯 DOM 写 & 动画派发）：分配轨道、设置 top 并启动 WAAPI 动画
+    const s = getS();
+    const now = Date.now();
+    for (let i = 0; i < batch.length; i += 1) {
+      const { item, st, el, body, actions, imgCount } = batch[i];
+      const fontSize = st.fontSize;
+      const width = widths[i];
+      const reserveWidth = width + imgCount * Math.ceil(fontSize * 1.2);
+      const laneH = Math.round(fontSize * 1.5);
+      const start = Math.max(0, st.areaStart * ch);
+      const spanRate = Math.max(0.05, Math.min(1, st.areaEnd) - Math.max(0, st.areaStart));
+      const laneCount = getLaneCount({ height: ch, channelHeight: laneH, maxHeightRate: spanRate });
+
+      const key = `${cw}x${ch}x${fontSize}x${start}x${laneCount}`;
+      if (key !== laneKey) {
+        laneKey = key;
+        lanes = new Array(laneCount).fill(0);
+      }
+
+      const { lane, startAt, drop } = pickLane({
+        lanes,
+        now,
+        avoidOverlap: !!s.dmAvoidOverlap,
+      });
+      if (drop) {
+        notifyBatchDrop(item);
+        el.remove();
+        continue;
+      }
+
+      el.style.top = `${Math.round(start + lane * laneH)}px`;
+
+      const duration = st.speedMs
+        ? Math.max(1000, st.speedMs)
+        : Math.max(1500, ((cw + width) / st.fallbackPps) * 1000);
+      const pps = (cw + width) / (duration / 1000);
+      lanes[lane] = Math.max(lanes[lane] || 0, startAt + (reserveWidth / pps) * 1000 + LANE_GAP_MS);
+
+      const anim = el.animate(
+        [{ transform: `translateX(${cw}px)` }, { transform: `translateX(${-width}px)` }],
+        { duration, delay: startAt - now, easing: "linear", fill: "both" }
+      );
+      anims.set(el, anim);
+      anim.onfinish = () => {
+        hoverCtrl.beforeRemove(layer, el);
+        el.remove();
+      };
+      el.addEventListener("mouseenter", () => hoverCtrl.begin(layer, el));
+      el.addEventListener("mouseleave", () => hoverCtrl.scheduleEnd(layer, el));
+
+      // 5. 接入 danmakuBridge 后置渲染钩子（标准签名 runPostRender(el, item, api)）
+      bridge.runPostRender(el, item, {
+        anim,
+        layer,
+        bodyEl: body,
+        actionsEl: actions,
+        style: st,
+        cw,
+        width,
+        duration,
+        startAt,
+        remove: () => {
+          hoverCtrl.beforeRemove(layer, el);
+          try {
+            anim.cancel();
+          } catch {}
+          el.remove();
+        },
+      });
+    }
+  }
+
+  function scheduleBatchFlush() {
+    if (isAborted() || batchRafId !== null || batchTimerId !== null) return;
+    // 后台标签页或无 rAF 环境回退短定时器，防止 rAF 暂停导致待发队列无限堆积
+    const isHidden = doc?.hidden === true;
+    if (!isHidden && typeof rafFn === "function") {
+      try {
+        batchRafId = rafFn(flushBatch);
+        return;
+      } catch {
+        batchRafId = null;
+      }
+    }
+    batchTimerId = setTimeout(flushBatch, 16);
+  }
+
+  function renderItem(rawItem) {
+    const layer = ensureLayer();
+    if (!layer || !doc) return false;
+
+    const s = getS();
+
+    // 1. 接入 danmakuBridge 预处理器（支持 Wave 2 DanmakuCombo 返回 { suppress: true } / { action: "consume"|"drop" } / false）
+    const pre = bridge.runPreprocessors(rawItem, {
+      layer,
+      roomEpoch: ctx.roomEpoch,
+      webRid: ctx.webRid,
+      settings: s,
+      batched: true,
+    });
+    if (
+      pre.drop ||
+      pre.item?.suppress === true ||
+      pre.item?.drop === true ||
+      pre.item?.action === "drop" ||
+      pre.item?.action === "consume"
+    ) {
+      notifyBatchDrop(pre.item);
+      return true;
+    }
+    const item = pre.item && typeof pre.item === "object" ? pre.item : rawItem;
+
+    // 2. 接入 danmakuBridge 样式覆写（字号 / 描边 / 单色 / 区域 / 去炫彩底框）
     const baseStyle = currentBaseStyle(s, item.color);
     const mergedOverrides = bridge.getStyleOverrides(baseStyle, {
       item,
@@ -377,7 +653,7 @@ export function mountDanmakuLayer(ctx = {}) {
     });
 
     const fontSize = st.fontSize;
-    const el = document.createElement("span");
+    const el = doc.createElement("span");
     const cls = [ITEM_CLS];
     if (item.isSelf) cls.push("is-self");
     if (st.stripBackground) cls.push("is-strip-bg");
@@ -395,102 +671,46 @@ export function mountDanmakuLayer(ctx = {}) {
     }
 
     // 文字单独一层：宽度测量与轨道占用都以它为准（下面的操作行悬停才展开，不参与测量）
-    const body = document.createElement("span");
+    const body = doc.createElement("span");
     body.className = TEXT_CLS;
     const parts = Array.isArray(item.parts) ? item.parts : [];
+    let imgCount = 0;
     for (const p of parts) {
       if (!p) continue;
       if (p.type === "text" && p.text) {
-        body.append(document.createTextNode(p.text));
+        body.append(doc.createTextNode(p.text));
       } else if (p.type === "image" && p.src) {
-        const img = document.createElement("img");
+        const img = doc.createElement("img");
         img.src = p.src;
         img.alt = "";
         body.append(img);
+        imgCount += 1;
       }
     }
     if (!body.childNodes.length && item.text) {
-      body.append(document.createTextNode(item.text));
+      body.append(doc.createTextNode(item.text));
     }
     el.append(body);
 
     let actions = null;
     if (item.allowPlus1 && item.text) {
-      actions = document.createElement("span");
+      actions = doc.createElement("span");
       actions.className = `${ACTIONS_CLS} ${POP_CLS}`;
       if (s.plus1) actions.append(makePlusBtn(item.text));
       actions.append(makeFavoriteButton(FAV_CLS, item.text, ctx));
-      // 4. 接入 danmakuBridge 悬停扩展动作（如 Phase 2 复制 / 拉黑快捷按钮）
+      // 3. 接入 danmakuBridge 悬停扩展动作（如 Phase 2 复制 / 拉黑快捷按钮）
       const extraActions = bridge.getHoverActions(item);
       for (const spec of extraActions) {
         actions.append(makeBridgeActionBtn(spec, item, el, layer));
       }
       el.append(actions);
     }
-    layer.append(el);
 
-    const cw = layer.clientWidth || 1;
-    const ch = layer.clientHeight || 1;
-    const width = el.offsetWidth || 40;
-    const imgCount = el.querySelectorAll("img").length;
-    const reserveWidth = width + imgCount * Math.ceil(fontSize * 1.2);
-    const laneH = Math.round(fontSize * 1.5);
-    const start = Math.max(0, st.areaStart * ch);
-    const spanRate = Math.max(0.05, Math.min(1, st.areaEnd) - Math.max(0, st.areaStart));
-    const laneCount = getLaneCount({ height: ch, channelHeight: laneH, maxHeightRate: spanRate });
-
-    const key = `${cw}x${ch}x${fontSize}x${start}x${laneCount}`;
-    if (key !== laneKey) {
-      laneKey = key;
-      lanes = new Array(laneCount).fill(0);
+    if (pendingBatch.length >= MAX_ITEMS) {
+      notifyBatchDrop(pendingBatch.shift()?.item);
     }
-
-    const now = Date.now();
-    const { lane, startAt, drop } = pickLane({
-      lanes,
-      now,
-      avoidOverlap: !!s.dmAvoidOverlap,
-    });
-    if (drop) {
-      el.remove();
-      return true;
-    }
-    el.style.top = `${Math.round(start + lane * laneH)}px`;
-
-    const duration = st.speedMs
-      ? Math.max(1000, st.speedMs)
-      : Math.max(1500, ((cw + width) / st.fallbackPps) * 1000);
-    const pps = (cw + width) / (duration / 1000);
-    lanes[lane] = Math.max(lanes[lane] || 0, startAt + (reserveWidth / pps) * 1000 + LANE_GAP_MS);
-
-    const anim = el.animate(
-      [{ transform: `translateX(${cw}px)` }, { transform: `translateX(${-width}px)` }],
-      { duration, delay: startAt - now, easing: "linear", fill: "both" }
-    );
-    anims.set(el, anim);
-    anim.onfinish = () => {
-      hoverCtrl.beforeRemove(layer, el);
-      el.remove();
-    };
-    el.addEventListener("mouseenter", () => hoverCtrl.begin(layer, el));
-    el.addEventListener("mouseleave", () => hoverCtrl.scheduleEnd(layer, el));
-
-    // 5. 接入 danmakuBridge 后置渲染钩子（标准签名 runPostRender(el, item, api)）
-    bridge.runPostRender(el, item, {
-      anim,
-      layer,
-      bodyEl: body,
-      actionsEl: actions,
-      style: st,
-      remove: () => {
-        hoverCtrl.beforeRemove(layer, el);
-        try {
-          anim.cancel();
-        } catch {}
-        el.remove();
-      },
-    });
-
+    pendingBatch.push({ item, st, el, body, actions, imgCount });
+    scheduleBatchFlush();
     return true;
   }
 
@@ -599,26 +819,33 @@ export function mountDanmakuLayer(ctx = {}) {
   }
 
   function clearLayer(removeNode = false) {
-    const layer = document.getElementById(LAYER_ID);
+    cancelPendingBatch();
+    stopHoverTimer();
+    const layer = doc?.getElementById?.(LAYER_ID) || null;
     hoverCtrl.reset(layer);
     if (layer) {
-      layer.replaceChildren();
-      layer.classList.remove("is-hovering");
-      if (removeNode) layer.remove();
+      layer.replaceChildren?.();
+      layer.classList?.remove?.("is-hovering");
+      if (removeNode) {
+        disconnectLayerResizeObserver();
+        layer.remove();
+      }
+    } else if (removeNode) {
+      disconnectLayerResizeObserver();
     }
     lanes = [];
     laneKey = "";
   }
 
   function setNativeHidden(hidden) {
-    if (typeof document === "undefined" || !document.head) return;
+    if (!doc || !doc.head) return;
     if (hidden) {
       if (!nativeHiddenApplied) {
-        styleSvc.applyStyle(document.head, NATIVE_STYLE_ID, NATIVE_HIDDEN_CSS);
+        styleSvc.applyStyle(doc.head, NATIVE_STYLE_ID, NATIVE_HIDDEN_CSS);
         nativeHiddenApplied = true;
       }
     } else if (nativeHiddenApplied) {
-      styleSvc.removeStyle(document.head, NATIVE_STYLE_ID);
+      styleSvc.removeStyle(doc.head, NATIVE_STYLE_ID);
       nativeHiddenApplied = false;
     }
   }
@@ -626,7 +853,7 @@ export function mountDanmakuLayer(ctx = {}) {
   function tick() {
     if (isAborted()) return;
     try {
-      dropStaleHover();
+      if (hoverCtrl.getHoverEl()) dropStaleHover();
       const fiber = findComponent();
       if (!fiber) return;
       const { inst, config } = readPluginState(fiber);
@@ -646,8 +873,8 @@ export function mountDanmakuLayer(ctx = {}) {
   }
 
   // 注入 Light DOM 弹幕样式至 document.head
-  if (typeof document !== "undefined" && document.head) {
-    styleSvc.applyStyle(document.head, LAYER_STYLE_ID, layerCss);
+  if (doc && doc.head) {
+    styleSvc.applyStyle(doc.head, LAYER_STYLE_ID, layerCss);
   }
 
   // 订阅统一事件总线 "chat" 事件（兼容 __MESSAGE_INSTANCE__ 与 Wave 3 WsBridge 结构）
@@ -670,10 +897,7 @@ export function mountDanmakuLayer(ctx = {}) {
     { signal }
   );
 
-  const registerInterval =
-    typeof ctx.setInterval === "function" ? ctx.setInterval : (fn, ms) => setInterval(fn, ms);
   const tickId = registerInterval(tick, 1000);
-  const hoverId = registerInterval(dropStaleHover, 250);
 
   const unsubSetting = (ctx.onSettingChange || store.onSettingChange)((key, value) => {
     if (isAborted() || key !== "danmakuTakeover") return;
@@ -687,13 +911,13 @@ export function mountDanmakuLayer(ctx = {}) {
 
   tick();
 
-  let cleaned = false;
   const dispose = () => {
     if (cleaned) return;
     cleaned = true;
+    stopHoverTimer();
+    cancelPendingBatch();
     if (typeof ctx.setInterval !== "function") {
-      clearInterval(tickId);
-      clearInterval(hoverId);
+      clearInt(tickId);
     }
     unsubChat?.();
     if (typeof ctx.onSettingChange !== "function") {
@@ -702,12 +926,16 @@ export function mountDanmakuLayer(ctx = {}) {
     restoreHookedInst();
     clearLayer(true);
     setNativeHidden(false);
-    if (typeof document !== "undefined" && document.head) {
-      styleSvc.removeStyle(document.head, LAYER_STYLE_ID);
+    if (doc && doc.head) {
+      styleSvc.removeStyle(doc.head, LAYER_STYLE_ID);
     }
     users.clear();
     nativeCfg = null;
   };
+
+  if (ctx._exposeTestApi) {
+    ctx._exposeTestApi({ accept, renderItem, flushBatch, hoverCtrl });
+  }
 
   ctx.onCleanup?.(dispose);
   return dispose;

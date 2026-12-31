@@ -48,8 +48,15 @@ export const SELECTORS = Object.freeze({
   }),
 });
 
-const POLL_MS = 3000;
-const NON_LOTTERY_PROMO_RE = /小黄车|全部商品|商品|团购|优惠券|小游戏|下载|广告|小时榜|充值|会员/;
+const POLL_MIN_MS = 2600;
+const POLL_MAX_MS = 4800;
+const DRAFT_RETRY_SEC = 10;
+const ATTR_BACKOFF_STEPS_SEC = Object.freeze([15, 45, 120]);
+const STRUCTURE_BACKOFF_MIN_SEC = 120;
+const NON_LOTTERY_PROMO_RE =
+  /小黄车|全部商品|商品|团购|优惠券|小游戏|下载|广告|小时榜|充值|会员|红包|PK|任务|宝箱|秒杀|拼团|投票|榜单|礼盒|心愿|赛事|竞猜|点歌|连麦|签到|特惠/i;
+const PURE_COUNTDOWN_RE =
+  /^(?:(?:倒计时|开奖)?\s*)?(?:\d{1,2}:)?\d{1,2}:[0-5]\d(?:\s*(?:后开奖)?)?$/;
 const STATUS_BADGE_RE = /^(?:未达成|已达成|未完成|已完成)$/;
 const JOINED_TEXT_RE = /^(?:已参与|等待开奖|已成功参与|参与成功|报名成功)$/;
 const CLOSE_TEXT_RE = /^(?:关闭|×|✕|✖)$/;
@@ -128,18 +135,33 @@ function queryVisible(selector, root, isVisible = isVisibleElement) {
   return null;
 }
 
-function dispatchClick(el) {
+/** 在元素包围盒 `[25%, 75%]` 安全内区随机化点击坐标，避免 100% 几何中心固定点 */
+export function computeJitteredClickPoint(rect, rng = Math.random) {
+  const left = Number(rect?.left) || 0;
+  const top = Number(rect?.top) || 0;
+  const width = Math.max(0, Number(rect?.width) || 0);
+  const height = Math.max(0, Number(rect?.height) || 0);
+  const rx = 0.25 + Math.min(1, Math.max(0, Number(rng()) || 0)) * 0.5;
+  const ry = 0.25 + Math.min(1, Math.max(0, Number(rng()) || 0)) * 0.5;
+  return {
+    clientX: left + width * rx,
+    clientY: top + height * ry,
+  };
+}
+
+export function dispatchClick(el, { rng = Math.random } = {}) {
   if (!el) return false;
   const r = typeof el.getBoundingClientRect === "function"
     ? el.getBoundingClientRect()
     : { left: 0, top: 0, width: 0, height: 0 };
+  const { clientX, clientY } = computeJitteredClickPoint(r, rng);
   const opts = {
     bubbles: true,
     cancelable: true,
     // 油猴沙箱里的 window 不是页面真实 Window，必须用 unsafeWindow（win）
     view: win,
-    clientX: r.left + r.width / 2,
-    clientY: r.top + r.height / 2,
+    clientX,
+    clientY,
   };
   const fire = (Ctor, type) => {
     try {
@@ -209,11 +231,17 @@ function promoteToClickableCard(hit, container, isVisible) {
 /**
  * 查找直播间内可见的福袋入口按钮：
  * 1. 优先在 `#ShortTouchLayout` 等语义短触容器内按 aria/alt/data-* 属性匹配；
- * 2. 其次按「含图标 + 含有效倒计时 + 非推广词」结构启发式匹配；
+ * 2. 其次按「含图标 + 含有效倒计时 + 非推广词 + (含"福袋"或纯倒计时文本)」结构启发式匹配；
  * 3. 最末回退至 `SELECTORS.legacyFallback.icon`。
  */
-export function findLotteryEntry({ doc = getDefaultDoc(), isVisible = isVisibleElement } = {}) {
+export function findLotteryEntry({
+  doc = getDefaultDoc(),
+  isVisible = isVisibleElement,
+  skipEntry = null,
+} = {}) {
   if (!doc) return null;
+  const shouldSkip = (el, strategy) =>
+    typeof skipEntry === "function" ? !!skipEntry(el, strategy) : false;
   const containers = safeQueryAll(doc, SELECTORS.primary.shortTouch).filter(isVisible);
 
   // 策略 1：短触容器内语义属性匹配（aria-label / alt / title / data-e2e / id）
@@ -221,25 +249,28 @@ export function findLotteryEntry({ doc = getDefaultDoc(), isVisible = isVisibleE
     for (const rawHit of safeQueryAll(container, SELECTORS.primary.entryIcon)) {
       if (!isVisible(rawHit)) continue;
       const card = promoteToClickableCard(rawHit, container, isVisible);
-      if (!card || !isVisible(card)) continue;
+      if (!card || !isVisible(card) || shouldSkip(card, "semantic-attr")) continue;
       const sec =
         getCountdownSec(card, { isVisible }) ?? getCountdownSec(container, { isVisible });
       if (sec !== null) return { el: card, remainingSeconds: sec, strategy: "semantic-attr" };
     }
   }
 
-  // 策略 2：短触容器内结构启发式（可见卡片同时含图标 img/svg + 有效倒计时，且排除推广词）
+  // 策略 2：短触容器内结构启发式（可见卡片含图标 + 有效倒计时 + 非推广词，且文本必须含"福袋"或为纯倒计时）
   for (const container of containers) {
     const candidates = safeQueryAll(container, '[role="button"], button, a, div').filter(isVisible);
     let best = null;
     for (const el of candidates) {
+      if (shouldSkip(el, "semantic-structure")) continue;
       if (!hasIconInside(el)) continue;
       const txt = getText(el);
       if (!txt || txt.length > 48 || NON_LOTTERY_PROMO_RE.test(txt)) continue;
+      const hasLotteryWord = /福袋/.test(txt);
+      if (!hasLotteryWord && !PURE_COUNTDOWN_RE.test(txt)) continue;
       const sec = getCountdownSec(el, { isVisible });
       if (sec === null) continue;
       const score =
-        (/福袋/.test(txt) ? 100 : 0) +
+        (hasLotteryWord ? 100 : 0) +
         (getAttr(el, "role") === "button" || String(el.tagName || "").toUpperCase() === "BUTTON" ? 20 : 0) -
         safeQueryAll(el, "*").length;
       if (!best || score > best.score) {
@@ -261,6 +292,7 @@ export function findLotteryEntry({ doc = getDefaultDoc(), isVisible = isVisibleE
     for (const rawEl of safeQueryAll(scope, SELECTORS.legacyFallback.icon)) {
       if (!isVisible(rawEl)) continue;
       const inner = queryVisible(".dVxrjT_h", rawEl, isVisible) || rawEl;
+      if (shouldSkip(inner, "legacy-fallback")) continue;
       const sec =
         getCountdownSec(inner, { isVisible }) ??
         (scope !== doc ? getCountdownSec(scope, { isVisible }) : null);
@@ -469,10 +501,10 @@ export function findDialogCloseButton(
   return null;
 }
 
-function closeLotteryDialog(dialog) {
-  const closeBtn = findDialogCloseButton(dialog);
+function closeLotteryDialog(dialog, { doc = getDefaultDoc(), rng = Math.random } = {}) {
+  const closeBtn = findDialogCloseButton(dialog, { doc });
   if (closeBtn) {
-    dispatchClick(closeBtn);
+    dispatchClick(closeBtn, { rng });
     return true;
   }
   return false;
@@ -514,56 +546,152 @@ export function findResultDismissButton(resultDialog, { isVisible = isVisibleEle
 }
 
 /**
- * 挂载自动抢免费福袋模块（所有轮询与延时均严格绑定 ctx.signal / ctx.setInterval，零 SPA 泄漏）。
+ * 挂载自动抢免费福袋模块（所有轮询与延时均严格绑定 ctx.signal / ctx.setTimeout，零 SPA 泄漏）：
+ * - 使用 2600–4800ms 抖动递归 `setTimeout` 替代固定 3000ms `setInterval`；
+ * - 弹窗未出现时立即对目标元素（`WeakMap`）与文本签名施加退避冷却，彻底杜绝误点死循环；
+ * - 若因用户草稿活跃（`draft_active`）导致口令发送跳过，按 ~10s 短重试而非整轮锁定。
  */
 export function mountLottery(ctx) {
   const signal = ctx?.signal || null;
+  const doc = ctx?.doc || getDefaultDoc();
   const readSettings = ctx?.getSettings || getSettings;
   const sender = ctx?.chatSender || chatSender;
+  const rng = typeof ctx?.rng === "function" ? ctx.rng : Math.random;
+  const nowFn = typeof ctx?.now === "function" ? ctx.now : () => Date.now();
+  const sleepFn = typeof ctx?.sleepFn === "function" ? ctx.sleepFn : sleep;
+  const setTimer = typeof ctx?.setTimeout === "function" ? ctx.setTimeout : (fn, ms) => setTimeout(fn, ms);
+  const clearTimer =
+    typeof ctx?.clearTimeout === "function" ? ctx.clearTimeout : (id) => clearTimeout(id);
+  const pollMinMs = Number.isFinite(Number(ctx?.pollMinMs)) ? Number(ctx.pollMinMs) : POLL_MIN_MS;
+  const pollMaxMs = Number.isFinite(Number(ctx?.pollMaxMs)) ? Number(ctx.pollMaxMs) : POLL_MAX_MS;
+  const dialogTimeoutMs = Number.isFinite(Number(ctx?.dialogTimeoutMs))
+    ? Number(ctx.dialogTimeoutMs)
+    : 3500;
 
-  let pollTimer = null;
-  let kickTimer = null;
+  let nextTimer = null;
+  let pollingActive = false;
   let processing = false;
   let cooldownUntil = 0;
   let lastResultSig = "";
 
-  const clearTimers = () => {
-    if (pollTimer !== null) {
-      clearInterval(pollTimer);
-      pollTimer = null;
+  // 入口点击失败退避表（元素 WeakMap + 文本签名 Map，应对 React 重建节点）
+  const failedByElement = new WeakMap(); // el -> { misses, blockedUntil }
+  const failedBySignature = new Map(); // sig -> { misses, blockedUntil }
+
+  const computeEntrySignature = (el, strategy) => {
+    const normalizedText = getText(el).replace(/\d/g, "#").slice(0, 48);
+    const cls = getAttr(el, "class").slice(0, 48);
+    const aria = getAttr(el, "aria-label").slice(0, 32);
+    return `${strategy}|${normalizedText}|${aria}|${cls}`;
+  };
+
+  const isEntryBackedOff = (el, strategy) => {
+    const ts = nowFn();
+    const elState = el ? failedByElement.get(el) : null;
+    if (elState && ts < elState.blockedUntil) return true;
+    const sig = computeEntrySignature(el, strategy);
+    const sigState = failedBySignature.get(sig);
+    if (sigState) {
+      if (ts < sigState.blockedUntil) return true;
+      failedBySignature.delete(sig);
     }
-    if (kickTimer !== null) {
-      clearTimeout(kickTimer);
-      kickTimer = null;
+    return false;
+  };
+
+  const recordEntryMiss = (entry) => {
+    const ts = nowFn();
+    const el = entry?.el;
+    const strategy = entry?.strategy || "semantic-structure";
+    const sig = computeEntrySignature(el, strategy);
+    const prevMisses = Math.max(
+      el ? failedByElement.get(el)?.misses || 0 : 0,
+      failedBySignature.get(sig)?.misses || 0
+    );
+    const misses = prevMisses + 1;
+
+    let backoffSec;
+    if (strategy === "semantic-structure") {
+      // 启发式策略未弹出福袋弹窗时，至少压制 120s 或整轮剩余倒计时
+      const rem = Number(entry?.remainingSeconds) || 0;
+      backoffSec = Math.max(STRUCTURE_BACKOFF_MIN_SEC, rem + 5);
+    } else {
+      const idx = Math.min(ATTR_BACKOFF_STEPS_SEC.length - 1, misses - 1);
+      backoffSec = ATTR_BACKOFF_STEPS_SEC[idx];
+    }
+
+    const state = { misses, blockedUntil: ts + backoffSec * 1000 };
+    if (el) failedByElement.set(el, state);
+    failedBySignature.set(sig, state);
+    while (failedBySignature.size > 64) {
+      failedBySignature.delete(failedBySignature.keys().next().value);
+    }
+    // 同步施加短暂全局冷却，防止无其他入口时高频空转
+    cooldownUntil = Math.max(cooldownUntil, ts + Math.min(backoffSec, 15) * 1000);
+  };
+
+  const clearEntryMiss = (entry) => {
+    if (!entry?.el) return;
+    failedByElement.delete(entry.el);
+    failedBySignature.delete(computeEntrySignature(entry.el, entry.strategy || ""));
+  };
+
+  const nextPollDelay = () => {
+    const span = Math.max(0, pollMaxMs - pollMinMs);
+    return Math.round(pollMinMs + Math.min(1, Math.max(0, Number(rng()) || 0)) * span);
+  };
+
+  const jitterSleep = (baseMs) => {
+    const factor = 0.85 + Math.min(1, Math.max(0, Number(rng()) || 0)) * 0.3;
+    return sleepFn(Math.max(20, Math.round(baseMs * factor)), signal);
+  };
+
+  const clearTimers = () => {
+    if (nextTimer !== null && nextTimer !== undefined) {
+      clearTimer(nextTimer);
+      nextTimer = null;
     }
   };
 
+  const scheduleNextTick = (delayMs = nextPollDelay()) => {
+    if (!pollingActive || signal?.aborted || nextTimer !== null) return;
+    nextTimer = setTimer(() => {
+      nextTimer = null;
+      runTick();
+    }, delayMs);
+  };
+
   const sendLotteryComment = async (phrase) => {
-    if (!phrase || signal?.aborted) return false;
-    return await sender.sendChat(phrase, {
+    if (!phrase || signal?.aborted) return { ok: false, reason: "empty" };
+    const opts = {
       record: false,
       source: "lottery",
       allowExpand: false,
       respectDraft: true,
-    });
+    };
+    if (typeof sender?.sendChatDetailed === "function") {
+      const res = await sender.sendChatDetailed(phrase, opts);
+      return { ok: !!res?.ok, reason: res?.reason || null };
+    }
+    const ok = await sender.sendChat(phrase, opts);
+    return { ok: !!ok, reason: ok ? null : "send_failed" };
   };
 
-  const waitForDialog = async (timeout = 3500) => {
-    const end = Date.now() + timeout;
-    while (Date.now() < end) {
+  const waitForDialog = async (timeout = dialogTimeoutMs) => {
+    const end = nowFn() + timeout;
+    while (nowFn() < end) {
       if (signal?.aborted) return null;
-      const d = findParticipationDialog();
+      const d = findParticipationDialog({ doc });
       if (d) {
-        await sleep(350, signal);
+        await jitterSleep(350);
         return signal?.aborted ? null : d;
       }
-      await sleep(200, signal);
+      await jitterSleep(200);
     }
     return null;
   };
 
   const handleResultModal = async () => {
-    const resultDialog = findResultDialog();
+    const resultDialog = findResultDialog({ doc });
     if (!resultDialog) return false;
 
     const textEl =
@@ -584,9 +712,9 @@ export function mountLottery(ctx) {
     // 未中奖时自动点掉【知道了】或关闭按钮；中奖时保留弹窗以免错过领奖/地址填写入口
     if (parsed.status === "lost") {
       const knowBtn = findResultDismissButton(resultDialog);
-      if (knowBtn) dispatchClick(knowBtn);
-      else closeLotteryDialog(resultDialog);
-      await sleep(200, signal);
+      if (knowBtn) dispatchClick(knowBtn, { rng });
+      else closeLotteryDialog(resultDialog, { doc, rng });
+      await jitterSleep(200);
     }
     return true;
   };
@@ -596,79 +724,90 @@ export function mountLottery(ctx) {
     const btnText = actionBtn ? getText(actionBtn) : "";
 
     // 二次付费硬闸门
-    if (isPaidButtonText(btnText)) return false;
+    if (isPaidButtonText(btnText)) return { ok: false, reason: "paid_blocked" };
 
     if (decision.action === "follow_then_join") {
-      if (!actionBtn) return false;
-      dispatchClick(actionBtn);
-      await sleep(700, signal);
-      if (signal?.aborted) return false;
-      const refreshedDialog = findParticipationDialog() || dialog;
-      if (isAlreadyJoinedModal(refreshedDialog)) return true;
+      if (!actionBtn) return { ok: false, reason: "no_button" };
+      dispatchClick(actionBtn, { rng });
+      await jitterSleep(700);
+      if (signal?.aborted) return { ok: false, reason: "aborted" };
+      const refreshedDialog = findParticipationDialog({ doc }) || dialog;
+      if (isAlreadyJoinedModal(refreshedDialog)) return { ok: true, reason: null };
       const nextBtn = findModalActionButton(refreshedDialog);
       const nextText = nextBtn ? getText(nextBtn) : "";
       if (nextBtn && !isPaidButtonText(nextText)) {
-        dispatchClick(nextBtn);
-        await sleep(500, signal);
+        dispatchClick(nextBtn, { rng });
+        await jitterSleep(500);
       }
-      if (signal?.aborted) return false;
-      if (isAlreadyJoinedModal(refreshedDialog)) return true;
+      if (signal?.aborted) return { ok: false, reason: "aborted" };
+      if (isAlreadyJoinedModal(refreshedDialog)) return { ok: true, reason: null };
       if (decision.command) {
         return await sendLotteryComment(decision.command);
       }
-      return false;
+      return { ok: false, reason: "join_unconfirmed" };
     }
 
     // join_comment 或 join_direct：优先点击弹窗内一键评论/参与按钮
     if (actionBtn) {
-      dispatchClick(actionBtn);
-      await sleep(550, signal);
-      if (signal?.aborted) return false;
-      const currentDialog = findParticipationDialog();
+      dispatchClick(actionBtn, { rng });
+      await jitterSleep(550);
+      if (signal?.aborted) return { ok: false, reason: "aborted" };
+      const currentDialog = findParticipationDialog({ doc });
       if (!currentDialog || isAlreadyJoinedModal(currentDialog)) {
-        return true;
+        return { ok: true, reason: null };
       }
     }
 
     // 兜底：若存在明确口令且弹窗按钮未能完成参与，经 ctx.chatSender（record:false + 草稿礼让）发送
     if (decision.action === "join_comment" && decision.command) {
-      const sent = await sendLotteryComment(decision.command);
-      if (!sent || signal?.aborted) return false;
-      await sleep(450, signal);
-      if (signal?.aborted) return false;
-      const currentDialog = findParticipationDialog();
+      const sendRes = await sendLotteryComment(decision.command);
+      if (!sendRes.ok || signal?.aborted) return sendRes;
+      await jitterSleep(450);
+      if (signal?.aborted) return { ok: false, reason: "aborted" };
+      const currentDialog = findParticipationDialog({ doc });
       if (currentDialog && !isAlreadyJoinedModal(currentDialog)) {
         const retryBtn = findModalActionButton(currentDialog);
         if (retryBtn && !isPaidButtonText(getText(retryBtn))) {
-          dispatchClick(retryBtn);
-          await sleep(400, signal);
+          dispatchClick(retryBtn, { rng });
+          await jitterSleep(400);
         }
       }
-      return true;
+      return { ok: true, reason: null };
     }
 
-    return false;
+    return { ok: false, reason: "join_failed" };
   };
 
   const runTick = async () => {
     const s = readSettings();
-    if (signal?.aborted || !s.autoLottery || processing) return;
+    if (signal?.aborted || !s.autoLottery || processing) {
+      if (pollingActive && !signal?.aborted && s.autoLottery) scheduleNextTick();
+      return;
+    }
 
     processing = true;
     try {
       if (await handleResultModal()) return;
-      if (signal?.aborted || Date.now() < cooldownUntil) return;
+      if (signal?.aborted || nowFn() < cooldownUntil) return;
 
-      let dialog = findParticipationDialog();
+      let dialog = findParticipationDialog({ doc });
       let entrySec = null;
 
       if (!dialog) {
-        const entry = findLotteryEntry();
+        const entry = findLotteryEntry({
+          doc,
+          skipEntry: isEntryBackedOff,
+        });
         if (!entry) return;
         entrySec = entry.remainingSeconds;
-        dispatchClick(entry.el);
+        dispatchClick(entry.el, { rng });
         dialog = await waitForDialog();
-        if (!dialog || signal?.aborted) return;
+        if (signal?.aborted) return;
+        if (!dialog) {
+          recordEntryMiss(entry);
+          return;
+        }
+        clearEntryMiss(entry);
       }
 
       const modalSec = getCountdownSec(dialog) ?? entrySec;
@@ -687,18 +826,18 @@ export function mountLottery(ctx) {
 
       const lockRound = (sec) => {
         const waitSec = sec && sec > 0 ? sec + 2 : 45;
-        cooldownUntil = Date.now() + waitSec * 1000;
+        cooldownUntil = nowFn() + waitSec * 1000;
       };
 
       if (decision.action === "already_joined" || decision.action === "skip") {
-        closeLotteryDialog(dialog);
+        closeLotteryDialog(dialog, { doc, rng });
         lockRound(modalSec);
         return;
       }
 
       if (decision.action === "wait_watch") {
-        closeLotteryDialog(dialog);
-        cooldownUntil = Date.now() + (decision.retryDelaySec || 30) * 1000;
+        closeLotteryDialog(dialog, { doc, rng });
+        cooldownUntil = nowFn() + (decision.retryDelaySec || 30) * 1000;
         return;
       }
 
@@ -707,12 +846,19 @@ export function mountLottery(ctx) {
         decision.action === "join_direct" ||
         decision.action === "follow_then_join"
       ) {
-        const ok = await executeJoin(dialog, decision);
+        const joinRes = await executeJoin(dialog, decision);
         if (signal?.aborted) return;
-        const afterDialog = findParticipationDialog();
-        if (afterDialog) closeLotteryDialog(afterDialog);
+        const afterDialog = findParticipationDialog({ doc });
+        if (afterDialog) closeLotteryDialog(afterDialog, { doc, rng });
+
+        if (!joinRes.ok && joinRes.reason === "draft_active") {
+          // 用户正在输入草稿导致发送礼让：10s 后重试，不锁整轮倒计时
+          cooldownUntil = nowFn() + DRAFT_RETRY_SEC * 1000;
+          return;
+        }
+
         lockRound(modalSec);
-        if (ok) {
+        if (joinRes.ok) {
           showToast(
             ctx,
             decision.command
@@ -723,19 +869,23 @@ export function mountLottery(ctx) {
         }
       }
     } catch {
-      // 忽略单次 DOM 异常，等待下一轮轮询
+      // 忽略单次 DOM 异常，等待下一轮抖动轮询
     } finally {
       processing = false;
+      if (pollingActive && !signal?.aborted && readSettings().autoLottery) {
+        scheduleNextTick();
+      }
     }
   };
 
   const startPolling = () => {
-    if (signal?.aborted || pollTimer !== null) return;
-    pollTimer = ctx?.setInterval ? ctx.setInterval(runTick, POLL_MS) : setInterval(runTick, POLL_MS);
-    kickTimer = ctx?.setTimeout ? ctx.setTimeout(runTick, 3500) : setTimeout(runTick, 3500);
+    if (signal?.aborted || pollingActive) return;
+    pollingActive = true;
+    scheduleNextTick(nextPollDelay());
   };
 
   const stopPolling = () => {
+    pollingActive = false;
     clearTimers();
     cooldownUntil = 0;
   };
@@ -762,6 +912,14 @@ export function mountLottery(ctx) {
   ctx?.onCleanup?.(() => {
     stopPolling();
   });
+
+  if (ctx?._exposeTestApi) {
+    ctx._exposeTestApi({
+      runTick,
+      getCooldownUntil: () => cooldownUntil,
+      isEntryBackedOff,
+    });
+  }
 
   return stopPolling;
 }

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { register as registerLoader } from "node:module";
 import {
   COMBO_FONT_HARD_CAP,
   COMBO_MAX_FONT_MIN,
@@ -413,7 +414,7 @@ test("模块注册与无头挂载集成：DanmakuCombo 原地 ×N 消耗与 Danm
     style: { fontSize: 24 },
   });
 
-  // 3. 重复 "６６６！！" 被 consume，原地挂出 .dyex-combo-badge 并放大字号（<= 38px）
+  // 3. 重复 "６６６！！" 被 consume，原地挂出 .dyex-combo-badge 并通过 GPU transform: scale() 放大内层 bodyEl（绝不改 fontSize 触发回流）
   const pre2 = bridge.runPreprocessors({ text: "６６６！！", isGift: false });
   assert.equal(pre2.drop, true);
   assert.equal(pre2.action, "consume");
@@ -421,8 +422,15 @@ test("模块注册与无头挂载集成：DanmakuCombo 原地 ×N 消耗与 Danm
   assert.equal(bodyEl.children[0].className, "dyex-combo-badge");
   assert.equal(bodyEl.children[0].textContent, "×2");
   assert.equal(dmEl.dataset.dyexComboCount, "2");
-  const scaledPx = parseInt(dmEl.style.fontSize, 10);
+  assert.equal(dmEl.style.fontSize, "24px", "外层 .dyex-dm-item fontSize 不应被动画改写");
+  const scaledPx = Number(dmEl.dataset.dyexComboFontSize);
   assert.ok(scaledPx > 24 && scaledPx <= 38, `expected 24 < ${scaledPx} <= 38`);
+  const scaleRatio = Number(dmEl.dataset.dyexComboScale);
+  assert.ok(scaleRatio > 1 && scaleRatio <= 38 / 24 + 0.001);
+  assert.equal(bodyEl.style.transform, `scale(${scaleRatio})`);
+  assert.equal(bodyEl.style.transformOrigin, "left center");
+  assert.doesNotMatch(appliedStyles.get(COMBO_STYLE_ID), /transition:\s*font-size/);
+  assert.match(appliedStyles.get(COMBO_STYLE_ID), /transition:\s*transform/);
 
   // 4. 动画 finish 后自动清理，下一条 "666" 重新放行
   fakeAnim.playState = "finished";
@@ -437,4 +445,398 @@ test("模块注册与无头挂载集成：DanmakuCombo 原地 ×N 消耗与 Danm
   assert.equal(appliedStyles.has(COMBO_STYLE_ID), false);
   assert.equal(appliedStyles.has(DANMAKU_STYLE_ID), false);
   assert.deepEqual(bridge.getStyleOverrides({ fontSize: 20 }), { fontSize: 20 });
+});
+
+test("DanmakuCombo: 关闭时不启动 5s 定时清扫，且 isTargetAlive 纯数学判定零 getBoundingClientRect", () => {
+  const store = createStorage({ backend: createMemoryBackend() });
+  const bridge = createDanmakuBridge();
+  const activeIntervals = new Map();
+  let nextTimerId = 1;
+
+  const dispose = mountDanmakuCombo({
+    storage: store,
+    danmakuBridge: bridge,
+    doc: { head: {}, createElement: () => ({ nodeType: 1, isConnected: true, style: {}, dataset: {}, className: "", children: [], append() {} }) },
+    styles: { applyStyle() {}, removeStyle() {} },
+    setInterval: (fn, ms) => {
+      const id = nextTimerId++;
+      activeIntervals.set(id, { fn, ms });
+      return id;
+    },
+    clearInterval: (id) => {
+      activeIntervals.delete(id);
+    },
+  });
+
+  // 默认 dmComboEnabled = false：0 个定时器运行
+  assert.equal(activeIntervals.size, 0);
+
+  // 开启后启动 1 个 5000ms 清扫定时器
+  store.setSetting("dmComboEnabled", true);
+  assert.equal(activeIntervals.size, 1);
+
+  // 验证纯数学越界判定不调用 getBoundingClientRect
+  const dmEl = {
+    nodeType: 1,
+    isConnected: true,
+    style: { fontSize: "20px" },
+    dataset: {},
+    classList: { add() {} },
+    getBoundingClientRect() {
+      throw new Error("isTargetAlive must NOT call getBoundingClientRect()");
+    },
+  };
+  const bodyEl = {
+    nodeType: 1,
+    isConnected: true,
+    style: {},
+    dataset: {},
+    append() {},
+  };
+  const anim = {
+    playState: "running",
+    currentTime: 9900,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  const pre1 = bridge.runPreprocessors({ text: "666", isGift: false });
+  assert.equal(pre1.drop, false);
+  bridge.runPostRender(dmEl, pre1.item, {
+    anim,
+    bodyEl,
+    style: { fontSize: 20 },
+    cw: 1000,
+    width: 100,
+    duration: 10000,
+  });
+  // progress = 0.99 -> currentLeft = 1000 - 1100*0.99 = -89 -> currentRight = 11 <= 16 -> 已过期不合并
+  const preExpired = bridge.runPreprocessors({ text: "666", isGift: false });
+  assert.equal(preExpired.drop, false);
+
+  // 关闭 dmComboEnabled 后立即停掉 5s 清扫定时器
+  store.setSetting("dmComboEnabled", false);
+  assert.equal(activeIntervals.size, 0);
+
+  dispose();
+});
+
+let cssStubRegistered = false;
+function ensureCssStubLoader() {
+  if (cssStubRegistered) return;
+  cssStubRegistered = true;
+  const hook = `
+    export async function load(url, context, nextLoad) {
+      if (url.endsWith(".css")) {
+        return { format: "module", source: "export default '';", shortCircuit: true };
+      }
+      return nextLoad(url, context);
+    }
+  `;
+  registerLoader(`data:text/javascript,${encodeURIComponent(hook)}`);
+}
+
+function createFakeLayerDom() {
+  function makeNode(tag = "span") {
+    const classes = new Set();
+    const children = [];
+    const attrs = new Map();
+    const listeners = new Map();
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      id: "",
+      isConnected: false,
+      dataset: {},
+      style: {},
+      textContent: "",
+      offsetWidth: 120,
+      clientWidth: 1000,
+      clientHeight: 600,
+      childNodes: children,
+      children,
+      parentNode: null,
+      parentElement: null,
+      ownerDocument: null,
+      get childElementCount() {
+        return children.filter((c) => c && c.nodeType === 1).length;
+      },
+      get firstElementChild() {
+        return children.find((c) => c && c.nodeType === 1) || null;
+      },
+      get className() {
+        return Array.from(classes).join(" ");
+      },
+      set className(v) {
+        classes.clear();
+        for (const cls of String(v || "").split(/\s+/)) {
+          if (cls) classes.add(cls);
+        }
+      },
+      classList: {
+        add: (...cs) => cs.forEach((c) => c && classes.add(c)),
+        remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+        contains: (c) => classes.has(c),
+      },
+      matches: () => false,
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+      hasAttribute: (k) => attrs.has(k),
+      removeAttribute: (k) => attrs.delete(k),
+      append: (...nodes) => {
+        for (const n of nodes) {
+          if (!n) continue;
+          if (n.nodeType === 11) {
+            for (const c of n.childNodes.splice(0)) {
+              c.parentNode = el;
+              c.parentElement = el;
+              c.isConnected = el.isConnected;
+              children.push(c);
+              syncConnected(c, el.isConnected);
+            }
+          } else {
+            n.parentNode = el;
+            n.parentElement = el;
+            n.isConnected = el.isConnected;
+            children.push(n);
+            syncConnected(n, el.isConnected);
+          }
+        }
+      },
+      remove: () => {
+        if (!el.parentNode) return;
+        const arr = el.parentNode.children;
+        const idx = arr.indexOf(el);
+        if (idx >= 0) arr.splice(idx, 1);
+        el.parentNode = null;
+        el.parentElement = null;
+        syncConnected(el, false);
+      },
+      replaceChildren: () => {
+        for (const c of children.splice(0)) {
+          c.parentNode = null;
+          c.parentElement = null;
+          syncConnected(c, false);
+        }
+      },
+      querySelector: (sel) => {
+        if (sel.startsWith(".")) {
+          const target = sel.slice(1);
+          return children.find((c) => c.nodeType === 1 && c.classList.contains(target)) || null;
+        }
+        return null;
+      },
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      removeEventListener: (ev, fn) => {
+        const arr = listeners.get(ev);
+        if (!arr) return;
+        const idx = arr.indexOf(fn);
+        if (idx >= 0) arr.splice(idx, 1);
+      },
+      animate: () => {
+        const animListeners = new Map();
+        const anim = {
+          playState: "running",
+          currentTime: 0,
+          onfinish: null,
+          cancel() {
+            anim.playState = "idle";
+            for (const fn of animListeners.get("cancel") || []) fn();
+          },
+          play() {
+            anim.playState = "running";
+          },
+          pause() {
+            anim.playState = "paused";
+          },
+          addEventListener(ev, fn) {
+            if (!animListeners.has(ev)) animListeners.set(ev, []);
+            animListeners.get(ev).push(fn);
+          },
+          removeEventListener() {},
+        };
+        return anim;
+      },
+    };
+    return el;
+  }
+
+  function syncConnected(node, connected) {
+    node.isConnected = connected;
+    if (Array.isArray(node.children)) {
+      for (const c of node.children) syncConnected(c, connected);
+    }
+  }
+
+  const head = makeNode("head");
+  head.isConnected = true;
+  const host = makeNode("div");
+  host.id = "DanmakuLayout";
+  host.isConnected = true;
+
+  const doc = {
+    hidden: false,
+    head,
+    getElementById(id) {
+      if (id === "DanmakuLayout") return host;
+      if (id === "dyex-dm-layer") {
+        return host.children.find((c) => c.id === "dyex-dm-layer") || null;
+      }
+      return null;
+    },
+    querySelector: () => null,
+    createElement(tag) {
+      const n = makeNode(tag);
+      n.ownerDocument = doc;
+      return n;
+    },
+    createTextNode(text) {
+      return { nodeType: 3, nodeValue: String(text), isConnected: false, children: [] };
+    },
+    createDocumentFragment() {
+      const fragNodes = [];
+      return {
+        nodeType: 11,
+        childNodes: fragNodes,
+        append: (...nodes) => fragNodes.push(...nodes),
+      };
+    },
+  };
+  head.ownerDocument = doc;
+  host.ownerDocument = doc;
+  return { doc, host };
+}
+
+test("Issue #26 Bug 1 (V-10): Layer.js + DanmakuCombo 同帧 5×/10× 突发合并、混合连发与丢弃清理", async () => {
+  ensureCssStubLoader();
+  const { mountDanmakuLayer } = await import("../src/packages/Danmaku/Layer.js");
+
+  const { doc } = createFakeLayerDom();
+  const store = createStorage({ backend: createMemoryBackend() });
+  store.setSetting("danmakuTakeover", true);
+  store.setSetting("dmComboEnabled", true);
+  store.setSetting("dmComboMaxScaleFont", 40);
+  store.setSetting("dmComboNormalize", true);
+  store.setSetting("dmFontSize", 22);
+
+  const bridge = createDanmakuBridge();
+  const rafQueue = [];
+  let api = null;
+
+  const disposeCombo = mountDanmakuCombo({
+    doc,
+    storage: store,
+    danmakuBridge: bridge,
+    styles: { applyStyle() {}, removeStyle() {} },
+    setInterval: () => 1,
+    clearInterval: () => {},
+  });
+
+  const disposeLayer = mountDanmakuLayer({
+    doc,
+    storage: store,
+    danmakuBridge: bridge,
+    styles: { applyStyle() {}, removeStyle() {} },
+    earlyHooks: { isRealDocumentFocused: () => true },
+    eventBus: { on: () => () => {}, emit() {}, listenerCount: () => 0 },
+    chatSender: { sendChat: async () => true },
+    ResizeObserverCtor: null,
+    requestAnimationFrame: (cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    },
+    cancelAnimationFrame: () => {},
+    setInterval: () => 2,
+    clearInterval: () => {},
+    _exposeTestApi: (exposed) => {
+      api = exposed;
+    },
+  });
+
+  const makeItem = (text, id) => ({
+    id: String(id),
+    text,
+    parts: [{ type: "text", text }],
+    color: "#fff",
+    isSelf: false,
+    isGift: false,
+    allowPlus1: false,
+  });
+
+  // 1. 同帧突发 5× "同帧连发测试" + 10× "冲鸭冲鸭"
+  for (let i = 0; i < 5; i++) api.renderItem(makeItem("同帧连发测试", `a-${i}`));
+  for (let i = 0; i < 10; i++) api.renderItem(makeItem("冲鸭冲鸭", `b-${i}`));
+
+  // flush 前尚未上屏
+  const layer = doc.getElementById("dyex-dm-layer");
+  assert.equal(layer.children.length, 0);
+
+  api.flushBatch();
+  assert.equal(layer.children.length, 2, "同帧 5× 与 10× 突发应各合并为 1 条弹幕");
+
+  const el5 = layer.children.find((el) => el.dataset.dyexDmText === "同帧连发测试");
+  const el10 = layer.children.find((el) => el.dataset.dyexDmText === "冲鸭冲鸭");
+  assert.equal(el5.dataset.dyexComboCount, "5");
+  assert.equal(el5.querySelector(".dyex-dm-text").querySelector(".dyex-combo-badge").textContent, "×5");
+  assert.equal(el5.querySelector(".dyex-dm-text").querySelector(".dyex-combo-badge").dataset.heat, "2");
+  assert.ok(Number(el5.dataset.dyexComboScale) > 1);
+  assert.equal(el5.querySelector(".dyex-dm-text").style.transform, `scale(${el5.dataset.dyexComboScale})`);
+  assert.equal(el5.style.fontSize, "22px", "外层 fontSize 保持不变");
+
+  assert.equal(el10.dataset.dyexComboCount, "10");
+  assert.equal(el10.querySelector(".dyex-dm-text").querySelector(".dyex-combo-badge").textContent, "×10");
+  assert.ok(Number(el10.dataset.dyexComboScale) > Number(el5.dataset.dyexComboScale));
+
+  // 2. 同帧模糊变体合并，下一帧再连发 2 次原地叠加为 ×5
+  api.renderItem(makeItem("666", "c-0"));
+  api.renderItem(makeItem("６６６！", "c-1"));
+  api.renderItem(makeItem("666!!", "c-2"));
+  api.flushBatch();
+  const el666 = layer.children.find((el) => el.dataset.dyexDmText === "666");
+  assert.equal(el666.dataset.dyexComboCount, "3");
+  assert.equal(layer.children.length, 3);
+
+  api.renderItem(makeItem("666", "c-3"));
+  api.renderItem(makeItem("666!!", "c-4"));
+  api.flushBatch();
+  assert.equal(el666.dataset.dyexComboCount, "5");
+  assert.equal(el666.querySelector(".dyex-dm-text").querySelector(".dyex-combo-badge").textContent, "×5");
+  assert.equal(layer.children.length, 3);
+
+  // 3. 后置预处理器 (priority > 20) 丢弃首条时，pending token 必须立即释放，不吞后续弹幕
+  let dropOnce = true;
+  const unsubDropper = bridge.registerPreprocessor(
+    (item) => {
+      if (dropOnce && item.text === "会被丢弃") {
+        dropOnce = false;
+        return { action: "drop" };
+      }
+      return item;
+    },
+    { id: "test-dropper", priority: 50 }
+  );
+  api.renderItem(makeItem("会被丢弃", "d-0"));
+  api.renderItem(makeItem("会被丢弃", "d-1"));
+  api.flushBatch();
+  const elDropRecovered = layer.children.find((el) => el.dataset.dyexDmText === "会被丢弃");
+  assert.ok(elDropRecovered, "首条被后置预处理器丢弃后，次条应正常上屏");
+  assert.equal(elDropRecovered.dataset.dyexComboCount, undefined, "未累积已丢弃首条的计数");
+  unsubDropper();
+
+  // 4. 切换关闭 dmComboEnabled 立即清空 pending，重新开启后不串帧
+  api.renderItem(makeItem("切换测试", "e-0"));
+  api.renderItem(makeItem("切换测试", "e-1"));
+  store.setSetting("dmComboEnabled", false);
+  store.setSetting("dmComboEnabled", true);
+  api.flushBatch();
+  const elToggled = layer.children.find((el) => el.dataset.dyexDmText === "切换测试");
+  assert.ok(elToggled);
+  assert.equal(elToggled.dataset.dyexComboCount, undefined);
+
+  // 5. 卸载清理
+  disposeLayer();
+  disposeCombo();
 });

@@ -631,3 +631,401 @@ test("ChatSendPro: 缺陷 #3 回归 — ByteDance EditorKit 规避破坏性合�
   rollbackUnsyncedEditorMutation(dirtyAceEditor, { activeElement: null });
   assert.equal(leafNode.textContent, "");
 });
+
+test("DanmakuTail: 外侧首尾空格幂等不双尾、skipTail 防二次挂钩、发送失败不锁死原生 Enter", async () => {
+  // 1. 外侧空格（prefix 前导空格 / suffix 尾部空格）经 trim 后仍严格幂等，同时保留内侧分隔空格
+  const edgeSpaceCfg = {
+    tailEnabled: true,
+    tailPrefix: "  【铁粉】 ",
+    tailSuffix: " ～  ",
+  };
+  const once = applyDanmakuTail("主播666", edgeSpaceCfg, { source: "manual" });
+  assert.equal(once, "【铁粉】 主播666 ～");
+  assert.equal(applyDanmakuTail(once.trim(), edgeSpaceCfg, { source: "manual" }), once);
+
+  // 2. 拦截器 + chatSender 联调：传入 meta: { skipTail: true }，外侧空格不双尾
+  const delivered = [];
+  const sender = createChatSender({ doc: null });
+  sender.registerSenderTier(10, "mock", async (text) => {
+    delivered.push(text);
+    return true;
+  });
+  const ac = new AbortController();
+  const cleanups = [];
+  const fakeEditor = {
+    nodeType: 1,
+    innerText: "大家好",
+    matches: () => true,
+    closest: () => fakeEditor,
+  };
+  const fakeDoc = {
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  mountDanmakuTail({
+    doc: fakeDoc,
+    signal: ac.signal,
+    chatSender: sender,
+    getSettings: () => edgeSpaceCfg,
+    onCleanup: (fn) => cleanups.push(fn),
+  });
+  const interceptor = createManualTailInterceptor({
+    doc: fakeDoc,
+    signal: ac.signal,
+    chatSender: sender,
+    getSettings: () => edgeSpaceCfg,
+  });
+  let prevented = false;
+  interceptor.onKeyDown({
+    key: "Enter",
+    isComposing: false,
+    keyCode: 13,
+    target: fakeEditor,
+    preventDefault() {
+      prevented = true;
+    },
+    stopPropagation() {},
+    stopImmediatePropagation() {},
+  });
+  assert.equal(prevented, true);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(delivered, ["【铁粉】 大家好 ～"]);
+  ac.abort();
+  cleanups.forEach((fn) => fn());
+
+  // 3. 无已注册发送 Tier 时直接放行原生 Enter（不 preventDefault）
+  const emptySender = createChatSender({ doc: null });
+  const passThroughInterceptor = createManualTailInterceptor({
+    doc: null,
+    chatSender: emptySender,
+    getSettings: () => edgeSpaceCfg,
+  });
+  let emptyPrevented = false;
+  passThroughInterceptor.onKeyDown({
+    key: "Enter",
+    isComposing: false,
+    keyCode: 13,
+    target: fakeEditor,
+    preventDefault() {
+      emptyPrevented = true;
+    },
+  });
+  assert.equal(emptyPrevented, false);
+
+  // 4. 发送失败时提示「小尾巴发送失败，再按回车将原样发送」，第二次 Enter 放行原生发送
+  const errors = [];
+  let failSend = true;
+  const flakySender = createChatSender({ doc: null });
+  flakySender.registerSenderTier(10, "flaky", async () => !failSend);
+  const retryInterceptor = createManualTailInterceptor({
+    doc: null,
+    chatSender: flakySender,
+    getSettings: () => edgeSpaceCfg,
+    onError: (m) => errors.push(m),
+  });
+  let firstPrevented = false;
+  retryInterceptor.onKeyDown({
+    key: "Enter",
+    isComposing: false,
+    keyCode: 13,
+    target: fakeEditor,
+    preventDefault() {
+      firstPrevented = true;
+    },
+    stopPropagation() {},
+    stopImmediatePropagation() {},
+  });
+  assert.equal(firstPrevented, true);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(errors, ["小尾巴发送失败，再按回车将原样发送"]);
+
+  // 用户再按回车（同一正文）：一次性放行原生 Enter，不锁死聊天
+  let secondPrevented = false;
+  retryInterceptor.onKeyDown({
+    key: "Enter",
+    isComposing: false,
+    keyCode: 13,
+    target: fakeEditor,
+    preventDefault() {
+      secondPrevented = true;
+    },
+  });
+  assert.equal(secondPrevented, false);
+});
+
+test("ChatSendPro Tier 1: 严禁收集/盲调 onChange、严格限制 <= 4 跳 Fiber，且未解锁按钮时自动回滚 DOM", async () => {
+  let onChangeCalls = 0;
+  let farSetTextCalls = 0;
+  let dirtyText = "";
+
+  // 构造 6 跳 Fiber 链：hop 0..3 仅含 onChange，hop 5 含 setText（超过 4 跳上限应忽略）
+  const hop5 = { memoizedProps: { setText() { farSetTextCalls += 1; } }, return: null };
+  const hop4 = { memoizedProps: { onChange() { onChangeCalls += 1; } }, return: hop5 };
+  const hop3 = { memoizedProps: { onChange() { onChangeCalls += 1; } }, return: hop4 };
+  const hop2 = { memoizedProps: { onChange() { onChangeCalls += 1; } }, return: hop3 };
+  const hop1 = { memoizedProps: { onChange() { onChangeCalls += 1; } }, return: hop2 };
+  const hop0 = { memoizedProps: { onChange() { onChangeCalls += 1; } }, return: hop1 };
+
+  const disabledBtn = {
+    isConnected: true,
+    classList: { contains: (c) => c === "disable" },
+    dispatchEvent() {
+      throw new Error("disabled button must not be clicked");
+    },
+  };
+  const editorWithOnChangeOnly = {
+    nodeType: 1,
+    isConnected: true,
+    get innerText() {
+      return dirtyText;
+    },
+    set textContent(v) {
+      dirtyText = String(v ?? "");
+    },
+    get textContent() {
+      return dirtyText;
+    },
+    getClientRects: () => [{}],
+    matches: () => false,
+    contains: () => false,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    focus() {},
+    __reactProps$onlyOnChange: {
+      onChange() {
+        onChangeCalls += 1;
+      },
+    },
+    __reactFiber$chain: hop0,
+  };
+  const doc1 = {
+    activeElement: null,
+    querySelector(sel) {
+      if (sel.includes("send-btn")) return disabledBtn;
+      if (sel.includes("contenteditable") || sel.includes("editor-kit")) return editorWithOnChangeOnly;
+      return null;
+    },
+  };
+
+  assert.equal(await sendViaReactFiber("安全测试", { doc: doc1, frameWaitMs: 5 }), false);
+  assert.equal(onChangeCalls, 0, "Tier 1 绝不可调用任何 onChange");
+  assert.equal(farSetTextCalls, 0, "Tier 1 绝不可越过 4 跳 Fiber 边界");
+
+  // 若 hop 1 的 setText 写入文本但发送按钮仍禁用，必须回滚未同步 DOM 再返回 false
+  const editorDirty = {
+    nodeType: 1,
+    isConnected: true,
+    get innerText() {
+      return dirtyText;
+    },
+    set textContent(v) {
+      dirtyText = String(v ?? "");
+    },
+    get textContent() {
+      return dirtyText;
+    },
+    getClientRects: () => [{}],
+    matches: () => false,
+    contains: () => false,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    focus() {},
+    __reactFiber$chain: {
+      memoizedProps: {},
+      return: {
+        memoizedProps: {
+          setText(v) {
+            dirtyText = v;
+          },
+        },
+        return: null,
+      },
+    },
+  };
+  const doc2 = {
+    activeElement: null,
+    querySelector(sel) {
+      if (sel.includes("send-btn")) return disabledBtn;
+      if (sel.includes("contenteditable") || sel.includes("editor-kit")) return editorDirty;
+      return null;
+    },
+  };
+  assert.equal(await sendViaReactFiber("未解锁文案", { doc: doc2, frameWaitMs: 5 }), false);
+  assert.equal(dirtyText, "", "Tier 1 未解锁发送按钮时必须回滚 DOM 残留");
+});
+
+test("R-05c 回归: truncateUtf16Safe 按字形簇截断，绝不劈开 ZWJ / 肤色修饰符 / 国旗复合 emoji", () => {
+  // 1. ZWJ 家庭 emoji (11 UTF-16 units)
+  const zwjOut = applyDanmakuTail(
+    "B".repeat(42) + "👨‍👩‍👧‍👦" + "C".repeat(5),
+    { tailEnabled: true, tailPrefix: "", tailSuffix: "🎵" },
+    { source: "manual" }
+  );
+  assert.equal(zwjOut, "B".repeat(42) + "🎵");
+  assert.ok(zwjOut.length <= DANMAKU_MAX_CHARS);
+  assert.equal(hasLoneSurrogate(zwjOut), false);
+  assert.doesNotThrow(() => encodeURIComponent(zwjOut));
+  assert.equal(applyDanmakuTail(zwjOut, { tailEnabled: true, tailPrefix: "", tailSuffix: "🎵" }), zwjOut);
+
+  // 2. 肤色修饰符 emoji 👍🏽 (4 UTF-16 units)
+  const skinOut = applyDanmakuTail(
+    "D".repeat(43) + "👍🏽" + "E".repeat(5),
+    { tailEnabled: true, tailPrefix: "👍🏽", tailSuffix: "" },
+    { source: "manual" }
+  );
+  assert.equal(skinOut, "👍🏽" + "D".repeat(43));
+  assert.ok(skinOut.length <= DANMAKU_MAX_CHARS);
+  assert.equal(hasLoneSurrogate(skinOut), false);
+
+  // 3. 国旗 emoji 🇨🇳 (4 UTF-16 units)
+  const flagOut = applyDanmakuTail(
+    "F".repeat(44) + "🇨🇳" + "G".repeat(5),
+    { tailEnabled: true, tailPrefix: "", tailSuffix: "🇨🇳" },
+    { source: "manual" }
+  );
+  assert.equal(flagOut, "F".repeat(44) + "🇨🇳");
+  assert.ok(flagOut.length <= DANMAKU_MAX_CHARS);
+  assert.equal(hasLoneSurrogate(flagOut), false);
+
+  // 4. 前缀 / 后缀 15 UTF-16 码元截断同样不劈开复合字形簇
+  assert.equal(normalizeTailPart("👨‍👩‍👧‍👦".repeat(3)), "👨‍👩‍👧‍👦");
+  assert.equal(normalizeTailPart("👍🏽".repeat(5)), "👍🏽👍🏽👍🏽");
+  assert.equal(normalizeTailPart("🇨🇳".repeat(5)), "🇨🇳🇨🇳🇨🇳");
+});
+
+test("V-05 回归: DanmakuTail 发送失败时安全恢复原稿 rawText（不覆盖用户新草稿），第二次 Enter 原样放行", async () => {
+  const settings = { tailEnabled: true, tailPrefix: "★", tailSuffix: "～" };
+
+  function makeEditorDoc(initialText) {
+    let text = initialText;
+    const doc = {
+      activeElement: null,
+      execCommand(cmd, _ui, val) {
+        if (cmd === "selectAll") return true;
+        if (cmd === "delete") {
+          text = "";
+          return true;
+        }
+        if (cmd === "insertText") {
+          text = String(val ?? "");
+          return true;
+        }
+        return false;
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    const editor = {
+      nodeType: 1,
+      isConnected: true,
+      ownerDocument: doc,
+      get innerText() {
+        return text;
+      },
+      get textContent() {
+        return text;
+      },
+      set textContent(v) {
+        text = String(v ?? "");
+      },
+      getClientRects: () => [{}],
+      getAttribute: (k) => (k === "contenteditable" ? "true" : null),
+      matches: (s) => s.includes("contenteditable"),
+      closest: () => editor,
+      contains: () => false,
+      querySelector: () => null,
+      focus() {
+        doc.activeElement = editor;
+      },
+      dispatchEvent: () => true,
+    };
+    return { doc, editor, getText: () => text, setText: (v) => { text = v; } };
+  }
+
+  // Case 1: Tier 3 失败后输入框残留 tailedText -> 必须恢复 rawText，且第二次 Enter 原样放行
+  const env1 = makeEditorDoc("强制失败测试");
+  const errors1 = [];
+  const sender1 = createChatSender({ doc: env1.doc });
+  sender1.registerSenderTier(10, "leaves-tailed", async (tailed) => {
+    env1.setText(tailed);
+    return false;
+  });
+  const ic1 = createManualTailInterceptor({
+    doc: env1.doc,
+    chatSender: sender1,
+    getSettings: () => settings,
+    onError: (m) => errors1.push(m),
+  });
+  let p1 = false;
+  ic1.onKeyDown({
+    key: "Enter",
+    isComposing: false,
+    keyCode: 13,
+    target: env1.editor,
+    preventDefault: () => { p1 = true; },
+    stopPropagation() {},
+    stopImmediatePropagation() {},
+  });
+  assert.equal(p1, true);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(env1.getText(), "强制失败测试", "发送失败后输入框应恢复未加小尾巴的原稿");
+  assert.deepEqual(errors1, ["小尾巴发送失败，再按回车将原样发送"]);
+
+  let p2 = false;
+  ic1.onKeyDown({
+    key: "Enter",
+    isComposing: false,
+    keyCode: 13,
+    target: env1.editor,
+    preventDefault: () => { p2 = true; },
+  });
+  assert.equal(p2, false, "恢复原稿后第二次 Enter 必须一次性放行原生发送");
+
+  // Case 2: Tier 1/2 回滚清空输入框（""）-> 同样恢复 rawText
+  const env2 = makeEditorDoc("清空回滚测试");
+  const sender2 = createChatSender({ doc: env2.doc });
+  sender2.registerSenderTier(10, "clears-editor", async () => {
+    env2.setText("");
+    return false;
+  });
+  const ic2 = createManualTailInterceptor({
+    doc: env2.doc,
+    chatSender: sender2,
+    getSettings: () => settings,
+  });
+  ic2.onKeyDown({
+    key: "Enter",
+    isComposing: false,
+    keyCode: 13,
+    target: env2.editor,
+    preventDefault() {},
+    stopPropagation() {},
+    stopImmediatePropagation() {},
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(env2.getText(), "清空回滚测试");
+
+  // Case 3: 等待发送期间用户已改写为新草稿 -> 绝不覆盖用户新输入
+  const env3 = makeEditorDoc("旧文案");
+  const sender3 = createChatSender({ doc: env3.doc });
+  sender3.registerSenderTier(10, "user-edits-during-send", async () => {
+    env3.setText("用户刚打的新草稿");
+    return false;
+  });
+  const ic3 = createManualTailInterceptor({
+    doc: env3.doc,
+    chatSender: sender3,
+    getSettings: () => settings,
+  });
+  ic3.onKeyDown({
+    key: "Enter",
+    isComposing: false,
+    keyCode: 13,
+    target: env3.editor,
+    preventDefault() {},
+    stopPropagation() {},
+    stopImmediatePropagation() {},
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(env3.getText(), "用户刚打的新草稿");
+});

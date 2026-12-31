@@ -17,9 +17,12 @@ import {
   getNextPlaybackRate,
   formatPlaybackRate,
   applyPlaybackRateSafely,
+  getPlaybackCapabilities,
+  formatMediaStreamRecallUnsupportedMsg,
   clampRecallStep,
   extractBufferRange,
   computeRecallSeek,
+  applyRecallSeekSafely,
   clampGain,
   clampGainPercent,
   percentToGain,
@@ -32,6 +35,7 @@ import {
   isAudioBoostActive,
   shouldDegradeMediaSurface,
   detectPotentialCorsRestriction,
+  classifyAudioSourceStrategy,
   createVideoAudioBindRegistry,
 } from "../src/lib/audioGain.js";
 import { createRegistry, defineModule } from "../src/core/registry.js";
@@ -812,4 +816,414 @@ test("2026 WebCodecs MediaStream: playbackRate readback rejection guard, recall 
   const mseRecall = performRecall(mseCtx, -1);
   assert.equal(mseRecall.ok, true);
   assert.equal(liveMseVideo.currentTime, 12);
+});
+
+test("PlaybackControl 能力探测、动态步进文案、seekable/currentTime 回读、面板控件禁用与工具栏 disabled 联动", () => {
+  // 1. formatMediaStreamRecallUnsupportedMsg 与 computeRecallSeek 步进插值 + seekable 校验
+  assert.equal(
+    formatMediaStreamRecallUnsupportedMsg(5),
+    "WebCodecs 实时流无本地回看缓冲，不支持 ±5s 回退"
+  );
+  const customStepRes = computeRecallSeek({
+    currentTime: 20,
+    deltaSec: -5,
+    buffered: makeTimeRanges([]),
+    hasSrcObject: true,
+    streamMode: "mediastream",
+  });
+  assert.equal(customStepRes.ok, false);
+  assert.equal(customStepRes.message, "WebCodecs 实时流无本地回看缓冲，不支持 ±5s 回退");
+
+  const emptySeekableRes = computeRecallSeek({
+    currentTime: 15,
+    deltaSec: -3,
+    buffered: makeTimeRanges([[0, 20]]),
+    seekable: makeTimeRanges([]),
+  });
+  assert.equal(emptySeekableRes.ok, false);
+  assert.equal(emptySeekableRes.reason, "not_seekable");
+
+  // applyRecallSeekSafely 拦截静默忽略 currentTime 写入
+  const frozenVideo = {
+    get currentTime() {
+      return 15;
+    },
+    set currentTime(_) {},
+    seekable: makeTimeRanges([[0, 20]]),
+  };
+  assert.equal(applyRecallSeekSafely(frozenVideo, 12).rejected, true);
+  assert.equal(applyRecallSeekSafely(frozenVideo, 12).reason, "seek_rejected");
+
+  const seekableVideo = { currentTime: 15, seekable: makeTimeRanges([[0, 20]]) };
+  const okSeek = applyRecallSeekSafely(seekableVideo, 12);
+  assert.equal(okSeek.applied, true);
+  assert.equal(okSeek.actualDelta, -3);
+
+  // 2. getPlaybackCapabilities 分类 MSE / MediaStream / WASM / lockedVideos
+  const locked = new WeakSet();
+  const mseV = { src: "blob:https://live.douyin.com/1", readyState: 4, buffered: makeTimeRanges([[0, 10]]) };
+  const msV = { srcObject: { id: "ms" }, readyState: 4 };
+  assert.deepEqual(getPlaybackCapabilities({ mode: "video", streamMode: "mse", video: mseV }, mseV), {
+    streamMode: "mse",
+    canChangeSpeed: true,
+    canSeek: true,
+    reason: null,
+  });
+  assert.deepEqual(getPlaybackCapabilities({ mode: "video", streamMode: "mediastream", video: msV }, msV), {
+    streamMode: "mediastream",
+    canChangeSpeed: false,
+    canSeek: false,
+    reason: "mediastream",
+  });
+  assert.deepEqual(getPlaybackCapabilities({ mode: "canvas", streamMode: "wasm-canvas" }), {
+    streamMode: "wasm-canvas",
+    canChangeSpeed: false,
+    canSeek: false,
+    reason: "wasm-canvas",
+  });
+  locked.add(mseV);
+  assert.equal(getPlaybackCapabilities({ mode: "video", video: mseV }, mseV, null, locked).canChangeSpeed, false);
+  assert.equal(getPlaybackCapabilities({ mode: "video", video: mseV }, mseV, null, locked).reason, "speed_locked");
+
+  // 3. PlaybackControl 面板在 MediaStream 下禁用倍速芯片、回看滑块与按钮，并禁用 4 个工具栏项且重置 1.0x 不弹虚假 OSD
+  const registry = createRegistry([playbackControlModule]);
+  const store = createStorage({ backend: createMemoryBackend(), schema: registry.getSettingsSchema() });
+  const bus = createEventBus();
+  const toasts = [];
+  const msVideo = {
+    nodeType: 1,
+    videoWidth: 1920,
+    videoHeight: 1080,
+    srcObject: { id: "ms-cap" },
+    buffered: makeTimeRanges([]),
+    currentTime: 10,
+    playbackRate: 1.0,
+    readyState: 4,
+    dataset: {},
+    matches: () => false,
+  };
+  const msPlayer = createPlayerController({
+    doc: {
+      querySelector(sel) {
+        if (sel === ".douyin-player") return { _player: { proxy: { coreType: "mediastream" } }, querySelectorAll: () => [] };
+        if (sel.includes("video")) return msVideo;
+        return null;
+      },
+    },
+  });
+  const msCtx = {
+    storage: store,
+    player: msPlayer,
+    eventBus: bus,
+    router: { getCurrentRoute: () => ({ isRoom: true }) },
+    getSettings: () => store.getSettings(),
+    setSetting: (k, v) => store.setSetting(k, v),
+    toast: (msg, type) => toasts.push({ msg, type }),
+  };
+
+  for (const item of playbackControlModule.toolbar) {
+    assert.equal(item.disabled(msCtx), true, `MediaStream 下工具栏项 ${item.id} 应禁用`);
+    assert.ok(item.getTooltip(msCtx).includes("WebCodecs"));
+  }
+
+  // 点击重置 1.0x 在 MediaStream 下触发 warn 提示，不发 playback:rateChange 也不弹虚假 OSD
+  const rateEvents = [];
+  bus.on("playback:rateChange", (e) => rateEvents.push(e));
+  assert.equal(setPlaybackRate(msCtx, 1.0), 1.0);
+  assert.equal(rateEvents.length, 0);
+  assert.equal(toasts.at(-1).type, "warn");
+
+  const makeNode = (tag = "div") => ({
+    tagName: tag.toUpperCase(),
+    className: "",
+    textContent: "",
+    title: "",
+    disabled: false,
+    style: {},
+    children: [],
+    append(...items) {
+      this.children.push(...items);
+    },
+    appendChild(item) {
+      this.children.push(item);
+      return item;
+    },
+    setActive() {},
+  });
+  const createdChips = [];
+  const createdButtons = [];
+  let recallSliderNode = null;
+  const mockUi = {
+    el: (tag, attrs = {}, ...kids) => {
+      const n = makeNode(tag);
+      if (attrs?.className) n.className = attrs.className;
+      if (attrs?.text) n.textContent = attrs.text;
+      n.append(...kids);
+      return n;
+    },
+    createSwitchRow: () => makeNode("div"),
+    createSliderRow: ({ key } = {}) => {
+      const s = makeNode("div");
+      s.input = { disabled: false };
+      if (key === "recallStepSec") recallSliderNode = s;
+      return s;
+    },
+    createDivider: () => makeNode("hr"),
+    createButton: ({ label = "" } = {}) => {
+      const b = makeNode("button");
+      b.textContent = label;
+      createdButtons.push(b);
+      return b;
+    },
+    createChip: ({ label = "" } = {}) => {
+      const c = makeNode("button");
+      c.textContent = label;
+      createdChips.push(c);
+      return c;
+    },
+    createHint: (text = "") => {
+      const h = makeNode("p");
+      h.textContent = text;
+      return h;
+    },
+  };
+
+  const panelRoot = makeNode("div");
+  const cleanup = playbackControlModule.panel.render(panelRoot, {
+    ...msCtx,
+    ui: mockUi,
+    onSettingChange: () => () => {},
+  });
+  assert.equal(createdChips.length, PLAYBACK_RATES.length);
+  assert.ok(createdChips.every((c) => c.disabled === true));
+  assert.equal(recallSliderNode.input.disabled, true);
+  assert.ok(createdButtons.every((b) => b.disabled === true));
+  cleanup?.();
+});
+
+test("AudioBoost: classifyAudioSourceStrategy、共享单例 AudioContext 防泄漏与 MediaStream 安全克隆桥接", () => {
+  // 1. classifyAudioSourceStrategy 6 种策略全覆盖
+  assert.equal(classifyAudioSourceStrategy(null, { mode: "canvas" }), "degrade-wasm");
+  assert.equal(classifyAudioSourceStrategy({ readyState: 0, src: "", currentSrc: "" }), "wait-source");
+  assert.equal(
+    classifyAudioSourceStrategy({
+      srcObject: { getAudioTracks: () => [{ id: "a1", kind: "audio", readyState: "live" }] },
+    }),
+    "media-stream"
+  );
+  assert.equal(
+    classifyAudioSourceStrategy({
+      srcObject: { getAudioTracks: () => [] },
+    }),
+    "degrade-no-audio"
+  );
+  assert.equal(
+    classifyAudioSourceStrategy(
+      { currentSrc: "https://cdn.other.example/live.flv", crossOrigin: null, readyState: 2 },
+      null,
+      { pageOrigin: "https://live.douyin.com" }
+    ),
+    "degrade-cors"
+  );
+  assert.equal(
+    classifyAudioSourceStrategy(
+      { currentSrc: "blob:https://live.douyin.com/123", readyState: 4 },
+      null,
+      { pageOrigin: "https://live.douyin.com" }
+    ),
+    "media-element"
+  );
+
+  // 2. 集成测试：共享单例 AudioContext、未就绪等待、离房关闭防泄漏、MediaStream 克隆音轨不触碰 createMediaElementSource
+  let ctxCreated = 0;
+  let ctxClosed = 0;
+  let elementSourceCalls = 0;
+  let streamSourceCalls = 0;
+  let lastVolumeGainNode = null;
+
+  const makeNode = () => ({
+    connect() {},
+    disconnect() {},
+    gain: { value: 1, setTargetAtTime(v) { this.value = v; } },
+    threshold: { value: 0 },
+    knee: { value: 0 },
+    ratio: { value: 0 },
+    attack: { value: 0 },
+    release: { value: 0 },
+    frequency: { value: 0 },
+    Q: { value: 0 },
+    type: "peaking",
+  });
+
+  const origAC = globalThis.AudioContext;
+  const origMS = globalThis.MediaStream;
+  globalThis.MediaStream = class FakeMS {
+    constructor(tracks = []) {
+      this._tracks = tracks;
+    }
+    getAudioTracks() {
+      return this._tracks.filter((t) => t.kind === "audio");
+    }
+    getTracks() {
+      return [...this._tracks];
+    }
+  };
+  globalThis.AudioContext = class SingleCtxMock {
+    constructor() {
+      ctxCreated += 1;
+      this.state = "running";
+      this.currentTime = 0;
+      this.destination = makeNode();
+      this._gainCount = 0;
+    }
+    createMediaElementSource() {
+      elementSourceCalls += 1;
+      return makeNode();
+    }
+    createMediaStreamSource() {
+      streamSourceCalls += 1;
+      return makeNode();
+    }
+    createGain() {
+      this._gainCount += 1;
+      const g = makeNode();
+      if (streamSourceCalls > 0 && this._gainCount === 1) lastVolumeGainNode = g;
+      return g;
+    }
+    createDynamicsCompressor() { return makeNode(); }
+    createBiquadFilter() { return makeNode(); }
+    createMediaStreamDestination() {
+      return { ...makeNode(), stream: { id: "enhanced-out", getAudioTracks: () => [{ kind: "audio", readyState: "live" }] } };
+    }
+    resume() { return Promise.resolve(); }
+    close() {
+      ctxClosed += 1;
+      this.state = "closed";
+      return Promise.resolve();
+    }
+  };
+
+  try {
+    const registry = createRegistry([audioBoostModule]);
+    const store = createStorage({ backend: createMemoryBackend(), schema: registry.getSettingsSchema() });
+    store.setSetting("audioGainPct", 200);
+
+    // 2a. 未就绪空 <video> -> wait-source，零 AudioContext 创建
+    const unreadyVideo = { nodeType: 1, readyState: 0, src: "", currentSrc: "", srcObject: null, isConnected: true, matches: () => false };
+    let activeVideo = unreadyVideo;
+    const playerCtrl = createPlayerController({ doc: { querySelector: (s) => (s.includes("video") ? activeVideo : null) } });
+    const ac1 = new AbortController();
+    const ctrl1 = createAudioBoostController({
+      signal: ac1.signal,
+      player: playerCtrl,
+      getSettings: () => store.getSettings(),
+    });
+    assert.equal(ctrl1.sync({ fromGesture: true }).status, "waiting-video");
+    assert.equal(ctxCreated, 0);
+
+    // 2b. 两个 MSE <video> 复用同一个共享 AudioContext；脱离 DOM 后 dispose() 关闭释放
+    const mseA = { nodeType: 1, videoWidth: 1920, readyState: 4, currentSrc: "blob:https://live.douyin.com/a", isConnected: true, matches: () => false };
+    const mseB = { nodeType: 1, videoWidth: 1920, readyState: 4, currentSrc: "blob:https://live.douyin.com/b", isConnected: true, matches: () => false };
+    activeVideo = mseA;
+    assert.equal(ctrl1.sync({ fromGesture: true }).status, "active");
+    activeVideo = mseB;
+    assert.equal(ctrl1.sync({ fromGesture: true }).status, "active");
+    assert.equal(ctxCreated, 1, "多个 <video> 应共享单一 AudioContext");
+    assert.equal(elementSourceCalls, 2);
+
+    mseA.isConnected = false;
+    mseB.isConnected = false;
+    ctrl1.dispose();
+    ac1.abort();
+    assert.equal(ctxClosed, 1, "所有绑定 <video> 脱离 DOM 后应关闭共享 AudioContext 防止泄漏");
+
+    // 2c. WebCodecs video.srcObject 无音轨 -> degrade-no-audio，严禁调 createMediaElementSource
+    const elementCallsBeforeMs = elementSourceCalls;
+    const msNoAudio = {
+      nodeType: 1,
+      videoWidth: 1920,
+      readyState: 4,
+      srcObject: { getAudioTracks: () => [] },
+      isConnected: true,
+      matches: () => false,
+    };
+    activeVideo = msNoAudio;
+    const ac2 = new AbortController();
+    const ctrl2 = createAudioBoostController({
+      signal: ac2.signal,
+      player: playerCtrl,
+      getSettings: () => store.getSettings(),
+    });
+    const noAudioState = ctrl2.sync({ fromGesture: true });
+    assert.equal(noAudioState.status, "degraded");
+    assert.equal(noAudioState.reason, "mediastream_no_audio");
+    assert.equal(elementSourceCalls, elementCallsBeforeMs);
+
+    // 2d. WebCodecs video.srcObject 含活跃音轨 -> 克隆音轨走 createMediaStreamSource，静音干声并桥接音量，dispose 仅停克隆轨
+    let clonedStopCalls = 0;
+    let origStopCalls = 0;
+    const clonedTrack = {
+      id: "orig-a-clone-1",
+      kind: "audio",
+      readyState: "live",
+      stop() {
+        clonedStopCalls += 1;
+        this.readyState = "ended";
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    const origTrack = {
+      id: "orig-a",
+      kind: "audio",
+      readyState: "live",
+      clone: () => clonedTrack,
+      stop() {
+        origStopCalls += 1;
+        this.readyState = "ended";
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    const volListeners = new Set();
+    const msWithAudio = {
+      nodeType: 1,
+      videoWidth: 1920,
+      readyState: 4,
+      muted: false,
+      volume: 0.6,
+      srcObject: { getAudioTracks: () => [origTrack] },
+      isConnected: true,
+      matches: () => false,
+      addEventListener(type, fn) { if (type === "volumechange") volListeners.add(fn); },
+      removeEventListener(type, fn) { if (type === "volumechange") volListeners.delete(fn); },
+    };
+    activeVideo = msWithAudio;
+    const msActive = ctrl2.sync({ fromGesture: true });
+    assert.equal(msActive.status, "active");
+    assert.equal(msActive.sourceKind, "media-stream");
+    assert.equal(elementSourceCalls, elementCallsBeforeMs, "WebCodecs MediaStream 绝不能调用 createMediaElementSource");
+    assert.equal(streamSourceCalls, 1);
+    assert.equal(msWithAudio.muted, true, "激活 MediaStream 增益时应静音干声防止回声");
+    assert.equal(lastVolumeGainNode.gain.value, 0.6);
+
+    // 外部调低音量 -> 同步到 volumeGainNode
+    msWithAudio.volume = 0.25;
+    volListeners.forEach((fn) => fn());
+    assert.equal(lastVolumeGainNode.gain.value, 0.25);
+
+    // dispose 后：停止克隆轨、恢复原 muted 状态、绝不停止宿主原轨并释放共享 AudioContext
+    ctrl2.dispose();
+    ac2.abort();
+    assert.equal(clonedStopCalls, 1);
+    assert.equal(origStopCalls, 0);
+    assert.equal(origTrack.readyState, "live");
+    assert.equal(msWithAudio.muted, false);
+    assert.equal(ctxClosed, 2);
+  } finally {
+    if (origAC === undefined) delete globalThis.AudioContext;
+    else globalThis.AudioContext = origAC;
+    if (origMS === undefined) delete globalThis.MediaStream;
+    else globalThis.MediaStream = origMS;
+  }
 });

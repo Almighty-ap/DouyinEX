@@ -12,7 +12,7 @@ import {
 } from "../../lib/favorites.js";
 import { normalizeHistory } from "../../lib/history.js";
 import { fillChat, registerLegacySenderTiers } from "./send.js";
-import { mountChatShield, mountLegacyChatHoverBtns } from "./Shield.js";
+import { mountChatShield } from "./Shield.js";
 import { mountChatHistory } from "./History.js";
 import {
   HISTORY_CAPACITY_MAX,
@@ -21,15 +21,6 @@ import {
   getChatHistory,
   getHistoryLimit,
 } from "./historyStore.js";
-import {
-  LOOP_LIMIT_MIN_FLOOR,
-  LOOP_MIN_FLOOR_MS,
-  isLoopRunning,
-  mountLegacyChatLoop,
-  onLoopState,
-  startLoop,
-  stopLoop,
-} from "./Loop.js";
 
 function notify(ctx, message, type = "info") {
   const bus = ctx?.eventBus || eventBus;
@@ -172,19 +163,7 @@ const chatShieldModule = defineModule({
   },
 });
 
-/* ==================== 3. legacy-chat-hover-btns ==================== */
-const legacyChatHoverBtnsModule = defineModule({
-  id: "legacy-chat-hover-btns",
-  name: "公屏悬停快捷按钮",
-  tab: "danmaku",
-  order: 25,
-  routes: ["room"],
-  mount(ctx) {
-    return mountLegacyChatHoverBtns(ctx);
-  },
-});
-
-/* ==================== 4. chat-favorites (F043, sharded dyex:favorites) ==================== */
+/* ==================== 3. chat-favorites (F043, sharded dyex:favorites) ==================== */
 function renderFavoritesPanel(container, ctx = {}) {
   const doc = container.ownerDocument || document;
   const store = ctx.storage || storage;
@@ -404,7 +383,7 @@ const chatFavoritesModule = defineModule({
   },
 });
 
-/* ==================== 5. chat-history (F040, sharded dyex:history, cap 200, BUG-3/7) ==================== */
+/* ==================== 4. chat-history (F040, sharded dyex:history, cap 200, BUG-3/7) ==================== */
 function renderHistoryPanel(container, ctx = {}) {
   const doc = container.ownerDocument || document;
   const store = ctx.storage || storage;
@@ -525,161 +504,9 @@ const chatHistoryModule = defineModule({
   },
 });
 
-/* ==================== 6. legacy-chat-loop (BUG-5 + BUG-7, preemptable by LoopPresets) ==================== */
-function renderLegacyLoopPanel(container, ctx = {}) {
-  const doc = container.ownerDocument || document;
-  const store = ctx.storage || storage;
-  const s = store.getSettings();
-
-  const textArea = doc.createElement("textarea");
-  textArea.className = "dyex-textarea";
-  textArea.dataset.key = "loopTexts";
-  textArea.placeholder = "一行一条";
-  textArea.value = String(s.loopTexts || "");
-  textArea.addEventListener("change", () => {
-    store.setSetting("loopTexts", textArea.value);
-  });
-
-  const gapRow = doc.createElement("div");
-  gapRow.className = "dyex-row";
-  gapRow.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;";
-  const gapLabel = doc.createElement("span");
-  gapLabel.textContent = "间隔";
-  const minInput = doc.createElement("input");
-  minInput.type = "number";
-  minInput.className = "dyex-input";
-  minInput.min = String(LOOP_MIN_FLOOR_MS);
-  minInput.step = "500";
-  minInput.style.width = "76px";
-  minInput.dataset.key = "loopMin";
-  minInput.value = String(s.loopMin ?? 3000);
-  const tilde = doc.createElement("span");
-  tilde.textContent = "~";
-  const maxInput = doc.createElement("input");
-  maxInput.type = "number";
-  maxInput.className = "dyex-input";
-  maxInput.min = String(LOOP_MIN_FLOOR_MS);
-  maxInput.step = "500";
-  maxInput.style.width = "76px";
-  maxInput.dataset.key = "loopMax";
-  maxInput.value = String(s.loopMax ?? 5000);
-  const msLabel = doc.createElement("span");
-  msLabel.textContent = "ms（最低 1000）";
-  gapRow.append(gapLabel, minInput, tilde, maxInput, msLabel);
-
-  minInput.addEventListener("change", () => {
-    store.setSetting("loopMin", Number(minInput.value) || 0);
-    const latest = store.getSettings();
-    minInput.value = String(latest.loopMin);
-    maxInput.value = String(latest.loopMax);
-  });
-  maxInput.addEventListener("change", () => {
-    store.setSetting("loopMax", Number(maxInput.value) || 0);
-    const latest = store.getSettings();
-    minInput.value = String(latest.loopMin);
-    maxInput.value = String(latest.loopMax);
-  });
-
-  const optRow = doc.createElement("div");
-  optRow.className = "dyex-row";
-  optRow.style.cssText = "display:flex;align-items:center;gap:8px;flex-wrap:wrap;";
-  const limitLabel = doc.createElement("span");
-  limitLabel.textContent = "限时";
-  const limitInput = doc.createElement("input");
-  limitInput.type = "number";
-  limitInput.className = "dyex-input";
-  limitInput.min = String(LOOP_LIMIT_MIN_FLOOR);
-  limitInput.style.width = "64px";
-  limitInput.dataset.key = "loopLimitMin";
-  limitInput.value = String(s.loopLimitMin ?? 5);
-  limitInput.addEventListener("change", () => {
-    const next = store.setSetting("loopLimitMin", Number(limitInput.value) || 0);
-    limitInput.value = String(next);
-  });
-  const limitUnit = doc.createElement("span");
-  limitUnit.textContent = "分钟";
-
-  const randWrap = doc.createElement("label");
-  randWrap.className = "dyex-label";
-  randWrap.style.cssText = "display:inline-flex;align-items:center;gap:4px;cursor:pointer;margin-left:8px;";
-  const randInput = doc.createElement("input");
-  randInput.type = "checkbox";
-  randInput.className = "dyex-switch";
-  randInput.dataset.key = "loopRandom";
-  randInput.checked = !!s.loopRandom;
-  randInput.addEventListener("change", () => {
-    store.setSetting("loopRandom", randInput.checked);
-  });
-  const randText = doc.createElement("span");
-  randText.textContent = "随机顺序";
-  randWrap.append(randInput, randText);
-  optRow.append(limitLabel, limitInput, limitUnit, randWrap);
-
-  const actionRow = doc.createElement("div");
-  actionRow.className = "dyex-row";
-  const toggleBtn = doc.createElement("button");
-  toggleBtn.type = "button";
-  toggleBtn.className = "dyex-btn dyex-btn-primary";
-  const syncBtn = (running) => {
-    toggleBtn.textContent = running ? "停止发送" : "开始发送";
-    toggleBtn.className = running ? "dyex-btn dyex-btn-danger" : "dyex-btn dyex-btn-primary";
-  };
-  syncBtn(isLoopRunning());
-  toggleBtn.addEventListener("click", () => {
-    if (isLoopRunning()) stopLoop();
-    else startLoop({ storage: store, eventBus: ctx.eventBus, chatSender: ctx.chatSender });
-  });
-  actionRow.append(toggleBtn);
-
-  container.append(textArea, gapRow, optRow, actionRow);
-
-  const offLoop = onLoopState(syncBtn);
-  const offSetting = (ctx.onSettingChange || store.onSettingChange)((key, value) => {
-    if (key === "loopTexts") textArea.value = String(value || "");
-    else if (key === "loopMin") minInput.value = String(value);
-    else if (key === "loopMax") maxInput.value = String(value);
-    else if (key === "loopLimitMin") limitInput.value = String(value);
-    else if (key === "loopRandom") randInput.checked = !!value;
-  });
-
-  const cleanup = () => {
-    offLoop?.();
-    offSetting?.();
-  };
-  ctx.onCleanup?.(cleanup);
-  return cleanup;
-}
-
-const legacyChatLoopModule = defineModule({
-  id: "legacy-chat-loop",
-  name: "循环发送弹幕",
-  tab: "interact",
-  order: 30,
-  routes: ["room"],
-  settings: {
-    loopTexts: { type: "string", default: "" },
-    loopMin: { type: "number", min: 1000, max: 600000, integer: true, default: 3000 },
-    loopMax: { type: "number", min: 1000, max: 600000, integer: true, default: 5000 },
-    loopLimitMin: { type: "number", min: 1, max: 1440, integer: true, default: 5 },
-    loopRandom: { type: "boolean", default: false },
-  },
-  panel: {
-    id: "legacy-chat-loop:panel",
-    title: "循环发送弹幕（需登录）",
-    tab: "interact",
-    order: 30,
-    render: renderLegacyLoopPanel,
-  },
-  mount(ctx) {
-    return mountLegacyChatLoop(ctx);
-  },
-});
-
 export default [
   chatSenderLegacyModule,
   chatShieldModule,
-  legacyChatHoverBtnsModule,
   chatFavoritesModule,
   chatHistoryModule,
-  legacyChatLoopModule,
 ];

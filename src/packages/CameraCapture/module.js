@@ -49,6 +49,19 @@ function triggerScreenshot(callerCtx) {
   return temp.captureScreenshot(callerCtx).finally(() => temp.dispose());
 }
 
+function triggerManualDisplayCapture(callerCtx) {
+  if (activeController) {
+    return activeController.captureViaDisplayMediaManual(callerCtx);
+  }
+  const route = callerCtx?.router?.getCurrentRoute?.() || callerCtx?.route;
+  if (!route?.isRoom) {
+    notify(callerCtx, "请先进入直播间后再使用标签页捕获截图", "info");
+    return Promise.resolve({ ok: false, reason: "not-in-room" });
+  }
+  const temp = createCaptureController(callerCtx);
+  return temp.captureViaDisplayMediaManual(callerCtx).finally(() => temp.dispose());
+}
+
 function triggerToggleRecording(callerCtx) {
   if (activeController) {
     return activeController.toggleRecording(callerCtx);
@@ -98,6 +111,23 @@ function renderPanel(container, ctx) {
   actionRow.append(shotBtn, recBtn);
   container.appendChild(actionRow);
 
+  // 1b. 受限时的显式手动标签页捕获兜底按钮（绝不自动弹窗打扰）
+  const fallbackRow = ui.el("div", { className: "dyex-row" });
+  const fallbackHint = ui.el("span", {
+    className: "dyex-desc",
+    text: "跨域/WebGL 受限时可手动触发标签页捕获截图",
+  });
+  const displayCaptureBtn = ui.createButton({
+    label: "🖥 标签页捕获截图",
+    size: "sm",
+    variant: "ghost",
+    disabled: !inRoom,
+    title: "手动调用浏览器标签页捕获按画面区域裁剪 1 帧",
+    onClick: () => triggerManualDisplayCapture(ctx),
+  });
+  fallbackRow.append(fallbackHint, displayCaptureBtn);
+  container.appendChild(fallbackRow);
+
   // 2. 实时媒体表面与录制状态行
   const statusRow = ui.el("div", { className: "dyex-row" });
   const surfaceText = ui.el("span", { className: "dyex-desc", text: "检测直播画面中..." });
@@ -123,6 +153,14 @@ function renderPanel(container, ctx) {
       recBtn.textContent = "⏺ 开始录制";
       recBtn.className = "dyex-btn";
       statusBadge.textContent = inRoom ? "就绪" : "非房间页";
+    }
+
+    if (recState.lastCaptureRestriction) {
+      fallbackHint.textContent = "上次直接抓帧受限，可点击右侧按钮手动标签页捕获";
+      displayCaptureBtn.className = "dyex-btn dyex-btn-sm dyex-btn-primary";
+    } else {
+      fallbackHint.textContent = "跨域/WebGL 受限时可手动触发标签页捕获截图";
+      displayCaptureBtn.className = "dyex-btn dyex-btn-sm dyex-btn-ghost";
     }
 
     if (!inRoom) {
@@ -200,7 +238,7 @@ function renderPanel(container, ctx) {
 
   container.appendChild(
     ui.createHint(
-      "WebM 短视频使用原生 MediaRecorder 录制，切房或关闭页面前会自动停止并保存已完成片段；如遇跨域或 WebGL 空帧将自动切换标签页捕获兜底。"
+      "WebM 短视频使用原生 MediaRecorder 录制，内置自适应码率上限与 200 MB 单次内存保护，切房或关闭页面前会自动停止保存；如遇跨域或 WebGL 空帧不会自动弹窗，可手动点击上方「标签页捕获截图」兜底。"
     )
   );
 }

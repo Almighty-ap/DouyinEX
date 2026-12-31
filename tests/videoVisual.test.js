@@ -847,3 +847,38 @@ test("PK 画面缩放振荡回归：默认闲置不覆写宿主行内 transform/
     globalThis.cancelAnimationFrame = prevCancelRAF;
   }
 });
+
+test("v0.2.3 回归：VideoVisual 模块重置画面使用 storage.setSettings 单次原子批量写入", async () => {
+  const built = await esbuild({
+    entryPoints: ["src/packages/VideoVisual/module.js"],
+    bundle: true,
+    format: "esm",
+    write: false,
+    loader: { ".css": "text" },
+  });
+  const code = built.outputFiles[0].text;
+  const dataUrl = `data:text/javascript;base64,${Buffer.from(code, "utf8").toString("base64")}`;
+  const { default: videoVisualModule } = await import(dataUrl);
+
+  const batchCalls = [];
+  const singleCalls = [];
+  const resetToolbar = videoVisualModule._toolbar.find((t) => t.id === "video-visual:reset");
+  assert.ok(resetToolbar);
+
+  resetToolbar.onClick({
+    getSettings: () => ({}),
+    setSetting: (k, v) => singleCalls.push([k, v]),
+    setSettings: (patch) => {
+      batchCalls.push(patch);
+      return patch;
+    },
+  });
+
+  assert.equal(singleCalls.length, 0, "多键重置不应回退到逐键 setSetting");
+  assert.equal(batchCalls.length, 1, "全部重置应合并为 1 次 setSettings 批量写入");
+  assert.equal(batchCalls[0].videoFitMode, "default");
+  assert.equal(batchCalls[0].videoFilterPreset, "default");
+  assert.equal(batchCalls[0].videoBrightness, 100);
+  assert.equal(batchCalls[0].videoRotate, 0);
+  assert.equal(batchCalls[0].videoFlipX, false);
+});

@@ -12,6 +12,7 @@ import { storage, STORAGE_KEYS } from "../../core/storage.js";
 import * as coreStyles from "../../core/styles.js";
 import { eventBus, EVENTS } from "../../core/eventBus.js";
 import { isElement, player as defaultPlayer } from "../../core/player.js";
+import { createChatObserver } from "../../core/chatObserver.js";
 import { chatSender } from "../../core/chatSender.js";
 import { danmakuBridge } from "../../core/danmakuBridge.js";
 import { addFavorite, hasFavorite, normalizeFavorites } from "../../lib/favorites.js";
@@ -48,8 +49,8 @@ const HIDE_GRACE_MS = 160;
 const USER_SCROLL_GRACE_MS = 280;
 const ZERO_WIDTH = String.fromCharCode(0x200b);
 
-// 低优先级 :where() 默认折叠隐藏规则，确保 ChatPurify 的 visibility 占位模式可无序覆盖
-const BLACKLIST_BASE_CSS = `:where(.webcast-chatroom___item[${BLOCKED_ATTR}="1"]) { display: none !important; }`;
+// 低优先级 :where() 默认折叠隐藏规则，受 data-dyex-safe-hide="visibility" 门控，不覆盖原生 flex 布局
+const BLACKLIST_BASE_CSS = `:root:not([data-dyex-safe-hide="visibility"]) :where(.webcast-chatroom___item[${BLOCKED_ATTR}="1"]) { display: none !important; }`;
 
 function notify(ctx, message, type = "info") {
   const bus = ctx?.eventBus || eventBus;
@@ -748,18 +749,28 @@ export function mountChatOverlayBar(ctx = {}) {
   );
 
   // ==================== 黑名单实时过滤（绝不 .remove() 任何节点） ====================
+  function hasBlockedUsers() {
+    return blacklist.users.length > 0 || Object.keys(blacklist.rooms).length > 0;
+  }
+
+  function clearAllBlockedMarkers() {
+    document.querySelectorAll(`[${BLOCKED_ATTR}]`).forEach((el) => {
+      el.removeAttribute(BLOCKED_ATTR);
+    });
+  }
+
   function evaluateBlacklistItem(item) {
     if (!isElement(item)) return;
+    // 黑名单为空时直接跳过，避免无意义的 textContent 读取与 WeakMap 写入
+    if (!hasBlockedUsers()) {
+      if (item.hasAttribute(BLOCKED_ATTR)) item.removeAttribute(BLOCKED_ATTR);
+      return;
+    }
+
     const rawText = normalizeChatText(item.textContent);
     const sig = `${blacklistVersion}\0${rawText}`;
     if (itemCheckCache.get(item) === sig) return;
     itemCheckCache.set(item, sig);
-
-    const hasUsers = blacklist.users.length > 0 || Object.keys(blacklist.rooms).length > 0;
-    if (!hasUsers) {
-      if (item.hasAttribute(BLOCKED_ATTR)) item.removeAttribute(BLOCKED_ATTR);
-      return;
-    }
 
     const meta = extractItemMeta(item, recentUsers);
     const blocked =
@@ -780,23 +791,11 @@ export function mountChatOverlayBar(ctx = {}) {
 
   function scanBlacklistAll() {
     if (isAborted()) return;
-    document.querySelectorAll(CHAT_ITEM_SEL).forEach(evaluateBlacklistItem);
-  }
-
-  function collectItemsFromNode(node, outSet) {
-    if (!node) return;
-    if (isElement(node)) {
-      if (node.matches(CHAT_ITEM_SEL)) outSet.add(node);
-      const ancestor = typeof node.closest === "function" ? node.closest(CHAT_ITEM_SEL) : null;
-      if (ancestor) outSet.add(ancestor);
-      node.querySelectorAll?.(CHAT_ITEM_SEL).forEach((el) => outSet.add(el));
+    if (!hasBlockedUsers()) {
+      clearAllBlockedMarkers();
       return;
     }
-    const parent = node.parentElement;
-    if (isElement(parent)) {
-      const ancestor = typeof parent.closest === "function" ? parent.closest(CHAT_ITEM_SEL) : null;
-      if (ancestor) outSet.add(ancestor);
-    }
+    document.querySelectorAll(CHAT_ITEM_SEL).forEach(evaluateBlacklistItem);
   }
 
   // ==================== 实验性悬停锁滚（温和抑制自动滚底，不破坏 React 虚拟化） ====================
@@ -918,23 +917,22 @@ export function mountChatOverlayBar(ctx = {}) {
     scrollerCleanup = () => ac.abort();
   }
 
-  // ==================== 容器委托监听与 MutationObserver ====================
+  // ==================== 容器委托监听与共享 chatObserver 订阅 ====================
   let boundContainer = null;
   let containerAc = null;
-  let listObserver = null;
 
   function unbindContainer() {
     containerAc?.abort();
     containerAc = null;
-    listObserver?.disconnect();
-    listObserver = null;
     boundContainer = null;
     detachScroller();
   }
 
-  function resolveAndBindContainer() {
+  function resolveAndBindContainer(preferredList = null) {
     if (isAborted()) return null;
-    const found = resolveChatListElement(document);
+    const found =
+      (isElement(preferredList) && preferredList.isConnected ? preferredList : null) ||
+      resolveChatListElement(document);
     if (found && found === boundContainer && found.isConnected) {
       attachScroller(found);
       return found;
@@ -987,34 +985,8 @@ export function mountChatOverlayBar(ctx = {}) {
 
     attachScroller(boundContainer);
 
-    // 观察公屏条目增删与虚拟列表节点复用，实时应用黑名单隐藏
-    boundContainer.querySelectorAll(CHAT_ITEM_SEL).forEach(evaluateBlacklistItem);
-    if (typeof MutationObserver === "function") {
-      listObserver = new MutationObserver((mutations) => {
-        if (isAborted()) return;
-        const touched = new Set();
-        for (const m of mutations) {
-          if (m.type === "characterData") {
-            collectItemsFromNode(m.target, touched);
-          } else if (m.type === "childList") {
-            for (const n of m.addedNodes) collectItemsFromNode(n, touched);
-            collectItemsFromNode(m.target, touched);
-          }
-        }
-        touched.forEach(evaluateBlacklistItem);
-        if (activeItem && touched.has(activeItem)) {
-          if (activeItem.hasAttribute(BLOCKED_ATTR)) {
-            hideBarNow();
-          } else {
-            schedulePositionUpdate();
-          }
-        }
-      });
-      listObserver.observe(boundContainer, {
-        childList: true,
-        subtree: true,
-        characterData: true,
-      });
+    if (hasBlockedUsers()) {
+      boundContainer.querySelectorAll(CHAT_ITEM_SEL).forEach(evaluateBlacklistItem);
     }
 
     return boundContainer;
@@ -1095,6 +1067,7 @@ export function mountChatOverlayBar(ctx = {}) {
     if (isAborted()) return;
     blacklist = normalizeBlacklist(nextVal);
     blacklistVersion += 1;
+    chatObs.refresh();
     scanBlacklistAll();
   });
 
@@ -1143,13 +1116,43 @@ export function mountChatOverlayBar(ctx = {}) {
     { passive: true, signal: globalAc.signal }
   );
 
-  resolveAndBindContainer();
-  const registerInterval =
-    typeof ctx.setInterval === "function" ? ctx.setInterval : (fn, ms) => setInterval(fn, ms);
-  const pollTimer = registerInterval(() => {
-    syncHostParent();
-    resolveAndBindContainer();
-  }, 1500);
+  const ownsObserver = !ctx.chatObserver;
+  const chatObs =
+    ctx.chatObserver ||
+    createChatObserver({
+      doc: document,
+      MutationObserverCtor: ctx.MutationObserverCtor,
+      setIntervalFn:
+        typeof ctx.setInterval === "function" ? ctx.setInterval : (fn, ms) => setInterval(fn, ms),
+      clearIntervalFn:
+        typeof ctx.clearInterval === "function" ? ctx.clearInterval : (id) => clearInterval(id),
+      listSelector: CHAT_LIST_SEL,
+      itemSelector: CHAT_ITEM_SEL,
+    });
+
+  const unsubChatObs = chatObs.subscribe({
+    id: "chat-overlay-bar",
+    signal,
+    isActive: () => !isAborted() && hasBlockedUsers(),
+    onItems(items) {
+      if (isAborted() || !hasBlockedUsers()) return;
+      items.forEach(evaluateBlacklistItem);
+      if (activeItem && items.has(activeItem)) {
+        if (activeItem.hasAttribute(BLOCKED_ATTR)) {
+          hideBarNow();
+        } else {
+          schedulePositionUpdate();
+        }
+      }
+    },
+    onListChange(listEl) {
+      if (isAborted()) return;
+      syncHostParent();
+      resolveAndBindContainer(listEl);
+    },
+  });
+
+  resolveAndBindContainer(chatObs.getListElement?.());
 
   const dispose = () => {
     if (disposed) return;
@@ -1164,7 +1167,8 @@ export function mountChatOverlayBar(ctx = {}) {
       cancelAnimationFrame(rafPosId);
       rafPosId = null;
     }
-    if (typeof ctx.setInterval !== "function") clearInterval(pollTimer);
+    unsubChatObs?.();
+    if (ownsObserver) chatObs.destroy();
     if (typeof ctx.onSettingChange !== "function") unsubSetting?.();
     unsubBlacklist?.();
     unsubFavorites?.();
@@ -1176,9 +1180,7 @@ export function mountChatOverlayBar(ctx = {}) {
     globalAc.abort();
     unbindContainer();
     recentUsers.clear();
-    document.querySelectorAll(`[${BLOCKED_ATTR}]`).forEach((el) => {
-      el.removeAttribute(BLOCKED_ATTR);
-    });
+    clearAllBlockedMarkers();
     styleSvc.removeStyle(shadowRoot, OVERLAY_STYLE_ID);
     if (document.head) {
       styleSvc.removeStyle(document.head, BLACKLIST_STYLE_ID);

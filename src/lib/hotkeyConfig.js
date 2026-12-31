@@ -38,9 +38,25 @@ const KEY_ALIASES = {
   arrowup: "ArrowUp",
   down: "ArrowDown",
   arrowdown: "ArrowDown",
-  plus: "+",
+  plus: "Plus",
+  "+": "Plus",
+  add: "Plus",
+  numpadadd: "Plus",
   minus: "-",
 };
+
+function tokenizeCombo(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  if (trimmed === "+") return ["Plus"];
+  const normalizedRaw = /\+\s*\+$/.test(trimmed)
+    ? trimmed.replace(/\+\s*\+$/, "+Plus")
+    : trimmed;
+  return normalizedRaw
+    .split("+")
+    .map((p) => p.trim())
+    .filter(Boolean);
+}
 
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
@@ -155,10 +171,7 @@ function normalizeKeyToken(raw) {
 export function normalizeHotkeyCombo(combo) {
   if (!combo || typeof combo !== "string") return "";
   if (combo === " ") return "Space";
-  const parts = combo
-    .split("+")
-    .map((p) => p.trim())
-    .filter(Boolean);
+  const parts = tokenizeCombo(combo);
   if (!parts.length) return "";
 
   const mods = new Set();
@@ -317,7 +330,7 @@ export function detectHotkeyConflicts(bindings = []) {
 
 // ==================== CleanPurify 分级净化 CSS 构造 & BUG-1 福袋保护 ====================
 
-export const CLEAN_GIFT_BAR_CSS = `
+const CLEAN_GIFT_BAR_CSS = `
 #BottomLayout,
 [data-e2e="gifts-container"],
 #giftPanelEntrance,
@@ -328,7 +341,7 @@ export const CLEAN_GIFT_BAR_CSS = `
 `.trim();
 
 /** 礼物特效与连击条必须使用 visibility:hidden + pointer-events:none，绝不用 display:none 破坏动画生命周期 */
-export const CLEAN_GIFT_EFFECTS_CSS = `
+const CLEAN_GIFT_EFFECTS_CSS = `
 #GiftEffectLayout,
 #GiftTrayLayout,
 .GiftEffectPlugin,
@@ -340,7 +353,7 @@ export const CLEAN_GIFT_EFFECTS_CSS = `
 }
 `.trim();
 
-export const CLEAN_DYNAMIC_BG_CSS = `
+const CLEAN_DYNAMIC_BG_CSS = `
 #DynamicBackgroundLayout,
 #BackgroundEffectLayout,
 #AtmosphereLayout,
@@ -354,7 +367,7 @@ export const CLEAN_DYNAMIC_BG_CSS = `
 }
 `.trim();
 
-export const CLEAN_PK_AND_ACTIVITY_CSS = `
+const CLEAN_PK_AND_ACTIVITY_CSS = `
 [data-e2e="exhibition-banner"],
 [data-e2e="yellowCart-container"],
 [data-e2e*="cart" i],
@@ -372,13 +385,13 @@ iframe[data-container-id^="@annie/"],
 }
 `.trim();
 
-export const CLEAN_SHORT_TOUCH_CSS = `
+const CLEAN_SHORT_TOUCH_CSS = `
 #ShortTouchLayout {
   display: none !important;
 }
 `.trim();
 
-export const CLEAN_TOP_NAV_NOTICE_CSS = `
+const CLEAN_TOP_NAV_NOTICE_CSS = `
 header [data-e2e*="notice" i] [data-e2e*="badge" i],
 header [data-e2e*="message" i] [data-e2e*="badge" i],
 header [data-e2e*="red-dot" i],

@@ -356,7 +356,7 @@ export function mountCleanPurify(ctx) {
 
     for (const el of candidates) {
       if (!isNodeVisible(el)) continue;
-      if (el.closest("#chatroom, #PlayerControlLayout, #dyex-panel-host")) continue;
+      if (el.closest("#chatroom, #PlayerControlLayout, #dyex-panel-host, #dyex-dm-layer, #DanmakuLayout, #GiftTrayLayout")) continue;
 
       const lastHandled = dismissedCooldown.get(el) || 0;
       if (now - lastHandled < 3000) continue;
@@ -419,7 +419,7 @@ export function mountCleanPurify(ctx) {
         for (const m of mutations) {
           if (m.addedNodes.length === 0) continue;
           const t = m.target;
-          if (isElement(t) && t.closest("#chatroom, #dyex-panel-host")) continue;
+          if (isElement(t) && t.closest("#chatroom, #dyex-panel-host, #dyex-dm-layer, #DanmakuLayout, #GiftTrayLayout")) continue;
           scheduleLoginScan();
           break;
         }

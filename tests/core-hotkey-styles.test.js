@@ -9,6 +9,23 @@ test("normalizeCombo 与 eventToCombo 正确标准化修饰键与主键", () => 
   assert.equal(normalizeCombo("esc"), "Escape");
   assert.equal(normalizeCombo(""), "");
 
+  // v0.2.3 回归：Plus 键规范化严格幂等（避免 "Ctrl++" 二次 split 变空串）
+  assert.equal(normalizeCombo("+"), "Plus");
+  assert.equal(normalizeCombo("plus"), "Plus");
+  assert.equal(normalizeCombo("ctrl+plus"), "Ctrl+Plus");
+  assert.equal(normalizeCombo("Ctrl++"), "Ctrl+Plus");
+  assert.equal(normalizeCombo("Ctrl + +"), "Ctrl+Plus");
+  assert.equal(normalizeCombo("Ctrl+NumpadAdd"), "Ctrl+Plus");
+  assert.equal(normalizeCombo(normalizeCombo("ctrl+plus")), "Ctrl+Plus");
+  assert.equal(
+    eventToCombo({ ctrlKey: true, code: "Equal", key: "+" }),
+    "Ctrl+Plus"
+  );
+  assert.equal(
+    eventToCombo({ ctrlKey: true, code: "NumpadAdd", key: "+" }),
+    "Ctrl+Plus"
+  );
+
   assert.equal(
     eventToCombo({ altKey: true, code: "KeyW", key: "∑" }),
     "Alt+W"
@@ -94,6 +111,11 @@ test("hotkey 支持 Shadow DOM composedPath 输入豁免、IME 豁免、真实�
   assert.equal(res.combo, "Alt+W");
   assert.deepEqual(res.conflicts, ["toggle-web-full"]);
   assert.deepEqual(hk.getAllConflicts(), { "Alt+W": ["toggle-web-full", "toggle-mute"] });
+
+  // v0.2.3 回归：冲突快捷键同帧仅触发首个命中项，不得全量连发
+  hits.length = 0;
+  assert.equal(hk.handleKeyDown(normalEvent), true);
+  assert.deepEqual(hits, ["web-full"]);
 
   // 录制暂停模式不触发回调
   hk.setPaused(true);

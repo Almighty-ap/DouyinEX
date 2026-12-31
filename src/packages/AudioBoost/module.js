@@ -291,6 +291,7 @@ function mountAudioBoost(ctx) {
   if (typeof document !== "undefined") {
     document.addEventListener("loadedmetadata", onMediaReady, { capture: true, signal });
     document.addEventListener("playing", onMediaReady, { capture: true, signal });
+    document.addEventListener("emptied", onMediaReady, { capture: true, signal });
   }
 
   ctx.onSettingChange((key) => {

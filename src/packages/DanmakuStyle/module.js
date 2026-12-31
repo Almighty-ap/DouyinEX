@@ -176,19 +176,67 @@ function createMonoColorRow(doc, ctx, store) {
     resetBtn.disabled = !clean;
   };
 
+  let colorDebounceTimer = null;
+  let hasPendingColor = false;
+  let pendingColor = "";
+
+  const scheduleTimer = (fn, ms) =>
+    typeof ctx.setTimeout === "function" ? ctx.setTimeout(fn, ms) : setTimeout(fn, ms);
+  const cancelTimer = (id) => {
+    if (id === null || id === undefined) return;
+    if (typeof ctx.clearTimeout === "function") ctx.clearTimeout(id);
+    else clearTimeout(id);
+  };
+
+  const cancelPendingColor = () => {
+    if (colorDebounceTimer !== null) {
+      cancelTimer(colorDebounceTimer);
+      colorDebounceTimer = null;
+    }
+    hasPendingColor = false;
+  };
+
+  const flushPendingColor = () => {
+    if (colorDebounceTimer !== null) {
+      cancelTimer(colorDebounceTimer);
+      colorDebounceTimer = null;
+    }
+    if (!hasPendingColor) return;
+    hasPendingColor = false;
+    const saved = saveColor(pendingColor);
+    syncUi(saved);
+  };
+
   syncUi(getColor());
 
   picker.addEventListener("input", () => {
+    const clean = normalizeHexColor(picker.value);
+    textInput.value = clean;
+    picker.style.opacity = clean ? "1" : "0.45";
+    resetBtn.disabled = !clean;
+    pendingColor = picker.value;
+    hasPendingColor = true;
+    if (colorDebounceTimer !== null) cancelTimer(colorDebounceTimer);
+    colorDebounceTimer = scheduleTimer(() => {
+      colorDebounceTimer = null;
+      flushPendingColor();
+    }, 150);
+  });
+
+  picker.addEventListener("change", () => {
+    cancelPendingColor();
     const saved = saveColor(picker.value);
     syncUi(saved);
   });
 
   textInput.addEventListener("change", () => {
+    cancelPendingColor();
     const saved = saveColor(textInput.value);
     syncUi(saved);
   });
 
   resetBtn.addEventListener("click", () => {
+    cancelPendingColor();
     const saved = saveColor("");
     syncUi(saved);
   });
@@ -196,13 +244,20 @@ function createMonoColorRow(doc, ctx, store) {
   const off = (ctx.onSettingChange || store.onSettingChange)((key, value) => {
     if (key === "dmCustomMonoColor") syncUi(value);
   });
-  if (typeof ctx.onSettingChange !== "function") {
-    ctx.onCleanup?.(off);
+  const cleanup = () => {
+    flushPendingColor();
+    if (typeof ctx.onSettingChange !== "function") {
+      off?.();
+    }
+  };
+  ctx.onCleanup?.(cleanup);
+  if (typeof ctx.onCleanup !== "function" && ctx.signal && typeof ctx.signal.addEventListener === "function") {
+    ctx.signal.addEventListener("abort", cleanup, { once: true });
   }
 
   ctrl.append(picker, textInput, resetBtn);
   row.append(labelWrap, ctrl);
-  return { row, off };
+  return { row, off: cleanup };
 }
 
 function renderDanmakuStylePanel(container, ctx = {}) {

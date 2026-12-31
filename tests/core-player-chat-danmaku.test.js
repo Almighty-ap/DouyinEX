@@ -8,6 +8,7 @@ import {
   createPlayerController,
 } from "../src/core/player.js";
 import { createChatSender, createTokenBucket } from "../src/core/chatSender.js";
+import { createChatObserver } from "../src/core/chatObserver.js";
 import { createDanmakuBridge } from "../src/core/danmakuBridge.js";
 import { createEventBus, EVENTS } from "../src/core/eventBus.js";
 
@@ -617,4 +618,350 @@ test("danmakuBridge: 预处理器优先级/聚合消耗、样式覆写合并与 
     fontSize: 24,
     stripBackground: true,
   });
+});
+
+test("chatSender: 异步串行互斥锁防止并发写穿共享输入框，且发送失败绝不提前扣减令牌桶", async () => {
+  let clock = 10000;
+  const events = [];
+  let inFlight = 0;
+  let maxConcurrent = 0;
+  let shouldSucceed = false;
+
+  const sender = createChatSender({ doc: null, now: () => clock });
+
+  // 1. 无 Tier（no_tier）失败：绝不扣减 autoBucket/loopBucket
+  const noTierRes = await sender.sendChatDetailed("无通道", { source: "autoReply" });
+  assert.equal(noTierRes.ok, false);
+  assert.equal(noTierRes.reason, "no_tier");
+  assert.equal(sender.canSendNow({ source: "autoReply" }), true);
+
+  // 2. 所有 Tier 失败（all_tiers_failed）：绝不扣减令牌或锁死 3s
+  sender.registerSenderTier(10, "flaky", async (text) => {
+    inFlight += 1;
+    maxConcurrent = Math.max(maxConcurrent, inFlight);
+    events.push(`start:${text}`);
+    await new Promise((r) => setTimeout(r, 15));
+    events.push(`end:${text}`);
+    inFlight -= 1;
+    return shouldSucceed;
+  });
+
+  const failRes = await sender.sendChatDetailed("首次失败", { source: "autoReply" });
+  assert.equal(failRes.ok, false);
+  assert.equal(failRes.reason, "all_tiers_failed");
+  assert.equal(sender.canSendNow({ source: "autoReply" }), true, "失败后不应锁死 3s 冷却");
+
+  // 紧接着（clock 未推进）恢复成功即可立即发出
+  shouldSucceed = true;
+  const okAfterFail = await sender.sendChatDetailed("立即重试成功", { source: "autoReply" });
+  assert.equal(okAfterFail.ok, true);
+  // 真实成功后才进入 3s 冷却
+  assert.equal(sender.canSendNow({ source: "autoReply" }), false);
+
+  // 3. 并发调用 sendChat（manual / +1 / lottery）严格串行执行，永不交错写共享输入框
+  events.length = 0;
+  maxConcurrent = 0;
+  const [rA, rB, rC] = await Promise.all([
+    sender.sendChatDetailed("消息A", { source: "manual" }),
+    sender.sendChatDetailed("消息B", { source: "plus1" }),
+    sender.sendChatDetailed("消息C", { source: "lottery" }),
+  ]);
+  assert.equal(rA.ok, true);
+  assert.equal(rB.ok, true);
+  assert.equal(rC.ok, true);
+  assert.equal(maxConcurrent, 1);
+  assert.deepEqual(events, [
+    "start:消息A",
+    "end:消息A",
+    "start:消息B",
+    "end:消息B",
+    "start:消息C",
+    "end:消息C",
+  ]);
+
+  // 4. 排队期间若草稿变为活跃，获取锁后重新校验必须礼让跳过
+  let draftActive = false;
+  const gatedSender = createChatSender({
+    doc: {
+      activeElement: null,
+      querySelector(sel) {
+        if (sel.includes("editor-kit-container")) {
+          return {
+            get innerText() {
+              return draftActive ? "用户草稿" : "";
+            },
+            contains: () => false,
+            getClientRects: () => [{}],
+          };
+        }
+        return null;
+      },
+      getElementById: () => null,
+    },
+    now: () => clock,
+  });
+  gatedSender.registerSenderTier(10, "slow", async (text) => {
+    await new Promise((r) => setTimeout(r, 15));
+    if (text === "先发手动") draftActive = true;
+    return true;
+  });
+  const [m1, a1] = await Promise.all([
+    gatedSender.sendChatDetailed("先发手动", { source: "manual" }),
+    gatedSender.sendChatDetailed("随后自动", { source: "loop" }),
+  ]);
+  assert.equal(m1.ok, true);
+  assert.equal(a1.ok, false);
+  assert.equal(a1.reason, "draft_active");
+});
+
+test("chatObserver: 共享懒加载 MutationObserver（全员失活自动断开、单批去重分发、列表重建通知与彻底清理）", () => {
+  const createdObservers = [];
+  class FakeMO {
+    constructor(cb) {
+      this.cb = cb;
+      this.target = null;
+      this.opts = null;
+      this.disconnected = false;
+      createdObservers.push(this);
+    }
+    observe(target, opts) {
+      this.target = target;
+      this.opts = opts;
+      this.disconnected = false;
+    }
+    disconnect() {
+      this.disconnected = true;
+    }
+    emit(records) {
+      if (!this.disconnected) this.cb(records);
+    }
+  }
+
+  let intervalCb = null;
+  let clearedCount = 0;
+  const makeItem = (id) => ({
+    nodeType: 1,
+    id,
+    isConnected: true,
+    matches: (s) => s === ".webcast-chatroom___item",
+    closest: (s) => (s === ".webcast-chatroom___item" ? null : null),
+    querySelectorAll: () => [],
+  });
+  const item1 = makeItem("i1");
+  const item2 = makeItem("i2");
+  const innerSpan = {
+    nodeType: 1,
+    isConnected: true,
+    matches: () => false,
+    closest: (s) => (s === ".webcast-chatroom___item" ? item1 : null),
+    querySelectorAll: () => [],
+  };
+  const textNode = { nodeType: 3, parentElement: innerSpan };
+
+  let currentList = { nodeType: 1, id: "list1", isConnected: true };
+  const fakeDoc = {
+    querySelector: (s) => (s === ".webcast-chatroom___list" ? currentList : null),
+  };
+
+  const obs = createChatObserver({
+    doc: fakeDoc,
+    MutationObserverCtor: FakeMO,
+    setIntervalFn: (fn) => {
+      intervalCb = fn;
+      return 42;
+    },
+    clearIntervalFn: () => {
+      intervalCb = null;
+      clearedCount += 1;
+    },
+  });
+
+  // 1. 全员失活时绝不挂载 MutationObserver
+  let sub1Active = false;
+  let sub2Active = false;
+  const got1 = [];
+  const got2 = [];
+  const listEvents = [];
+
+  const unsub1 = obs.subscribe({
+    id: "sub1",
+    isActive: () => sub1Active,
+    onItems: (items) => got1.push(Array.from(items).map((n) => n.id)),
+    onListChange: (el) => listEvents.push(`sub1:${el?.id || "null"}`),
+  });
+  const unsub2 = obs.subscribe({
+    id: "sub2",
+    isActive: () => sub2Active,
+    onItems: (items) => got2.push(Array.from(items).map((n) => n.id)),
+  });
+
+  assert.equal(obs.getStats().observing, false);
+  assert.equal(createdObservers.length, 0);
+  assert.deepEqual(listEvents, ["sub1:list1"]);
+
+  // 2. 任一订阅者激活 + refresh -> 挂载唯一 MutationObserver
+  sub1Active = true;
+  obs.refresh();
+  assert.equal(obs.getStats().observing, true);
+  assert.equal(createdObservers.length, 1);
+  assert.deepEqual(createdObservers[0].opts, {
+    childList: true,
+    subtree: true,
+    characterData: true,
+  });
+
+  // 3. 单批多条 mutation 仅去重收集一次，并仅分发给活跃订阅者
+  createdObservers[0].emit([
+    { type: "characterData", target: textNode },
+    { type: "childList", target: innerSpan, addedNodes: [item1, item2] },
+  ]);
+  assert.deepEqual(got1, [["i1", "i2"]]);
+  assert.deepEqual(got2, []);
+  assert.equal(obs.getStats().batchCount, 1);
+
+  // 4. 全部失活 + refresh -> 自动 disconnect
+  sub1Active = false;
+  obs.refresh();
+  assert.equal(obs.getStats().observing, false);
+  assert.equal(createdObservers[0].disconnected, true);
+
+  // 5. 列表 DOM 重建时自动重绑并通知 onListChange
+  sub2Active = true;
+  currentList = { nodeType: 1, id: "list2", isConnected: true };
+  intervalCb();
+  assert.equal(obs.getStats().observing, true);
+  assert.equal(createdObservers.length, 2);
+  assert.equal(createdObservers[1].target, currentList);
+  assert.deepEqual(listEvents, ["sub1:list1", "sub1:list2"]);
+
+  // 6. 退订完所有订阅者 -> 自动停掉 poller 与 observer
+  unsub1();
+  unsub2();
+  assert.equal(obs.getStats().observing, false);
+  assert.equal(obs.getStats().polling, false);
+  assert.equal(clearedCount, 1);
+  obs.destroy();
+});
+
+test("chatObserver: includeSecondaryLists opt-in（默认隔离 list #1、晚挂载补发、替换断开与彻底清理）", () => {
+  const createdObservers = [];
+  class FakeMO {
+    constructor(cb) {
+      this.cb = cb;
+      this.target = null;
+      this.disconnected = false;
+      createdObservers.push(this);
+    }
+    observe(target) {
+      this.target = target;
+      this.disconnected = false;
+    }
+    disconnect() {
+      this.disconnected = true;
+    }
+    emit(records) {
+      if (!this.disconnected) this.cb(records);
+    }
+  }
+
+  let intervalCb = null;
+  const makeItem = (id) => ({
+    nodeType: 1,
+    id,
+    isConnected: true,
+    matches: (s) => s === ".webcast-chatroom___item",
+    closest: () => null,
+    querySelectorAll: () => [],
+  });
+  const secInitialItem = makeItem("sec-init");
+  const secDynItem = makeItem("sec-dyn");
+  const primaryItem = makeItem("prim-1");
+
+  const list0 = { nodeType: 1, id: "list0", isConnected: true, querySelectorAll: () => [] };
+  const list1 = {
+    nodeType: 1,
+    id: "list1",
+    isConnected: true,
+    querySelectorAll: (s) => (s === ".webcast-chatroom___item" ? [secInitialItem] : []),
+  };
+  let allLists = [list0];
+
+  const fakeDoc = {
+    querySelector: (s) => (s === ".webcast-chatroom___list" ? allLists[0] || null : null),
+    querySelectorAll: (s) => (s === ".webcast-chatroom___list" ? allLists : []),
+  };
+
+  const obs = createChatObserver({
+    doc: fakeDoc,
+    MutationObserverCtor: FakeMO,
+    setIntervalFn: (fn) => {
+      intervalCb = fn;
+      return 7;
+    },
+    clearIntervalFn: () => {
+      intervalCb = null;
+    },
+  });
+
+  const defaultGot = [];
+  const optInGot = [];
+  let optInActive = false;
+
+  const unsubDefault = obs.subscribe({
+    id: "default-sub",
+    isActive: () => true,
+    onItems: (items, src) => defaultGot.push({ src: src?.id, ids: Array.from(items).map((n) => n.id) }),
+  });
+  const unsubOptIn = obs.subscribe({
+    id: "optin-sub",
+    includeSecondaryLists: true,
+    isActive: () => optInActive,
+    onItems: (items, src) => optInGot.push({ src: src?.id, ids: Array.from(items).map((n) => n.id) }),
+  });
+
+  // list #1 挂载但 opt-in 订阅者失活：不得挂次级 observer
+  allLists = [list0, list1];
+  intervalCb();
+  assert.equal(obs.getStats().secondaryObserverCount, 0);
+  assert.equal(createdObservers.length, 1);
+
+  // opt-in 订阅者激活 + refresh：挂载 list #1 observer 并补发初始条目（默认订阅者隔离不受干扰）
+  optInActive = true;
+  obs.refresh();
+  assert.equal(obs.getStats().secondaryObserverCount, 1);
+  assert.equal(createdObservers.length, 2);
+  assert.equal(createdObservers[1].target, list1);
+  assert.deepEqual(defaultGot, []);
+  assert.deepEqual(optInGot, [{ src: "list1", ids: ["sec-init"] }]);
+
+  // list #1 动态新增条目：仅分发给 opt-in 订阅者（m.target === list1 时一并收集其 querySelectorAll 返回的现有条目）
+  createdObservers[1].emit([{ type: "childList", target: list1, addedNodes: [secDynItem] }]);
+  assert.deepEqual(defaultGot, []);
+  assert.deepEqual(optInGot, [
+    { src: "list1", ids: ["sec-init"] },
+    { src: "list1", ids: ["sec-dyn", "sec-init"] },
+  ]);
+
+  // list #0 变更仍正常分发给双方
+  createdObservers[0].emit([{ type: "childList", target: list0, addedNodes: [primaryItem] }]);
+  assert.deepEqual(defaultGot, [{ src: "list0", ids: ["prim-1"] }]);
+  assert.deepEqual(optInGot[2], { src: "list0", ids: ["prim-1"] });
+
+  // list #1 被替换为 list1b：旧次级 observer 必须断开，新次级 observer 自动挂载
+  const list1b = { nodeType: 1, id: "list1b", isConnected: true, querySelectorAll: () => [] };
+  allLists = [list0, list1b];
+  intervalCb();
+  assert.equal(createdObservers[1].disconnected, true);
+  assert.equal(obs.getStats().secondaryObserverCount, 1);
+  assert.equal(createdObservers[2].target, list1b);
+
+  // opt-in 退订：次级 observer 立即断开，默认主列表 observer 保持运行
+  unsubOptIn();
+  assert.equal(createdObservers[2].disconnected, true);
+  assert.equal(obs.getStats().secondaryObserverCount, 0);
+  assert.equal(obs.getStats().observing, true);
+
+  unsubDefault();
+  assert.equal(obs.getStats().observing, false);
+  obs.destroy();
 });

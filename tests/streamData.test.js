@@ -18,6 +18,7 @@ import {
   getAudioOnlyStream,
   detectPlayerSwitchMethods,
   detectPlayerSwitchMethod,
+  verifyAudioOnlySwitch,
   buildPotPlayerUrl,
   buildFfmpegCommand,
   isMediaStreamVideo,
@@ -27,7 +28,7 @@ import {
   stepSmoothCatchup,
   createSmoothCatchupMachine,
 } from "../src/lib/streamData.js";
-import { createRegistry } from "../src/core/registry.js";
+import { createRegistry, defineModule } from "../src/core/registry.js";
 import { createEventBus } from "../src/core/eventBus.js";
 import streamProModule from "../src/packages/StreamPro/module.js";
 import audioLineModule, {
@@ -38,8 +39,14 @@ import audioLineModule, {
 import syncTimeProModule, {
   getSyncTimeTelemetry,
 } from "../src/packages/SyncTimePro/module.js";
-import legacyStreamModules from "../src/packages/Stream/module.js";
-import legacyPlayerModules from "../src/packages/Player/module.js";
+
+// 内联旧模块占位定义（解耦对已取代旧文件的导入，方便后续清理旧模块文件）
+const legacyStreamStubs = [
+  defineModule({ id: "legacy-stream-copy", tab: "stream", order: 20, routes: ["room"] }),
+];
+const legacyPlayerStubs = [
+  defineModule({ id: "legacy-sync-time", tab: "player", order: 30, routes: ["room"] }),
+];
 
 function makeFullSdkStreamData(prefix = "cam1") {
   return JSON.stringify({
@@ -380,7 +387,64 @@ test("getAudioOnlyStream 与 detectPlayerSwitchMethod 匹配真实 C5 原型方�
   assert.equal(detectPlayerSwitchMethod(revocable.proxy), null);
 });
 
-test("AudioLine enableAudioLine 安全拦截切流抛错/rejected Promise 并降级 Tier 2，成功时才标记已验证", async () => {
+test("verifyAudioOnlySwitch 严格校验代理 URL / 画面归零 / 视频轨归零 / 解码帧停滞，拦截静默无效与媒体报错", () => {
+  const aoUrl = "https://pull-flv-main.example/room_ao.flv";
+
+  // 1. 静默无变化 -> 严禁宣称已验证
+  const noChange = verifyAudioOnlySwitch(
+    { proxyUrl: "https://pull-flv-main.example/room_origin.flv", videoWidth: 1920, videoHeight: 1080, videoTrackCount: 1, decodedFrames: 100, currentTime: 10, readyState: 4 },
+    { proxyUrl: "https://pull-flv-main.example/room_origin.flv", videoWidth: 1920, videoHeight: 1080, videoTrackCount: 1, decodedFrames: 160, currentTime: 11, readyState: 4 },
+    aoUrl
+  );
+  assert.equal(noChange.verified, false);
+  assert.equal(noChange.healthy, true);
+  assert.equal(noChange.reason, "unverified-no-change");
+
+  // 2. 切流报错或 readyState < 2 -> 不健康拒绝
+  assert.equal(
+    verifyAudioOnlySwitch({}, { proxyUrl: aoUrl, error: { code: 4 }, readyState: 4 }, aoUrl).verified,
+    false
+  );
+  assert.equal(
+    verifyAudioOnlySwitch({}, { proxyUrl: aoUrl, readyState: 0 }, aoUrl).healthy,
+    false
+  );
+
+  // 3. 正向证据：URL 切到 ao / videoWidth 归零 / videoTrackCount 归零 / decodedFrames 停滞且时间推进
+  const byUrl = verifyAudioOnlySwitch(
+    { proxyUrl: "https://pull-flv-main.example/room_origin.flv", readyState: 4 },
+    { proxyUrl: aoUrl, readyState: 4 },
+    aoUrl
+  );
+  assert.equal(byUrl.verified, true);
+  assert.ok(byUrl.signals.includes("proxy-url-ao"));
+
+  const byDims = verifyAudioOnlySwitch(
+    { videoWidth: 1920, videoHeight: 1080, readyState: 4 },
+    { videoWidth: 0, videoHeight: 0, readyState: 4 },
+    aoUrl
+  );
+  assert.equal(byDims.verified, true);
+  assert.ok(byDims.signals.includes("video-dimensions-zero"));
+
+  const byTracks = verifyAudioOnlySwitch(
+    { videoTrackCount: 1, readyState: 4 },
+    { videoTrackCount: 0, readyState: 4 },
+    aoUrl
+  );
+  assert.equal(byTracks.verified, true);
+  assert.ok(byTracks.signals.includes("video-tracks-dropped"));
+
+  const byFrames = verifyAudioOnlySwitch(
+    { decodedFrames: 240, currentTime: 10.0, readyState: 4 },
+    { decodedFrames: 240, currentTime: 10.8, paused: false, readyState: 4 },
+    aoUrl
+  );
+  assert.equal(byFrames.verified, true);
+  assert.ok(byFrames.signals.includes("video-frames-stopped"));
+});
+
+test("AudioLine enableAudioLine 拦截抛错/静默无效切流并降级 Tier 2，实测验证通过后才标记真纯音频 ao", async () => {
   const bus = createEventBus();
   const toasts = [];
   bus.on("ui:toast", (payload) => toasts.push(payload));
@@ -423,6 +487,8 @@ test("AudioLine enableAudioLine 安全拦截切流抛错/rejected Promise 并降
     webRid: "609318463258",
     signal: ac1.signal,
     eventBus: bus,
+    aoVerifyTimeoutMs: 40,
+    aoVerifyPollMs: 20,
     earlyHooks: {
       getCachedRoomEnter: () => enterEntry,
     },
@@ -450,29 +516,70 @@ test("AudioLine enableAudioLine 安全拦截切流抛错/rejected Promise 并降
   ac1.abort();
   cleanups1.forEach((fn) => fn());
 
-  // 场景 2：seamlessSwitch 返回 resolved Promise -> 验证通过进入真纯音频 ao 模式
+  // 场景 2：seamlessSwitch 返回 resolved Promise 但未实际切流（静默 no-op）-> 严禁宣称 ao，必须降级 Tier 2
+  const acNoop = new AbortController();
+  const cleanupsNoop = [];
+  const noopVideo = { videoWidth: 1920, videoHeight: 1080, readyState: 4, currentTime: 10, paused: false };
+  const noopProxy = Object.create({
+    seamlessSwitch() {
+      return Promise.resolve(true);
+    },
+  });
+  noopProxy.src = "https://pull-flv-main.example/ao_fallback_origin.flv";
+
+  audioLineModule.mount({
+    webRid: "609318463258",
+    signal: acNoop.signal,
+    eventBus: bus,
+    aoVerifyTimeoutMs: 40,
+    aoVerifyPollMs: 20,
+    earlyHooks: { getCachedRoomEnter: () => enterEntry },
+    player: { getPlayerProxy: () => noopProxy, getVideo: () => noopVideo },
+    setInterval: () => null,
+    onCleanup: (fn) => cleanupsNoop.push(fn),
+  });
+
+  await enableAudioLine();
+  const stNoop = getAudioLineState();
+  assert.equal(stNoop.mode, "fallback");
+  assert.equal(stNoop.switchVerified, false);
+  assert.ok(stNoop.lastSwitchError.includes("unverified-no-change"));
+
+  await disableAudioLine(null, { silent: true });
+  acNoop.abort();
+  cleanupsNoop.forEach((fn) => fn());
+
+  // 场景 3：seamlessSwitch 真实切换 URL 且媒体健康 -> 验证通过进入真纯音频 ao 模式
   const ac2 = new AbortController();
   const cleanups2 = [];
   let switchedToUrl = "";
+  const okVideo = { videoWidth: 1920, videoHeight: 1080, readyState: 4, currentTime: 10, paused: false };
   const okProxy = Object.create({
     seamlessSwitch(url) {
       switchedToUrl = url;
+      this.src = url;
+      okVideo.videoWidth = 0;
+      okVideo.videoHeight = 0;
       return Promise.resolve(true);
     },
     playStream() {
       throw new Error("should not be reached");
     },
   });
+  okProxy.src = "https://pull-flv-main.example/ao_fallback_origin.flv";
 
   audioLineModule.mount({
     webRid: "609318463258",
     signal: ac2.signal,
     eventBus: bus,
+    aoVerifyTimeoutMs: 60,
+    aoVerifyPollMs: 20,
     earlyHooks: {
       getCachedRoomEnter: () => enterEntry,
     },
     player: {
       getPlayerProxy: () => okProxy,
+      getVideo: () => okVideo,
     },
     setInterval: () => null,
     onCleanup: (fn) => cleanups2.push(fn),
@@ -492,6 +599,191 @@ test("AudioLine enableAudioLine 安全拦截切流抛错/rejected Promise 并降
   await disableAudioLine(null, { silent: true });
   ac2.abort();
   cleanups2.forEach((fn) => fn());
+});
+
+test("AudioLine Tier 2 悬停展开画质浮层校验生效 + 覆盖层缓存不重建（零 replaceChildren / 零 blur / 零动画条）", async () => {
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+
+  const makeMockEl = (tag) => {
+    const classes = new Set();
+    const attrs = new Map();
+    const listeners = new Map();
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      id: "",
+      className: "",
+      textContent: "",
+      innerHTML: "",
+      style: {},
+      dataset: {},
+      children: [],
+      parentElement: null,
+      parentNode: null,
+      isConnected: false,
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        contains(c) { return classes.has(c); },
+      },
+      matches: () => true,
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(fn);
+      },
+      dispatchEvent(ev) {
+        const fns = listeners.get(ev.type);
+        if (fns) fns.forEach((fn) => fn(ev));
+        return true;
+      },
+      appendChild(child) {
+        child.parentElement = el;
+        child.parentNode = el;
+        const markConnected = (n, val) => {
+          n.isConnected = val;
+          (n.children || []).forEach((c) => markConnected(c, val));
+        };
+        if (el.isConnected) markConnected(child, true);
+        el.children.push(child);
+        return child;
+      },
+      append(...items) {
+        items.forEach((it) => el.appendChild(it));
+      },
+      remove() {
+        const markDisconnected = (n) => {
+          n.isConnected = false;
+          (n.children || []).forEach(markDisconnected);
+        };
+        markDisconnected(el);
+        if (el.parentNode) {
+          el.parentNode.children = el.parentNode.children.filter((c) => c !== el);
+          el.parentNode = null;
+          el.parentElement = null;
+        }
+      },
+      querySelector(sel) {
+        if (sel.startsWith("#")) {
+          const targetId = sel.slice(1);
+          const walk = (node) => {
+            if (node.id === targetId) return node;
+            for (const c of node.children || []) {
+              const found = walk(c);
+              if (found) return found;
+            }
+            return null;
+          };
+          return walk(el);
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (node) => {
+          if (sel === "div" && node.tagName === "DIV") out.push(node);
+          for (const c of node.children || []) walk(c);
+        };
+        for (const c of el.children || []) walk(c);
+        return out;
+      },
+      replaceChildren() {
+        throw new Error("MUST NOT call overlay.replaceChildren() on guard tick");
+      },
+    };
+    return el;
+  };
+
+  let selectorExpanded = false;
+  const qualityBtn = makeMockEl("div");
+  qualityBtn.textContent = "原画";
+  qualityBtn.isConnected = true;
+  qualityBtn.addEventListener("mouseenter", () => {
+    selectorExpanded = true;
+  });
+
+  const selectorEl = makeMockEl("div");
+  selectorEl.isConnected = true;
+  const optOrigin = makeMockEl("div");
+  optOrigin.textContent = "原画";
+  optOrigin.click = () => { qualityBtn.textContent = "原画"; };
+  const optLd = makeMockEl("div");
+  optLd.textContent = "流畅";
+  optLd.click = () => { qualityBtn.textContent = "流畅"; };
+  selectorEl.append(optOrigin, optLd);
+
+  const playerContainer = makeMockEl("div");
+  playerContainer.isConnected = true;
+  let appliedCss = "";
+  let guardIntervalCb = null;
+
+  globalThis.window = { getComputedStyle: () => ({ position: "relative" }) };
+  globalThis.document = {
+    head: makeMockEl("head"),
+    createElement: (tag) => makeMockEl(tag),
+    querySelector(sel) {
+      if (sel === '[data-e2e="quality"]') return qualityBtn;
+      if (sel === '[data-e2e="quality-selector"]') return selectorExpanded ? selectorEl : null;
+      if (sel === ".douyin-player") return playerContainer;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === "#dyex-audio-overlay") {
+        const ov = playerContainer.querySelector("#dyex-audio-overlay");
+        return ov ? [ov] : [];
+      }
+      if (sel === ".dyex-audio-only-active") return [playerContainer];
+      return [];
+    },
+  };
+
+  try {
+    const bus = createEventBus();
+    const ac = new AbortController();
+    const cleanups = [];
+    audioLineModule.mount({
+      webRid: "556677",
+      signal: ac.signal,
+      eventBus: bus,
+      qualityExpandTimeoutMs: 200,
+      qualityVerifyTimeoutMs: 200,
+      qualityPollMs: 20,
+      styles: { applyStyle: (_h, _id, css) => { appliedCss = css; }, removeStyle: () => {} },
+      earlyHooks: { getCachedRoomEnter: () => null },
+      player: { getPlayerProxy: () => null, getPlayerContainer: () => playerContainer },
+      setInterval: (fn) => { guardIntervalCb = fn; return 1; },
+      onCleanup: (fn) => cleanups.push(fn),
+    });
+
+    await enableAudioLine();
+    assert.equal(selectorExpanded, true, "未展开画质浮层时应主动派发悬停事件展开");
+    assert.equal(getAudioLineState().switchedQualityTo, "流畅");
+    assert.equal(qualityBtn.textContent, "流畅");
+
+    // 校验低功耗样式：绝不含 backdrop-filter 与 5 条脉冲动画
+    assert.equal(appliedCss.includes("backdrop-filter"), false);
+    assert.equal(appliedCss.includes("dyex-ao-pulse"), false);
+    assert.equal(appliedCss.includes("contain: strict"), true);
+
+    // 校验 1.5s 守护轮询绝不销毁重建覆盖层或退出按钮
+    const overlayBefore = playerContainer.querySelector("#dyex-audio-overlay");
+    assert.ok(overlayBefore);
+    guardIntervalCb?.();
+    guardIntervalCb?.();
+    assert.equal(playerContainer.querySelector("#dyex-audio-overlay"), overlayBefore);
+
+    await disableAudioLine(null, { silent: true });
+    assert.equal(qualityBtn.textContent, "原画", "退出听播应恢复原画质");
+    ac.abort();
+    cleanups.forEach((fn) => fn());
+  } finally {
+    if (origDoc === undefined) delete globalThis.document;
+    else globalThis.document = origDoc;
+    if (origWin === undefined) delete globalThis.window;
+    else globalThis.window = origWin;
+  }
 });
 
 // ==================== 3. PotPlayer 协议链接与 FFmpeg 命令转义 ====================
@@ -702,8 +994,8 @@ test("平滑追帧礼让 PlaybackControl 手动倍速，关闭/暂停时安全�
 
 test("StreamPro / AudioLine / SyncTimePro 声明契约与 replaces 取代关系正确", () => {
   const registry = createRegistry([
-    ...legacyStreamModules,
-    ...legacyPlayerModules,
+    ...legacyStreamStubs,
+    ...legacyPlayerStubs,
     streamProModule,
     audioLineModule,
     syncTimeProModule,
@@ -852,4 +1144,82 @@ test("SyncTimePro mount 在 WebCodecs MediaStream 下展示「实时流」、禁
   ac.abort();
   cleanups.forEach((fn) => fn());
   assert.equal(getSyncTimeTelemetry().isMediaStream, false);
+});
+
+test("SyncTimePro: 浏览器静默锁死 playbackRate 时立即熔断（无 1Hz 无限重试），且追帧不写 dataset.dyexPlaybackRate", () => {
+  const bus = createEventBus();
+  const ac = new AbortController();
+  const cleanups = [];
+  let tickFn = null;
+  let rateWrites = 0;
+
+  // 非 MediaStream 但 Chromium 静默钳制 playbackRate 为 1.0
+  const clampedVideo = {
+    paused: false,
+    currentTime: 100.0,
+    dataset: {},
+    buffered: { length: 1, end: () => 105.0 },
+    get playbackRate() {
+      return 1.0;
+    },
+    set playbackRate(_) {
+      rateWrites += 1;
+    },
+  };
+
+  syncTimeProModule.mount({
+    signal: ac.signal,
+    eventBus: bus,
+    player: { getVideo: () => clampedVideo, getPlayerProxy: () => null },
+    getSettings: () => ({ smoothCatchup: true }),
+    onSettingChange: () => () => {},
+    setInterval: (fn) => { tickFn = fn; return 1; },
+    onCleanup: (fn) => cleanups.push(fn),
+  });
+
+  // 首帧尝试 1.25x 失败后立即记录到 WeakSet 熔断
+  assert.equal(rateWrites, 1);
+  assert.equal(getSyncTimeTelemetry().speedLocked, true);
+  assert.equal(getSyncTimeTelemetry().catchingUp, false);
+  assert.equal(getSyncTimeTelemetry().reason, "speed-locked");
+
+  // 后续多次 1s 轮询严禁再次尝试写入 playbackRate
+  tickFn();
+  tickFn();
+  tickFn();
+  assert.equal(rateWrites, 1);
+
+  ac.abort();
+  cleanups.forEach((fn) => fn());
+
+  // 验证正常 MSE 追帧不污染 video.dataset.dyexPlaybackRate（防止下一拍误判为手动倍速）
+  const ac2 = new AbortController();
+  const cleanups2 = [];
+  let tick2 = null;
+  const mseVideo = {
+    playbackRate: 1.0,
+    paused: false,
+    currentTime: 100.0,
+    dataset: {},
+    buffered: { length: 1, end: () => 104.5 },
+  };
+  syncTimeProModule.mount({
+    signal: ac2.signal,
+    eventBus: bus,
+    player: { getVideo: () => mseVideo, getPlayerProxy: () => null },
+    getSettings: () => ({ smoothCatchup: true }),
+    onSettingChange: () => () => {},
+    setInterval: (fn) => { tick2 = fn; return 2; },
+    onCleanup: (fn) => cleanups2.push(fn),
+  });
+  assert.equal(mseVideo.playbackRate, 1.25);
+  assert.equal(mseVideo.dataset.dyexPlaybackRate, undefined);
+  // 延迟降到 0.5s 后顺利恢复 1.0x
+  mseVideo.currentTime = 104.0;
+  tick2();
+  assert.equal(mseVideo.playbackRate, 1.0);
+  assert.equal(getSyncTimeTelemetry().catchingUp, false);
+
+  ac2.abort();
+  cleanups2.forEach((fn) => fn());
 });

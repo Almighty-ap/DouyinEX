@@ -7,6 +7,7 @@
  */
 
 import { isRealDocumentFocused as defaultIsFocused } from "./earlyHooks.js";
+import { error as logError } from "./log.js";
 
 const MOD_ORDER = ["Ctrl", "Alt", "Shift", "Meta"];
 const MOD_ALIASES = {
@@ -40,9 +41,25 @@ const KEY_ALIASES = {
   arrowup: "ArrowUp",
   down: "ArrowDown",
   arrowdown: "ArrowDown",
-  plus: "+",
+  plus: "Plus",
+  "+": "Plus",
+  add: "Plus",
+  numpadadd: "Plus",
   minus: "-",
 };
+
+function tokenizeCombo(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  if (trimmed === "+") return ["Plus"];
+  const normalizedRaw = /\+\s*\+$/.test(trimmed)
+    ? trimmed.replace(/\+\s*\+$/, "+Plus")
+    : trimmed;
+  return normalizedRaw
+    .split("+")
+    .map((p) => p.trim())
+    .filter(Boolean);
+}
 
 function normalizeKeyToken(raw) {
   const token = String(raw || "").trim();
@@ -59,10 +76,8 @@ function normalizeKeyToken(raw) {
 /** 将快捷键字符串标准化为 `Ctrl+Alt+Shift+Meta+<Key>` 格式；空/无效返回 "" */
 export function normalizeCombo(combo) {
   if (!combo || typeof combo !== "string") return "";
-  const parts = combo
-    .split("+")
-    .map((p) => p.trim())
-    .filter(Boolean);
+  if (combo === " ") return "Space";
+  const parts = tokenizeCombo(combo);
   if (!parts.length) return "";
 
   const mods = new Set();
@@ -94,6 +109,8 @@ export function eventToCombo(e) {
     main = e.code.slice(5);
   } else if (e.code === "Space" || key === " ") {
     main = "Space";
+  } else if (e.code === "NumpadAdd" || key === "+") {
+    main = "Plus";
   } else {
     main = normalizeKeyToken(key || e.code || "");
   }
@@ -250,8 +267,11 @@ export function createHotkeyManager({ isFocused = defaultIsFocused } = {}) {
       }
       try {
         rec.handler(e, { id: rec.id, combo });
-      } catch {}
+      } catch (err) {
+        logError("hotkey", `handler failed (${rec.id})`, err);
+      }
       triggered = true;
+      break;
     }
     return triggered;
   }

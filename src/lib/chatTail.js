@@ -1,6 +1,7 @@
 /**
  * F041 弹幕前缀/后缀小尾巴纯函数库（纯 Node 可测，零 DOM 依赖）：
- * - 按 UTF-16 码元上限（对齐抖音输入框 `str.length <= 50`）逐 Unicode 码点（`Array.from`）安全截断，绝不劈开代理对 emoji；
+ * - 按 UTF-16 码元上限（对齐抖音输入框 `str.length <= 50`）逐字形簇（`Intl.Segmenter`，回退 `Array.from`）安全截断，
+ *   绝不劈开代理对 / ZWJ 家庭 / 肤色修饰符 / 国旗等复合 emoji；
  * - 前缀/后缀各自限制最多 15 个 UTF-16 码元，拼接时优先保留完整前后缀并安全裁剪正文；
  * - 严格幂等：空消息、空白消息及已包裹对应前后缀的消息绝不重复包裹；
  * - 豁免规则：`+1` 与福袋口令（`lottery`）永远豁免，默认仅作用于手动发送，可选作用于自动场控。
@@ -27,9 +28,37 @@ export function countUtf16Units(str) {
   return String(str ?? "").length;
 }
 
+let cachedSegmenter = null;
+let segmenterResolved = false;
+
+function getGraphemeSegmenter() {
+  if (segmenterResolved) return cachedSegmenter;
+  segmenterResolved = true;
+  try {
+    cachedSegmenter =
+      typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+        ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+        : null;
+  } catch {
+    cachedSegmenter = null;
+  }
+  return cachedSegmenter;
+}
+
+function splitGraphemes(input) {
+  const seg = getGraphemeSegmenter();
+  if (!seg) return Array.from(input);
+  const out = [];
+  for (const part of seg.segment(input)) {
+    out.push(part.segment);
+  }
+  return out;
+}
+
 /**
  * 按 UTF-16 码元上限（`result.length <= maxUnits`）安全截取前缀：
- * 逐个 Unicode 码点（`Array.from`）累加 `cp.length`，绝不劈开 UTF-16 代理对 emoji。
+ * 优先按 `Intl.Segmenter({ granularity: "grapheme" })` 逐字形簇累加（不支持时回退 `Array.from` 码点），
+ * 绝不劈开代理对 / ZWJ / 肤色修饰符 / 国旗等复合 emoji。
  */
 export function truncateUtf16Safe(str, maxUnits = DANMAKU_MAX_CHARS) {
   const limit = Math.max(0, Math.floor(Number(maxUnits) || 0));
@@ -38,10 +67,10 @@ export function truncateUtf16Safe(str, maxUnits = DANMAKU_MAX_CHARS) {
   if (input.length <= limit) return input;
   let out = "";
   let used = 0;
-  for (const cp of Array.from(input)) {
-    if (used + cp.length > limit) break;
-    out += cp;
-    used += cp.length;
+  for (const grapheme of splitGraphemes(input)) {
+    if (used + grapheme.length > limit) break;
+    out += grapheme;
+    used += grapheme.length;
   }
   return out;
 }
@@ -55,12 +84,15 @@ export function truncateCodepoints(str, maxChars = DANMAKU_MAX_CHARS) {
  * 清洗单侧前缀/后缀：
  * - 换行转空格；
  * - 纯空白视为空字符串；
- * - 保留刻意留出的首尾分隔空格（如 `"【粉丝】 "` / `" ～"`），按 UTF-16 码元安全截断至 maxLen（默认 15）。
+ * - 按 `edge` 去除外侧边缘空格（`prefix` 去前导空格、`suffix` 去尾部空格），保留内侧刻意留出的分隔空格（如 `"【粉丝】 "` / `" ～"`），
+ *   确保即便经过外层 `.trim()` 后幂等检测依然严格成立；按 UTF-16 码元安全截断至 maxLen（默认 15）。
  */
-export function normalizeTailPart(raw, maxLen = TAIL_PART_MAX_CHARS) {
+export function normalizeTailPart(raw, maxLen = TAIL_PART_MAX_CHARS, { edge = "none" } = {}) {
   if (raw === undefined || raw === null) return "";
-  const cleaned = String(raw).replace(/[\r\n]+/g, " ");
+  let cleaned = String(raw).replace(/[\r\n]+/g, " ");
   if (!cleaned.trim()) return "";
+  if (edge === "prefix") cleaned = cleaned.trimStart();
+  else if (edge === "suffix") cleaned = cleaned.trimEnd();
   return truncateUtf16Safe(cleaned, maxLen);
 }
 
@@ -85,8 +117,8 @@ export function shouldApplyTail(settings = {}, hookCtx = {}) {
   if (!settings || !settings.tailEnabled) return false;
   if (hookCtx?.skipTail === true || hookCtx?.meta?.skipTail === true) return false;
 
-  const prefix = normalizeTailPart(settings.tailPrefix);
-  const suffix = normalizeTailPart(settings.tailSuffix);
+  const prefix = normalizeTailPart(settings.tailPrefix, TAIL_PART_MAX_CHARS, { edge: "prefix" });
+  const suffix = normalizeTailPart(settings.tailSuffix, TAIL_PART_MAX_CHARS, { edge: "suffix" });
   if (!prefix && !suffix) return false;
 
   // +1 跟发与福袋口令必须原样发送，无论 tailApplyToAuto 是否开启都永久豁免
@@ -117,8 +149,8 @@ export function applyDanmakuTail(rawText, settings = {}, hookCtx = {}) {
     1,
     Math.floor(Number(settings.maxChars ?? DANMAKU_MAX_CHARS) || DANMAKU_MAX_CHARS)
   );
-  const prefix = normalizeTailPart(settings.tailPrefix);
-  const suffix = normalizeTailPart(settings.tailSuffix);
+  const prefix = normalizeTailPart(settings.tailPrefix, TAIL_PART_MAX_CHARS, { edge: "prefix" });
+  const suffix = normalizeTailPart(settings.tailSuffix, TAIL_PART_MAX_CHARS, { edge: "suffix" });
 
   // 幂等检测：判断正文是否已带相同前缀/后缀（避免重叠误判）
   const hasPrefix = prefix.length > 0 && body.startsWith(prefix);

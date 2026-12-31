@@ -3,7 +3,7 @@ import { markSelfSend } from "../Chat/historyStore.js";
 
 /**
  * 增强聊天发送通道（Tier 1 & Tier 2，优先级高于 Wave 0b 的 Tier 30/40/50 兜底）：
- * - Tier 1 (priority 10: `react-fiber-setText`)：严格鸭子类型探测 `__reactFiber$` / `__reactProps$` 的 `setText` / `insertText` / `onChange`，验证落字与按钮解锁后点击发送，不可用则立即返回 false 降级；
+ * - Tier 1 (priority 10: `react-fiber-setText`)：严格限定编辑器自身 `__reactProps$` 与 <= 4 跳 Fiber 内的显式 `setText` / `insertText`（严禁收集或盲调祖先 `onChange`），验证落字与按钮解锁后点击发送，未解锁则干净回滚并降级；
  * - Tier 2 (priority 20: `slate-clipboard-paste`)：
  *   * 针对抖音 ByteDance EditorKit（`.editor-kit-container` / `.ace-line`，无 `data-slate-editor="true"`），规避不同步的合成 `ClipboardEvent("paste")`，直接走受控 `execCommand("selectAll") + execCommand("insertText")`；
  *   * 针对标准 Slate 编辑器，聚焦并清空后派发携带 `clipboardData` 的 `ClipboardEvent("paste")`（支持 `[微笑]` 表情短码）；
@@ -399,6 +399,8 @@ export function createSyntheticPasteEvent(text) {
   return fallbackEvt;
 }
 
+const MAX_FIBER_HOPS = 4;
+
 function collectFiberCandidates(editor) {
   const candidates = [];
   const seenObjs = new Set();
@@ -415,16 +417,15 @@ function collectFiberCandidates(editor) {
     };
 
     try {
+      // 严禁收集/盲调泛用 onChange（大多期望 SyntheticEvent / Slate Document 而非纯字符串）
       if (typeof obj.setText === "function") recordFn("setText", obj, obj.setText);
       if (typeof obj.insertText === "function") recordFn("insertText", obj, obj.insertText);
-      if (typeof obj.onChange === "function") recordFn("onChange", obj, obj.onChange);
 
       for (const subKey of ["editor", "controller", "instance"]) {
         const sub = obj[subKey];
         if (sub && typeof sub === "object" && !seenObjs.has(sub)) {
           if (typeof sub.setText === "function") recordFn("setText", sub, sub.setText);
           if (typeof sub.insertText === "function") recordFn("insertText", sub, sub.insertText);
-          if (typeof sub.onChange === "function") recordFn("onChange", sub, sub.onChange);
         }
       }
       if (obj.editorRef && typeof obj.editorRef === "object" && obj.editorRef.current) {
@@ -435,57 +436,50 @@ function collectFiberCandidates(editor) {
     } catch {}
   };
 
-  const seeds = [];
-  let curNode = editor;
-  for (let depth = 0; curNode && depth < 3; depth++) {
-    seeds.push(curNode.wrappedJSObject || curNode);
-    curNode = curNode.parentElement || null;
+  // 仅从编辑器自身节点探测，避免越界爬入无关祖先组件
+  const rootNode = editor.wrappedJSObject || editor;
+  let keys = [];
+  try {
+    keys = Object.keys(rootNode);
+  } catch {
+    return candidates;
   }
 
-  for (const node of seeds) {
-    let keys = [];
-    try {
-      keys = Object.keys(node);
-    } catch {
-      continue;
+  for (const k of keys) {
+    if (k.startsWith("__reactProps$")) {
+      try {
+        inspectObject(rootNode[k]);
+      } catch {}
     }
+  }
 
-    for (const k of keys) {
-      if (k.startsWith("__reactProps$")) {
-        try {
-          inspectObject(node[k]);
-        } catch {}
-      }
-    }
-
-    for (const k of keys) {
-      if (k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$")) {
-        try {
-          let fiber = node[k];
-          for (let hop = 0; fiber && hop < 15; hop++) {
-            inspectObject(fiber.memoizedProps);
-            inspectObject(fiber.pendingProps);
-            // 跳过原生 DOM 节点本身，只检查类组件/控制器 stateNode
-            if (fiber.stateNode && !isElement(fiber.stateNode)) {
-              inspectObject(fiber.stateNode);
-            }
-            fiber = fiber.return || null;
+  for (const k of keys) {
+    if (k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$")) {
+      try {
+        let fiber = rootNode[k];
+        for (let hop = 0; fiber && hop < MAX_FIBER_HOPS; hop++) {
+          inspectObject(fiber.memoizedProps);
+          inspectObject(fiber.pendingProps);
+          // 跳过原生 DOM 节点本身，只检查类组件/控制器 stateNode
+          if (fiber.stateNode && !isElement(fiber.stateNode)) {
+            inspectObject(fiber.stateNode);
           }
-        } catch {}
-      }
+          fiber = fiber.return || null;
+        }
+      } catch {}
     }
   }
 
-  // 严格按可靠性排序：setText > insertText > onChange
-  const rank = { setText: 1, insertText: 2, onChange: 3 };
+  // 严格按可靠性排序：setText > insertText
+  const rank = { setText: 1, insertText: 2 };
   candidates.sort((a, b) => (rank[a.kind] || 9) - (rank[b.kind] || 9));
   return candidates;
 }
 
 /**
  * Tier 1 (priority 10: `react-fiber-setText`)：
- * 探测 React Fiber / Props 的 `setText` / `insertText` / `onChange`，验证落字与发送按钮可用后点击发送。
- * 任何探测失败、抛错或未验证落字立即返回 `false`，平滑降级到 Tier 2。
+ * 探测编辑器自身 `__reactProps$` 及 <= 4 跳 Fiber 内的显式 `setText` / `insertText`，验证落字与发送按钮可用后点击发送。
+ * 若候选写入后未解锁发送按钮，先回滚未同步 DOM 再继续降级到 Tier 2。
  */
 export async function sendViaReactFiber(text, sendCtx = {}) {
   const signal = sendCtx.signal || null;
@@ -501,6 +495,8 @@ export async function sendViaReactFiber(text, sendCtx = {}) {
 
   for (const cand of candidates) {
     if (signal?.aborted) return false;
+    const beforePlain = readEditorPlainText(editor);
+    const beforeRich = readEditorRichText(editor);
     try {
       if (cand.kind === "insertText") {
         if (typeof cand.target?.clear === "function") {
@@ -511,24 +507,39 @@ export async function sendViaReactFiber(text, sendCtx = {}) {
       }
       cand.fn.call(cand.target, text);
     } catch {
+      if (readEditorPlainText(editor) !== beforePlain || readEditorRichText(editor) !== beforeRich) {
+        rollbackUnsyncedEditorMutation(editor, doc);
+      }
       continue;
     }
 
     await Promise.resolve();
     await waitFrameOrTick(signal, frameWaitMs);
-    if (signal?.aborted) return false;
+    if (signal?.aborted) {
+      if (readEditorPlainText(editor) !== beforePlain || readEditorRichText(editor) !== beforeRich) {
+        rollbackUnsyncedEditorMutation(editor, doc);
+      }
+      return false;
+    }
 
     if (!hasEditorSettled(editor, text)) {
+      if (readEditorPlainText(editor) !== beforePlain || readEditorRichText(editor) !== beforeRich) {
+        rollbackUnsyncedEditorMutation(editor, doc);
+      }
       continue;
     }
 
     let sendBtn = findSendButton(doc);
     if (isSendButtonDisabled(sendBtn)) {
       await waitFrameOrTick(signal, Math.max(frameWaitMs, 48));
-      if (signal?.aborted) return false;
+      if (signal?.aborted) {
+        rollbackUnsyncedEditorMutation(editor, doc);
+        return false;
+      }
       sendBtn = findSendButton(doc);
     }
     if (isSendButtonDisabled(sendBtn)) {
+      rollbackUnsyncedEditorMutation(editor, doc);
       continue;
     }
 

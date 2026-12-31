@@ -825,3 +825,93 @@ test("拖拽在 window 上释放或失去指针捕获时正确退出 is-dragging
     h.store.destroy();
   });
 });
+
+test("v0.2.3 回归：mountPanel 不急切向 document.head 注入 #dyex-toast-compat，且 livePersist 滑块 150ms 防抖并在 change/cleanup 立即落盘", async () => {
+  const { mountPanel } = await loadPanelBundle();
+  const { createSliderRow } = await import("../src/packages/Panel/ui.js");
+
+  await withMockBrowserEnv(({ document }) => {
+    const h = createMockHarness({ document });
+    const ac = new AbortController();
+    const ctrl = mountPanel(h.makeCtx(ac.signal));
+
+    // 无 #dyex-toast 时绝不急切向 document.head 注入兼容样式
+    assert.equal(h.appliedStyles.has("dyex-toast-compat"), false);
+    assert.equal(h.appliedStyles.has("dyex-panel-style"), true);
+
+    // 验证 livePersist 滑块 150ms 防抖与 change / cleanup 落盘
+    const writes = [];
+    const timers = [];
+    const cleanups = [];
+    let nextTimerId = 1;
+    const sliderCtx = {
+      getSettings: () => ({ audioGainPct: 100 }),
+      setSetting: (k, v) => {
+        writes.push([k, v]);
+        return v;
+      },
+      onSettingChange: () => () => {},
+      onCleanup: (fn) => cleanups.push(fn),
+      setTimeout: (fn, ms) => {
+        const id = nextTimerId++;
+        timers.push({ id, fn, ms, cleared: false });
+        return id;
+      },
+      clearTimeout: (id) => {
+        const t = timers.find((x) => x.id === id);
+        if (t) t.cleared = true;
+      },
+    };
+
+    const row = createSliderRow({
+      ctx: sliderCtx,
+      key: "audioGainPct",
+      min: 100,
+      max: 400,
+      step: 5,
+      livePersist: true,
+    });
+
+    // 连续拖动 3 次 input：不立即写入，前两次定时器被取消，仅保留最后一次 150ms 定时
+    row.input.value = "150";
+    row.input.dispatchEvent({ type: "input" });
+    row.input.value = "200";
+    row.input.dispatchEvent({ type: "input" });
+    row.input.value = "250";
+    row.input.dispatchEvent({ type: "input" });
+    assert.equal(writes.length, 0);
+    assert.equal(timers.length, 3);
+    assert.equal(timers[0].cleared, true);
+    assert.equal(timers[1].cleared, true);
+    assert.equal(timers[2].cleared, false);
+    assert.equal(timers[2].ms, 150);
+
+    // 150ms 触发一次落盘
+    timers[2].fn();
+    assert.deepEqual(writes, [["audioGainPct", 250]]);
+
+    // 拖动后未满 150ms 直接松手触发 change：取消待定定时器并立即落盘一次
+    row.input.value = "300";
+    row.input.dispatchEvent({ type: "input" });
+    row.input.dispatchEvent({ type: "change" });
+    assert.equal(timers[3].cleared, true);
+    assert.deepEqual(writes, [
+      ["audioGainPct", 250],
+      ["audioGainPct", 300],
+    ]);
+
+    // 拖动中关闭面板触发 cleanup：立即 flush 待定值
+    row.input.value = "350";
+    row.input.dispatchEvent({ type: "input" });
+    cleanups.forEach((fn) => fn());
+    assert.deepEqual(writes, [
+      ["audioGainPct", 250],
+      ["audioGainPct", 300],
+      ["audioGainPct", 350],
+    ]);
+
+    ctrl.dispose();
+    ac.abort();
+    h.store.destroy();
+  });
+});

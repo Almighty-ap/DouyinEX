@@ -11,16 +11,19 @@ import captureCss from "./CameraCapture.css";
 import { isElement } from "../../core/player.js";
 import { toast as fallbackToast } from "../../common/dom.js";
 import {
+  RECORD_MAX_BYTES_DEFAULT,
   acquireSafeRecordingTracks,
   buildCaptureFilename,
   clampRecordMaxSeconds,
+  classifyPixelSample,
   computeDisplayCaptureCropRect,
+  computeRecordingOptions,
   formatByteSize,
   formatDuration,
   getCaptureFormatSpec,
-  isPixelSampleBlank,
   planRecordingTracks,
   resolveSurfaceInfo,
+  resolveTargetRecordingFps,
   selectRecordingMimeType,
   stopOwnedTracksSafely,
 } from "../../lib/capture.js";
@@ -141,18 +144,26 @@ function isSecurityOrBlankError(err) {
   );
 }
 
-/** 采样 16×16 缩小画布，同时检测跨域污染（抛 SecurityError）与 WebGL 空帧 */
-function checkCanvasFrameNotBlank(sourceCanvas) {
+/** 采样 16×16 缩小画布，区分跨域污染（抛 SecurityError）、全透明未保留缓冲与不透明暗场/黑场 */
+function probeCanvasFrameKind(sourceCanvas) {
   const probe = document.createElement("canvas");
   probe.width = 16;
   probe.height = 16;
   const pCtx = probe.getContext("2d", { willReadFrequently: true });
-  if (!pCtx) return;
+  if (!pCtx) return "content";
   pCtx.drawImage(sourceCanvas, 0, 0, 16, 16);
   const imgData = pCtx.getImageData(0, 0, 16, 16);
-  if (isPixelSampleBlank(imgData.data, { treatOpaqueBlackAsBlank: true })) {
-    throw new Error("BLANK_WEBGL_FRAME");
-  }
+  return classifyPixelSample(imgData.data);
+}
+
+function waitOneAnimationFrame() {
+  return new Promise((resolve) => {
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => resolve());
+    } else {
+      setTimeout(resolve, 16);
+    }
+  });
 }
 
 function waitForOneVideoFrame(video) {
@@ -364,6 +375,7 @@ export function createCaptureController(ctx) {
   let disposed = false;
   let capturing = false;
   let recSession = null;
+  let lastCaptureRestriction = null;
   let badgeEl = null;
   let badgeTimeEl = null;
   let badgeTagEl = null;
@@ -377,20 +389,26 @@ export function createCaptureController(ctx) {
         recording: false,
         elapsedSeconds: 0,
         maxSeconds: clampRecordMaxSeconds(getSettingsFromCtx(ctx).recordMaxSeconds),
+        totalBytes: 0,
+        maxBytes: RECORD_MAX_BYTES_DEFAULT,
         mimeType: "",
         audioSource: "none",
         warnNoAudio: false,
         webRid: getCurrentWebRid(ctx),
+        lastCaptureRestriction,
       };
     }
     return {
       recording: true,
       elapsedSeconds: recSession.elapsedSeconds,
       maxSeconds: recSession.maxSeconds,
+      totalBytes: recSession.totalBytes,
+      maxBytes: recSession.maxBytes,
       mimeType: recSession.mimeType,
       audioSource: recSession.audioSource,
       warnNoAudio: recSession.warnNoAudio,
       webRid: recSession.webRid,
+      lastCaptureRestriction,
     };
   }
 
@@ -461,13 +479,31 @@ export function createCaptureController(ctx) {
       try {
         c2d.drawImage(info.element, 0, 0, info.width, info.height);
         if (info.isCanvas) {
-          checkCanvasFrameNotBlank(offscreen);
+          const preserveBuf = settings.preserveDrawingBuffer !== false;
+          let frameKind = probeCanvasFrameKind(offscreen);
+          if (frameKind === "transparent-blank") {
+            throw new Error("BLANK_WEBGL_FRAME");
+          }
+          if (frameKind === "opaque-black" && !preserveBuf) {
+            // 关闭 preserveDrawingBuffer 时先等 1 帧 rAF 重绘确认，避免误判暗场/黑场画面
+            await waitOneAnimationFrame();
+            c2d.drawImage(info.element, 0, 0, info.width, info.height);
+            frameKind = probeCanvasFrameKind(offscreen);
+            if (frameKind === "transparent-blank" || frameKind === "opaque-black") {
+              throw new Error("BLANK_WEBGL_FRAME");
+            }
+          }
         }
         const res = await exportCanvasAndDeliver(offscreen, {
           formatSpec,
           copyClipboard,
           webRid,
         });
+
+        if (lastCaptureRestriction) {
+          lastCaptureRestriction = null;
+          emitState();
+        }
 
         const clipSuffix = copyClipboard
           ? res.copied
@@ -482,17 +518,63 @@ export function createCaptureController(ctx) {
         );
         return { ...res, fallback: false };
       } catch (err) {
-        if (isSecurityOrBlankError(err) || /toBlob returned null/i.test(String(err?.message || ""))) {
-          return await captureViaDisplayMedia(info.element, {
-            formatSpec,
-            copyClipboard,
-            webRid,
-            ctx: activeCtx,
-          });
+        if (isSecurityOrBlankError(err)) {
+          const isBlank = String(err?.message || "") === "BLANK_WEBGL_FRAME";
+          const detailMsg = isBlank
+            ? "WebGL 画布缓冲为空（建议开启「保留 WebGL 绘图缓冲」并刷新），或在面板点击「标签页捕获截图」手动兜底"
+            : "画面受跨域 (CORS) 保护无法直接抓帧，可在「截图与短视频录制」面板点击「标签页捕获截图」手动兜底";
+          lastCaptureRestriction = {
+            reason: isBlank ? "blank-webgl-frame" : "cors-tainted",
+            message: detailMsg,
+            at: Date.now(),
+          };
+          emitState();
+          notify(activeCtx, detailMsg, "warn", 3800);
+          return {
+            ok: false,
+            reason: "capture-restricted",
+            detail: lastCaptureRestriction.reason,
+            canManualDisplayCapture: true,
+          };
         }
         notify(activeCtx, `截图失败：${err?.message || String(err)}`, "error", 3000);
         return { ok: false, reason: "capture-error" };
       }
+    } finally {
+      capturing = false;
+    }
+  }
+
+  /** 用户在面板显式触发的标签页捕获手动兜底（绝不在普通截图失败时自动弹出录屏授权框） */
+  async function captureViaDisplayMediaManual(callerCtx = null) {
+    const activeCtx = callerCtx || ctx;
+    if (typeof document === "undefined") {
+      return { ok: false, reason: "no-document" };
+    }
+    if (capturing) {
+      notify(activeCtx, "正在处理上一张截图，请稍候...", "info", 1600);
+      return { ok: false, reason: "busy" };
+    }
+    const settings = getSettingsFromCtx(activeCtx);
+    const formatSpec = getCaptureFormatSpec(settings.captureFormat);
+    const copyClipboard = settings.captureCopyClipboard !== false;
+    const webRid = getCurrentWebRid(activeCtx);
+    const surface = activeCtx?.player?.getMediaSurface?.() || ctx?.player?.getMediaSurface?.();
+    const info = resolveSurfaceInfo(surface);
+
+    capturing = true;
+    try {
+      const res = await captureViaDisplayMedia(info.element || null, {
+        formatSpec,
+        copyClipboard,
+        webRid,
+        ctx: activeCtx,
+      });
+      if (res?.ok && lastCaptureRestriction) {
+        lastCaptureRestriction = null;
+        emitState();
+      }
+      return res;
     } finally {
       capturing = false;
     }
@@ -638,9 +720,11 @@ export function createCaptureController(ctx) {
       session.elapsedSeconds || Math.round((Date.now() - session.startedAt) / 1000)
     );
     const chunks = session.chunks;
+    session.chunks = [];
     const mimeType = session.recorder?.mimeType || session.mimeType || "video/webm";
     const webRid = session.webRid;
     const maxSeconds = session.maxSeconds;
+    const maxBytes = session.maxBytes || RECORD_MAX_BYTES_DEFAULT;
     const activeCtx = session.ctx || ctx;
 
     cleanupSessionResources(session);
@@ -662,6 +746,7 @@ export function createCaptureController(ctx) {
     }
 
     const blob = new Blob(chunks, { type: mimeType });
+    chunks.length = 0;
     if (blob.size <= 0) {
       if (reason !== "error") {
         notify(activeCtx, "录制数据为空，未生成视频文件", "warn");
@@ -673,7 +758,14 @@ export function createCaptureController(ctx) {
     triggerBlobDownload(blob, filename);
     const sizeText = formatByteSize(blob.size);
 
-    if (reason === "max-duration") {
+    if (reason === "max-size") {
+      notify(
+        activeCtx,
+        `已达到单次录制内存上限（${formatByteSize(maxBytes)}），自动保存视频（${sizeText}）`,
+        "warn",
+        3400
+      );
+    } else if (reason === "max-duration") {
       notify(
         activeCtx,
         `已达到最长录制时长（${maxSeconds}秒），自动保存视频（${sizeText}）`,
@@ -765,13 +857,20 @@ export function createCaptureController(ctx) {
         ? enhancedStream.getAudioTracks()
         : [];
 
+    const srcVideoTrack =
+      !info.isCanvas && typeof videoEl?.srcObject?.getVideoTracks === "function"
+        ? videoEl.srcObject.getVideoTracks().find((t) => t && t.readyState !== "ended") || null
+        : null;
+    const targetFps = resolveTargetRecordingFps(srcVideoTrack, 30);
+
     const acquired = acquireSafeRecordingTracks({
       element: info.element,
       video: videoEl,
       isCanvas: info.isCanvas,
       enhancedAudioTracks,
-      fps: 30,
+      fps: targetFps,
       createCanvas: typeof activeCtx?.createCanvas === "function" ? activeCtx.createCanvas : null,
+      preferPushMode: activeCtx?.preferPushMode ?? null,
     });
 
     if (!acquired.ok) {
@@ -832,31 +931,47 @@ export function createCaptureController(ctx) {
         : null,
       { hasAudio: plan.hasAudio }
     );
+    const recorderOpts = computeRecordingOptions({
+      mimeType: preferredMime,
+      width: info.width,
+      height: info.height,
+      fps: acquired.fps || targetFps,
+      hasAudio: plan.hasAudio,
+    });
 
     let recorder = null;
     try {
-      recorder = preferredMime
-        ? new MediaRecorder(combinedStream, { mimeType: preferredMime })
-        : new MediaRecorder(combinedStream);
+      recorder = new MediaRecorder(combinedStream, recorderOpts);
     } catch {
       try {
-        recorder = new MediaRecorder(combinedStream);
-      } catch (err) {
+        recorder = preferredMime
+          ? new MediaRecorder(combinedStream, { mimeType: preferredMime })
+          : new MediaRecorder(combinedStream);
+      } catch {
         try {
-          acquired.cleanup();
-        } catch {}
-        stopOwnedTracksSafely(sessionOwnedTracks, acquired.protectedTracks, {
-          element: info.element,
-          video: videoEl,
-          enhancedAudioTracks,
-        });
-        notify(activeCtx, `初始化 MediaRecorder 失败：${err?.message || String(err)}`, "error", 3200);
-        return false;
+          recorder = new MediaRecorder(combinedStream);
+        } catch (err) {
+          try {
+            acquired.cleanup();
+          } catch {}
+          stopOwnedTracksSafely(sessionOwnedTracks, acquired.protectedTracks, {
+            element: info.element,
+            video: videoEl,
+            enhancedAudioTracks,
+          });
+          notify(activeCtx, `初始化 MediaRecorder 失败：${err?.message || String(err)}`, "error", 3200);
+          return false;
+        }
       }
     }
 
     const settings = getSettingsFromCtx(activeCtx);
     const maxSeconds = clampRecordMaxSeconds(settings.recordMaxSeconds);
+    const rawMaxBytes = Number(activeCtx?.recordMaxBytes);
+    const maxBytes =
+      Number.isFinite(rawMaxBytes) && rawMaxBytes > 0
+        ? Math.round(rawMaxBytes)
+        : RECORD_MAX_BYTES_DEFAULT;
     const webRid = getCurrentWebRid(activeCtx);
 
     const session = {
@@ -870,6 +985,8 @@ export function createCaptureController(ctx) {
       acquireCleanup: acquired.cleanup,
       acquireStrategy: acquired.strategy,
       chunks: [],
+      totalBytes: 0,
+      maxBytes,
       startedAt: Date.now(),
       elapsedSeconds: 0,
       maxSeconds,
@@ -889,6 +1006,10 @@ export function createCaptureController(ctx) {
     recorder.ondataavailable = (e) => {
       if (e?.data && e.data.size > 0) {
         session.chunks.push(e.data);
+        session.totalBytes += e.data.size;
+        if (session.totalBytes >= session.maxBytes && !session.stopping) {
+          stopRecording({ reason: "max-size" });
+        }
       }
     };
 
@@ -960,7 +1081,9 @@ export function createCaptureController(ctx) {
     if (plan.warnNoAudio) {
       notify(
         activeCtx,
-        "当前为 H.265 WASM 画布渲染，未检测到音频增强流，本次录制将仅包含画面（无声）",
+        info.isCanvas
+          ? "当前为 H.265 WASM 画布渲染，未检测到音频增强流，本次录制将仅包含画面（无声）"
+          : "当前直播流未暴露独立音频轨，本次录制将仅包含画面（无声）",
         "warn",
         3800
       );
@@ -1078,6 +1201,7 @@ export function createCaptureController(ctx) {
 
   return {
     captureScreenshot,
+    captureViaDisplayMediaManual,
     startRecording,
     stopRecording,
     toggleRecording,

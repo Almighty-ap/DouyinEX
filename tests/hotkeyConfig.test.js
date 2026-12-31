@@ -81,6 +81,21 @@ test("normalizeHotkeyCombo / parseHotkeyCombo 正确规范化修饰键顺序与�
   assert.equal(normalizeHotkeyCombo(""), "");
   assert.equal(normalizeHotkeyCombo(null), "");
 
+  // v0.2.3 回归：Plus 键规范化与解析严格幂等
+  assert.equal(normalizeHotkeyCombo("+"), "Plus");
+  assert.equal(normalizeHotkeyCombo("ctrl+plus"), "Ctrl+Plus");
+  assert.equal(normalizeHotkeyCombo("Ctrl++"), "Ctrl+Plus");
+  assert.equal(normalizeHotkeyCombo("Ctrl + +"), "Ctrl+Plus");
+  assert.equal(normalizeHotkeyCombo("Ctrl+NumpadAdd"), "Ctrl+Plus");
+  assert.equal(normalizeHotkeyCombo(normalizeHotkeyCombo("ctrl+plus")), "Ctrl+Plus");
+  assert.deepEqual(parseHotkeyCombo("ctrl+plus"), {
+    valid: true,
+    normalized: "Ctrl+Plus",
+    modifiers: ["Ctrl"],
+    key: "Plus",
+    hasModifier: true,
+  });
+
   const parsed = parseHotkeyCombo("ctrl+alt+KeyQ");
   assert.deepEqual(parsed, {
     valid: true,
@@ -607,7 +622,11 @@ test("回归：mountHotkeySettings 与 ROUTE_CHANGE 严格保留 settingKey 绑�
   assert.equal(byId.get("playback-control:recall-back"), "Ctrl+ArrowLeft");
   assert.equal(byId.get("playback-control:recall-forward"), "");
 
-  // 4. 切房触发 ROUTE_CHANGE 延迟补齐后同样不得覆写
+  // 4. 非房间路由变更不触发无意义的 200ms 延迟重绑，仅房间路由触发
+  bus.emit(EVENTS.ROUTE_CHANGE, { route: { type: "non-room", isRoom: false, key: "non-room:www" } });
+  assert.equal(scheduled.length, 0);
+
+  // 切房触发 ROUTE_CHANGE 延迟补齐后同样不得覆写
   bus.emit(EVENTS.ROUTE_CHANGE, { route: { type: "room", isRoom: true, webRid: "999" } });
   assert.equal(scheduled.length, 1);
   scheduled[0]();
@@ -624,4 +643,18 @@ test("回归：mountHotkeySettings 与 ROUTE_CHANGE 严格保留 settingKey 绑�
   assert.equal(byId.get("playback-control:recall-forward"), "Alt+ArrowRight");
 
   ac.abort();
+});
+
+test("v0.2.3 回归：内部 CLEAN_*_CSS 常量不再对外导出", async () => {
+  const mod = await import("../src/lib/hotkeyConfig.js");
+  for (const name of [
+    "CLEAN_GIFT_BAR_CSS",
+    "CLEAN_GIFT_EFFECTS_CSS",
+    "CLEAN_DYNAMIC_BG_CSS",
+    "CLEAN_PK_AND_ACTIVITY_CSS",
+    "CLEAN_SHORT_TOUCH_CSS",
+    "CLEAN_TOP_NAV_NOTICE_CSS",
+  ]) {
+    assert.equal(name in mod, false, `${name} 不应继续对外导出`);
+  }
 });

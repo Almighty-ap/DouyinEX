@@ -25,11 +25,14 @@ import {
   getAudioOnlyStream,
   detectPlayerSwitchMethods,
   sanitizeStreamUrl,
+  verifyAudioOnlySwitch,
 } from "../../lib/streamData.js";
 
 const STYLE_ID = "dyex-audio-line";
 const OVERLAY_ID = "dyex-audio-overlay";
 const ACTIVE_CLASS = "dyex-audio-only-active";
+
+const STATIC_AUDIO_ICON_SVG = `<svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>`;
 
 const AUDIO_LINE_CSS = `
 .${ACTIVE_CLASS} video,
@@ -45,7 +48,8 @@ const AUDIO_LINE_CSS = `
   display: flex;
   align-items: center;
   justify-content: center;
-  background: radial-gradient(circle at 50% 42%, rgba(36, 22, 34, 0.94) 0%, rgba(12, 12, 18, 0.98) 72%);
+  background: #0e0e14;
+  contain: strict;
   pointer-events: none;
   user-select: none;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
@@ -60,45 +64,24 @@ const AUDIO_LINE_CSS = `
   max-width: min(420px, 86%);
   padding: 24px 28px;
   border-radius: 16px;
-  background: rgba(24, 24, 32, 0.86);
+  background: #181820;
   border: 1px solid rgba(255, 255, 255, 0.12);
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
   text-align: center;
   color: #f3f4f6;
 }
 
-#${OVERLAY_ID} .dyex-ao-eq {
-  display: flex;
-  align-items: flex-end;
+#${OVERLAY_ID} .dyex-ao-icon {
+  display: inline-flex;
+  align-items: center;
   justify-content: center;
-  gap: 5px;
-  height: 30px;
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  background: rgba(254, 44, 85, 0.14);
+  border: 1px solid rgba(254, 44, 85, 0.35);
+  color: #ff7a96;
   margin-bottom: 2px;
-}
-
-#${OVERLAY_ID} .dyex-ao-eq span {
-  display: block;
-  width: 4px;
-  border-radius: 999px;
-  background: linear-gradient(180deg, #ff7a96 0%, #fe2c55 100%);
-  animation: dyex-ao-pulse 1.15s ease-in-out infinite;
-}
-
-#${OVERLAY_ID} .dyex-ao-eq span:nth-child(1) { height: 12px; animation-delay: 0s; }
-#${OVERLAY_ID} .dyex-ao-eq span:nth-child(2) { height: 24px; animation-delay: 0.18s; }
-#${OVERLAY_ID} .dyex-ao-eq span:nth-child(3) { height: 30px; animation-delay: 0.36s; }
-#${OVERLAY_ID} .dyex-ao-eq span:nth-child(4) { height: 20px; animation-delay: 0.54s; }
-#${OVERLAY_ID} .dyex-ao-eq span:nth-child(5) { height: 14px; animation-delay: 0.72s; }
-
-@keyframes dyex-ao-pulse {
-  0%, 100% { transform: scaleY(0.38); opacity: 0.72; }
-  50% { transform: scaleY(1); opacity: 1; }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  #${OVERLAY_ID} .dyex-ao-eq span { animation: none; }
 }
 
 #${OVERLAY_ID} .dyex-ao-badge {
@@ -184,10 +167,13 @@ const AUDIO_LINE_CSS = `
 let activeRoomCtx = null;
 let latestRoomEnterEntry = null;
 let busy = false;
+let busyAction = ""; // "" | "entering" | "exiting"
+let overlayRefs = null;
 const stateListeners = new Set();
 
 const runtimeState = {
   active: false,
+  busy: false,
   mode: "off", // "off" | "ao" | "fallback"
   aoStream: null,
   switchedMethod: null,
@@ -302,6 +288,160 @@ async function tryInvokeSwitchMethod(candidate, url, timeoutMs = 4000) {
   return { ok: true, error: "" };
 }
 
+function resolveActiveVideo(ctx) {
+  const fromPlayer = ctx?.player?.getVideo?.();
+  if (fromPlayer) return fromPlayer;
+  if (typeof document !== "undefined" && typeof document.querySelector === "function") {
+    return document.querySelector(".douyin-player video");
+  }
+  return null;
+}
+
+function captureMediaSnapshot(ctx, proxy) {
+  const video = resolveActiveVideo(ctx);
+  const proxyUrl = readProxyCurrentUrl(proxy);
+  if (!video || typeof video !== "object") {
+    return {
+      proxyUrl,
+      videoWidth: null,
+      videoHeight: null,
+      videoTrackCount: null,
+      decodedFrames: null,
+      currentTime: null,
+      readyState: null,
+      paused: false,
+      error: null,
+    };
+  }
+
+  let videoTrackCount = null;
+  try {
+    if (video.srcObject && typeof video.srcObject.getVideoTracks === "function") {
+      const vt = video.srcObject.getVideoTracks() || [];
+      videoTrackCount = vt.filter((t) => t && t.readyState !== "ended").length;
+    }
+  } catch {}
+
+  let decodedFrames = null;
+  try {
+    const q = typeof video.getVideoPlaybackQuality === "function" ? video.getVideoPlaybackQuality() : null;
+    if (q && Number.isFinite(Number(q.totalVideoFrames))) {
+      decodedFrames = Number(q.totalVideoFrames);
+    } else if (Number.isFinite(Number(video.webkitDecodedFrameCount))) {
+      decodedFrames = Number(video.webkitDecodedFrameCount);
+    }
+  } catch {}
+
+  const currentTime = Number(video.currentTime);
+  const readyState = Number(video.readyState);
+
+  return {
+    proxyUrl,
+    videoWidth: Number.isFinite(Number(video.videoWidth)) ? Number(video.videoWidth) : null,
+    videoHeight: Number.isFinite(Number(video.videoHeight)) ? Number(video.videoHeight) : null,
+    videoTrackCount,
+    decodedFrames,
+    currentTime: Number.isFinite(currentTime) ? currentTime : null,
+    readyState: Number.isFinite(readyState) ? readyState : null,
+    paused: Boolean(video.paused),
+    error: video.error || null,
+  };
+}
+
+/** 切流后实测验证：等待短暂可中止窗口，确认真切为 ao 且音频健康，杜绝未生效就宣称省流 */
+function verifySwitchEffect(
+  ctx,
+  proxy,
+  beforeSnap,
+  targetUrl,
+  { timeoutMs = 1800, pollMs = 300, signal = null } = {}
+) {
+  const evaluate = () => verifyAudioOnlySwitch(beforeSnap, captureMediaSnapshot(ctx, proxy), targetUrl);
+  const immediate = evaluate();
+  if (immediate.verified || immediate.reason === "media-error") {
+    return Promise.resolve(immediate);
+  }
+  if (signal?.aborted || timeoutMs <= 0) {
+    return Promise.resolve(immediate);
+  }
+
+  const video = resolveActiveVideo(ctx);
+  return new Promise((resolve) => {
+    let settled = false;
+    let pollTimer = null;
+    let endTimer = null;
+
+    const cleanup = () => {
+      if (pollTimer !== null) clearInterval(pollTimer);
+      if (endTimer !== null) clearTimeout(endTimer);
+      signal?.removeEventListener?.("abort", onAbort);
+      if (video && typeof video.removeEventListener === "function") {
+        video.removeEventListener("loadedmetadata", onCheck);
+        video.removeEventListener("emptied", onCheck);
+        video.removeEventListener("playing", onCheck);
+        video.removeEventListener("error", onCheck);
+      }
+    };
+
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(res);
+    };
+
+    const onAbort = () => finish({ verified: false, healthy: true, reason: "aborted", signals: [] });
+
+    const onCheck = () => {
+      const res = evaluate();
+      if (res.verified || res.reason === "media-error") {
+        finish(res);
+      }
+    };
+
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+    if (video && typeof video.addEventListener === "function") {
+      video.addEventListener("loadedmetadata", onCheck);
+      video.addEventListener("emptied", onCheck);
+      video.addEventListener("playing", onCheck);
+      video.addEventListener("error", onCheck);
+    }
+
+    const stepMs = Math.max(20, Number(pollMs) || 300);
+    pollTimer = setInterval(onCheck, stepMs);
+    endTimer = setTimeout(() => finish(evaluate()), Math.max(stepMs, Number(timeoutMs) || 1800));
+  });
+}
+
+function sleepAbortable(ms, signal = null) {
+  if (signal?.aborted || ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      signal?.removeEventListener?.("abort", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal?.addEventListener?.("abort", finish, { once: true });
+  });
+}
+
+function dispatchHoverEvent(el, type) {
+  if (!isElement(el) || typeof el.dispatchEvent !== "function") return;
+  try {
+    if (type.startsWith("pointer") && typeof PointerEvent === "function") {
+      el.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true }));
+    } else if (typeof MouseEvent === "function") {
+      el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true }));
+    } else if (typeof Event === "function") {
+      el.dispatchEvent(new Event(type, { bubbles: true }));
+    }
+  } catch {}
+}
+
 function getCurrentQualityLabel() {
   if (typeof document === "undefined") return null;
   const el = document.querySelector('[data-e2e="quality"]');
@@ -328,38 +468,94 @@ function getAvailableQualityOptions() {
   );
 }
 
-function clickQualityOptionByLabel(targetLabel) {
-  if (!targetLabel) return false;
-  const options = getAvailableQualityOptions();
-  const match = options.find((el) => (el.textContent || "").trim() === targetLabel);
-  if (match) {
-    try {
-      match.click();
-      return true;
-    } catch {}
+/** 若画质浮层未展开，主动派发 pointerenter/mouseenter 触发 React 挂载并短时等待（<= 1.5s） */
+async function expandQualitySelectorIfNeeded({ timeoutMs = 1500, pollMs = 100, signal = null } = {}) {
+  let options = getAvailableQualityOptions();
+  if (options.length > 0 || typeof document === "undefined" || signal?.aborted) {
+    return options;
   }
-  return false;
+
+  const qualityBtn = document.querySelector('[data-e2e="quality"]');
+  if (!isElement(qualityBtn)) return [];
+
+  const triggerTargets = [qualityBtn];
+  if (isElement(qualityBtn.parentElement)) triggerTargets.push(qualityBtn.parentElement);
+
+  for (const t of triggerTargets) {
+    dispatchHoverEvent(t, "pointerenter");
+    dispatchHoverEvent(t, "mouseenter");
+    dispatchHoverEvent(t, "mouseover");
+  }
+
+  const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 1500);
+  const step = Math.max(20, Number(pollMs) || 100);
+  while (Date.now() < deadline && !signal?.aborted) {
+    options = getAvailableQualityOptions();
+    if (options.length > 0) return options;
+    await sleepAbortable(step, signal);
+  }
+  return getAvailableQualityOptions();
 }
 
-function switchQualityToLowest() {
-  const options = getAvailableQualityOptions();
-  if (!options.length) return null;
+/** 点击目标画质项并回读 `[data-e2e="quality"]` 校验是否真实生效（未变化时诚实返回 null） */
+async function switchQualityAndVerify(
+  pickOptionFn,
+  { expandTimeoutMs = 1500, verifyTimeoutMs = 900, pollMs = 100, signal = null } = {}
+) {
+  if (typeof document === "undefined" || signal?.aborted) return null;
 
-  const current = getCurrentQualityLabel();
-  // 优先找 流畅 (ld)，再找 标清 (sd)，否则取列表最末项（最低清晰度）
-  const lowest =
-    options.find((el) => /流畅/.test(el.textContent || "")) ||
-    options.find((el) => /标清/.test(el.textContent || "")) ||
-    options[options.length - 1];
+  const before = getCurrentQualityLabel();
+  const options = await expandQualitySelectorIfNeeded({
+    timeoutMs: expandTimeoutMs,
+    pollMs,
+    signal,
+  });
+  if (!options.length || signal?.aborted) return null;
 
-  if (!lowest) return null;
-  const targetLabel = (lowest.textContent || "").trim();
-  if (targetLabel && targetLabel !== current) {
-    try {
-      lowest.click();
-    } catch {}
+  const chosen = pickOptionFn(options);
+  if (!chosen) return null;
+  const targetLabel = (chosen.textContent || "").trim();
+  if (!targetLabel) return null;
+  if (before && targetLabel === before) return targetLabel;
+
+  try {
+    chosen.click();
+  } catch {
+    return null;
   }
-  return targetLabel || null;
+
+  const deadline = Date.now() + Math.max(0, Number(verifyTimeoutMs) || 900);
+  const step = Math.max(20, Number(pollMs) || 100);
+  while (Date.now() < deadline && !signal?.aborted) {
+    const after = getCurrentQualityLabel();
+    if (after && after !== before) {
+      return after;
+    }
+    await sleepAbortable(step, signal);
+  }
+
+  const finalLabel = getCurrentQualityLabel();
+  if (finalLabel && finalLabel !== before) return finalLabel;
+  return null;
+}
+
+async function clickQualityOptionByLabel(targetLabel, opts = {}) {
+  if (!targetLabel) return false;
+  const changed = await switchQualityAndVerify(
+    (options) => options.find((el) => (el.textContent || "").trim() === targetLabel),
+    opts
+  );
+  return Boolean(changed);
+}
+
+async function switchQualityToLowest(opts = {}) {
+  return switchQualityAndVerify(
+    (options) =>
+      options.find((el) => /流畅/.test(el.textContent || "")) ||
+      options.find((el) => /标清/.test(el.textContent || "")) ||
+      options[options.length - 1],
+    opts
+  );
 }
 
 function readProxyCurrentUrl(proxy) {
@@ -380,6 +576,7 @@ function readProxyCurrentUrl(proxy) {
 }
 
 function removeOverlayFromDom() {
+  overlayRefs = null;
   if (typeof document === "undefined") return;
   document.querySelectorAll(`#${OVERLAY_ID}`).forEach((el) => {
     try {
@@ -398,11 +595,63 @@ function removeOverlayFromDom() {
   });
 }
 
+function buildOverlayViewModel() {
+  const isAo = runtimeState.mode === "ao";
+  const badgeText = isAo ? "真纯音频 ao" : "低清隐画面降级";
+  const titleText = isAo
+    ? "纯音频听播模式 — 独立 ao 纯音频流"
+    : "省电听播模式 — 低清隐画面降级";
+
+  const infoParts = [];
+  if (runtimeState.anchorName) infoParts.push(`主播：${runtimeState.anchorName}`);
+  if (runtimeState.roomTitle) infoParts.push(runtimeState.roomTitle);
+  const fallbackNote = runtimeState.lastSwitchError
+    ? "代理切流未兼容，已自动回退为"
+    : "";
+  const qualityPart = runtimeState.switchedQualityTo
+    ? `已切至「${runtimeState.switchedQualityTo}」并隐藏视频画面`
+    : "已隐藏视频画面（当前未能自动降画质）";
+
+  const subText = isAo
+    ? infoParts.length
+      ? `${infoParts.join(" · ")}（已验证通过 ${runtimeState.switchedMethod || "代理"} 切至 ao 纯音频流，省流约 85%–90%）`
+      : `已验证通过 ${runtimeState.switchedMethod || "代理"} 切换至纯音频 ao 流，大幅降低带宽与 GPU 占用`
+    : infoParts.length
+      ? `${infoParts.join(" · ")}（${fallbackNote}${qualityPart}，音频持续播放）`
+      : `${fallbackNote}${qualityPart}，音频持续播放`;
+
+  const aoUrl = runtimeState.aoStream?.url || "";
+  const showCopyAo = !isAo && Boolean(aoUrl);
+  const sig = `${isAo ? "1" : "0"}|${badgeText}|${titleText}|${subText}|${showCopyAo ? aoUrl : ""}`;
+  return { isAo, badgeText, titleText, subText, showCopyAo, sig };
+}
+
+function patchOverlayNodes(refs, vm) {
+  if (!refs || refs.lastSig === vm.sig) return;
+  refs.badge.className = `dyex-ao-badge ${vm.isAo ? "is-ao" : "is-fallback"}`;
+  refs.badge.textContent = vm.badgeText;
+  refs.title.textContent = vm.titleText;
+  refs.sub.textContent = vm.subText;
+  refs.copyAoBtn.style.display = vm.showCopyAo ? "" : "none";
+  refs.lastSig = vm.sig;
+}
+
 function ensureOverlayInDom(ctx = activeRoomCtx) {
   if (!runtimeState.active || typeof document === "undefined") return;
   const target = ctx || activeRoomCtx;
   const container = target?.player?.getPlayerContainer?.() || document.querySelector(".douyin-player");
   if (!isElement(container)) return;
+
+  const vm = buildOverlayViewModel();
+
+  // 快路径：覆盖层已在目标容器内挂载时仅按需原地更新文本/按钮可见性，严禁 replaceChildren 破坏按钮与交互
+  if (overlayRefs && overlayRefs.overlay.isConnected && overlayRefs.container === container) {
+    if (!container.classList.contains(ACTIVE_CLASS)) {
+      container.classList.add(ACTIVE_CLASS);
+    }
+    patchOverlayNodes(overlayRefs, vm);
+    return;
+  }
 
   target?.styles?.applyStyle?.(document.head, STYLE_ID, AUDIO_LINE_CSS);
   container.classList.add(ACTIVE_CLASS);
@@ -419,58 +668,32 @@ function ensureOverlayInDom(ctx = activeRoomCtx) {
     container.style.position = "relative";
   }
 
-  let overlay = container.querySelector(`#${OVERLAY_ID}`);
-  if (!overlay) {
-    overlay = document.createElement("div");
-    overlay.id = OVERLAY_ID;
-    overlay.setAttribute("role", "region");
-    overlay.setAttribute("aria-label", "纯音频听播模式");
-    container.appendChild(overlay);
+  const stale = container.querySelector(`#${OVERLAY_ID}`);
+  if (stale) {
+    try {
+      stale.remove();
+    } catch {}
   }
 
-  const isAo = runtimeState.mode === "ao";
-  const badgeText = isAo ? "真纯音频 ao" : "低清隐画面降级";
-  const titleText = isAo
-    ? "纯音频听播模式 — 独立 ao 纯音频流"
-    : "省电听播模式 — 低清隐画面降级";
-
-  const infoParts = [];
-  if (runtimeState.anchorName) infoParts.push(`主播：${runtimeState.anchorName}`);
-  if (runtimeState.roomTitle) infoParts.push(runtimeState.roomTitle);
-  const fallbackNote = runtimeState.lastSwitchError
-    ? "代理切流未兼容，已自动回退为"
-    : "";
-  const subText = isAo
-    ? infoParts.length
-      ? `${infoParts.join(" · ")}（已通过 ${runtimeState.switchedMethod || "代理"} 切至 ao 纯音频流，省流约 85%–90%）`
-      : `已通过 ${runtimeState.switchedMethod || "代理"} 切换至纯音频 ao 流，大幅降低带宽与 GPU 占用`
-    : infoParts.length
-      ? `${infoParts.join(" · ")}（${fallbackNote}${runtimeState.switchedQualityTo ? `已切至「${runtimeState.switchedQualityTo}」并` : "已"}隐藏视频画面，音频持续播放）`
-      : `${fallbackNote}${runtimeState.switchedQualityTo ? `已切换至最低画质「${runtimeState.switchedQualityTo}」并` : "已"}隐藏视频画面，音频持续播放`;
-
-  overlay.replaceChildren();
+  const overlay = document.createElement("div");
+  overlay.id = OVERLAY_ID;
+  overlay.setAttribute("role", "region");
+  overlay.setAttribute("aria-label", "纯音频听播模式");
 
   const card = document.createElement("div");
   card.className = "dyex-ao-card";
 
-  const eq = document.createElement("div");
-  eq.className = "dyex-ao-eq";
-  eq.setAttribute("aria-hidden", "true");
-  for (let i = 0; i < 5; i++) {
-    eq.appendChild(document.createElement("span"));
-  }
+  const icon = document.createElement("div");
+  icon.className = "dyex-ao-icon";
+  icon.setAttribute("aria-hidden", "true");
+  icon.innerHTML = STATIC_AUDIO_ICON_SVG;
 
   const badge = document.createElement("span");
-  badge.className = `dyex-ao-badge ${isAo ? "is-ao" : "is-fallback"}`;
-  badge.textContent = badgeText;
-
   const title = document.createElement("p");
   title.className = "dyex-ao-title";
-  title.textContent = titleText;
 
   const sub = document.createElement("p");
   sub.className = "dyex-ao-sub";
-  sub.textContent = subText;
 
   const actions = document.createElement("div");
   actions.className = "dyex-ao-actions";
@@ -482,33 +705,46 @@ function ensureOverlayInDom(ctx = activeRoomCtx) {
   exitBtn.addEventListener("click", (e) => {
     e.preventDefault();
     e.stopPropagation();
-    disableAudioLine(target);
+    disableAudioLine(activeRoomCtx || target);
   });
   actions.appendChild(exitBtn);
 
-  if (!isAo && runtimeState.aoStream?.url) {
-    const copyAoBtn = document.createElement("button");
-    copyAoBtn.type = "button";
-    copyAoBtn.className = "dyex-ao-btn";
-    copyAoBtn.textContent = "复制 ao 纯音频流";
-    copyAoBtn.addEventListener("click", async (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      try {
-        await copyText(runtimeState.aoStream.url);
-        showToast(target, "已复制纯音频 ao 流地址（可用 PotPlayer 打开）", "success");
-      } catch {
-        showToast(target, "剪贴板写入失败", "error");
-      }
-    });
-    actions.appendChild(copyAoBtn);
-  }
+  const copyAoBtn = document.createElement("button");
+  copyAoBtn.type = "button";
+  copyAoBtn.className = "dyex-ao-btn";
+  copyAoBtn.textContent = "复制 ao 纯音频流";
+  copyAoBtn.addEventListener("click", async (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const url = runtimeState.aoStream?.url;
+    if (!url) return;
+    try {
+      await copyText(url);
+      showToast(activeRoomCtx || target, "已复制纯音频 ao 流地址（可用 PotPlayer 打开）", "success");
+    } catch {
+      showToast(activeRoomCtx || target, "剪贴板写入失败", "error");
+    }
+  });
+  actions.appendChild(copyAoBtn);
 
-  card.append(eq, badge, title, sub, actions);
+  card.append(icon, badge, title, sub, actions);
   overlay.appendChild(card);
+  container.appendChild(overlay);
+
+  overlayRefs = {
+    overlay,
+    container,
+    badge,
+    title,
+    sub,
+    exitBtn,
+    copyAoBtn,
+    lastSig: "",
+  };
+  patchOverlayNodes(overlayRefs, vm);
 }
 
-/** 开启纯音频听播模式（Tier 1 真 ao 切流 → Tier 2 低清隐画面自动优雅降级） */
+/** 开启纯音频听播模式（Tier 1 真 ao 切流实测验证 → Tier 2 低清隐画面自动优雅降级） */
 export async function enableAudioLine(triggerCtx = null) {
   if (busy) return false;
   const ctx = activeRoomCtx || triggerCtx;
@@ -516,6 +752,9 @@ export async function enableAudioLine(triggerCtx = null) {
   if (runtimeState.active) return true;
 
   busy = true;
+  busyAction = "entering";
+  runtimeState.busy = true;
+  notifyState(ctx);
   try {
     const { bundle, aoStream, proxy, switchMethods } = probeCapabilities(ctx);
     const prevQuality = getCurrentQualityLabel();
@@ -531,35 +770,66 @@ export async function enableAudioLine(triggerCtx = null) {
     runtimeState.lastSwitchError = "";
     runtimeState.switchedQualityTo = null;
 
-    // Tier 1：尝试通过播放器代理安全切流至真纯音频 ao（严禁使用裸 <audio>，失败即优雅回退 Tier 2）
+    // Tier 1：尝试通过播放器代理安全切流至真纯音频 ao，并实测校验是否真实生效
     const attemptedNames = [];
     let lastSwitchError = "";
+    const verifyTimeoutMs = ctx?.aoVerifyTimeoutMs ?? 1800;
+    const verifyPollMs = ctx?.aoVerifyPollMs ?? 300;
     if (aoStream?.url && switchMethods.length > 0) {
       for (const candidate of switchMethods) {
+        if (ctx.signal?.aborted) return false;
         attemptedNames.push(candidate.name);
+        const beforeSnap = captureMediaSnapshot(ctx, proxy);
         const attempt = await tryInvokeSwitchMethod(candidate, aoStream.url);
         if (attempt.ok) {
-          runtimeState.active = true;
-          runtimeState.mode = "ao";
-          runtimeState.switchedMethod = candidate.name;
-          runtimeState.switchVerified = true;
-          runtimeState.lastSwitchError = "";
-          runtimeState.reason = `已通过 ${candidate.name} 切至纯音频 ao (${aoStream.line}/${aoStream.protocol.toUpperCase()})`;
-          ensureOverlayInDom(ctx);
-          notifyState(ctx);
-          showToast(
-            triggerCtx || ctx,
-            `已开启纯音频听播（真纯音频 ao · ${candidate.name}，省流约 85%–90%）`,
-            "success"
-          );
-          return true;
+          const check = await verifySwitchEffect(ctx, proxy, beforeSnap, aoStream.url, {
+            timeoutMs: verifyTimeoutMs,
+            pollMs: verifyPollMs,
+            signal: ctx.signal,
+          });
+          if (check.verified) {
+            runtimeState.active = true;
+            runtimeState.mode = "ao";
+            runtimeState.switchedMethod = candidate.name;
+            runtimeState.switchVerified = true;
+            runtimeState.lastSwitchError = "";
+            runtimeState.reason = `已验证通过 ${candidate.name} 切至纯音频 ao (${aoStream.line}/${aoStream.protocol.toUpperCase()})`;
+            ensureOverlayInDom(ctx);
+            showToast(
+              triggerCtx || ctx,
+              `已开启纯音频听播（已验证真纯音频 ao · ${candidate.name}，省流约 85%–90%）`,
+              "success"
+            );
+            return true;
+          }
+          lastSwitchError = `${candidate.name}: ${check.reason}`;
+          // 若切流导致媒体报错/断流，立即尝试恢复原流避免失声
+          if (!check.healthy) {
+            if (prevUrl) {
+              await tryInvokeSwitchMethod(candidate, prevUrl, 2000);
+            } else if (proxy && typeof proxy.refresh === "function") {
+              try {
+                proxy.refresh();
+              } catch {}
+            }
+          }
+        } else {
+          lastSwitchError = `${candidate.name}: ${attempt.error}`;
         }
-        lastSwitchError = `${candidate.name}: ${attempt.error}`;
       }
     }
 
-    // Tier 2：自动优雅降级（切至最低免登录画质 ld/sd + 视觉隐藏画面 + 暗色省电听播覆盖层）
-    const lowestLabel = switchQualityToLowest();
+    if (ctx.signal?.aborted) return false;
+
+    // Tier 2：自动优雅降级（先展开画质浮层再切最低免登录画质并校验是否生效 + 视觉隐藏画面 + 低功耗纯色覆盖层）
+    const lowestLabel = await switchQualityToLowest({
+      expandTimeoutMs: ctx?.qualityExpandTimeoutMs ?? 1500,
+      verifyTimeoutMs: ctx?.qualityVerifyTimeoutMs ?? 900,
+      pollMs: ctx?.qualityPollMs ?? 100,
+      signal: ctx.signal,
+    });
+    if (ctx.signal?.aborted) return false;
+
     runtimeState.active = true;
     runtimeState.mode = "fallback";
     runtimeState.switchVerified = false;
@@ -568,25 +838,27 @@ export async function enableAudioLine(triggerCtx = null) {
     runtimeState.reason = !aoStream?.url
       ? "房间流未返回 ao 档位，已降级为低清隐画面"
       : attemptedNames.length > 0
-        ? `代理切流未兼容（${attemptedNames.join("/")}），已自动降级为低清隐画面`
+        ? `代理切流未验证生效（${attemptedNames.join("/")}），已自动降级为低清隐画面`
         : "播放器未暴露切流接口，已降级为低清隐画面";
 
     ensureOverlayInDom(ctx);
-    notifyState(ctx);
     showToast(
       triggerCtx || ctx,
       attemptedNames.length > 0
         ? lowestLabel
-          ? `代理切流未兼容，已自动降级为低清「${lowestLabel}」隐画面听播`
-          : "代理切流未兼容，已自动降级为低清隐画面听播"
+          ? `代理切流未生效，已自动降级为低清「${lowestLabel}」隐画面听播`
+          : "代理切流未生效，已隐藏视频画面听播（未能自动降画质）"
         : lowestLabel
           ? `已开启省电听播模式（低清「${lowestLabel}」隐画面降级）`
-          : "已开启省电听播模式（低清隐画面降级）",
+          : "已开启省电听播模式（已隐藏画面，未能自动降画质）",
       "success"
     );
     return true;
   } finally {
     busy = false;
+    busyAction = "";
+    runtimeState.busy = false;
+    notifyState(ctx);
   }
 }
 
@@ -618,6 +890,9 @@ export async function disableAudioLine(triggerCtx = null, { silent = false } = {
   }
 
   busy = true;
+  busyAction = "exiting";
+  runtimeState.busy = true;
+  notifyState(ctx);
   try {
     if (prevMode === "ao") {
       const proxy = ctx?.player?.getPlayerProxy?.() || null;
@@ -632,7 +907,12 @@ export async function disableAudioLine(triggerCtx = null, { silent = false } = {
         restored = res.ok;
       }
       if (!restored && prevQuality) {
-        restored = clickQualityOptionByLabel(prevQuality);
+        restored = await clickQualityOptionByLabel(prevQuality, {
+          expandTimeoutMs: ctx?.qualityExpandTimeoutMs ?? 1500,
+          verifyTimeoutMs: ctx?.qualityVerifyTimeoutMs ?? 900,
+          pollMs: ctx?.qualityPollMs ?? 100,
+          signal: ctx?.signal,
+        });
       }
       if (!restored && proxy && typeof proxy.refresh === "function") {
         try {
@@ -642,14 +922,21 @@ export async function disableAudioLine(triggerCtx = null, { silent = false } = {
     } else if (prevMode === "fallback" && prevQuality) {
       const current = getCurrentQualityLabel();
       if (current !== prevQuality) {
-        clickQualityOptionByLabel(prevQuality);
+        await clickQualityOptionByLabel(prevQuality, {
+          expandTimeoutMs: ctx?.qualityExpandTimeoutMs ?? 1500,
+          verifyTimeoutMs: ctx?.qualityVerifyTimeoutMs ?? 900,
+          pollMs: ctx?.qualityPollMs ?? 100,
+          signal: ctx?.signal,
+        });
       }
     }
   } finally {
     busy = false;
+    busyAction = "";
+    runtimeState.busy = false;
+    notifyState(ctx);
   }
 
-  notifyState(ctx);
   if (!silent) {
     showToast(
       triggerCtx || ctx,
@@ -780,8 +1067,16 @@ const audioLineModule = defineModule({
 
         const toggleBtn = document.createElement("button");
         toggleBtn.type = "button";
+        const isBusy = !!runtimeState.busy;
+        toggleBtn.disabled = isBusy;
         toggleBtn.className = isActive ? "dyex-btn dyex-btn-danger" : "dyex-btn dyex-btn-primary";
-        toggleBtn.textContent = isActive ? "退出听播模式（恢复画质）" : "开启纯音频听播";
+        toggleBtn.textContent = isBusy
+          ? busyAction === "exiting"
+            ? "正在退出..."
+            : "探测 / 切换中..."
+          : isActive
+            ? "退出听播模式（恢复画质）"
+            : "开启纯音频听播";
         toggleBtn.addEventListener("click", () => toggleAudioLine(ctx));
         btnRow.appendChild(toggleBtn);
 
@@ -865,11 +1160,11 @@ const audioLineModule = defineModule({
       ctx.onCleanup(offEnter);
     }
 
-    // 守护覆盖层，防止 React 重绘播放器容器后丢失
+    // 守护覆盖层，仅在 React 重绘导致覆盖层脱离文档时重新挂回（零周期性 DOM 重建）
     ctx.setInterval(() => {
-      if (runtimeState.active) {
-        ensureOverlayInDom(ctx);
-      }
+      if (!runtimeState.active) return;
+      if (overlayRefs && overlayRefs.overlay.isConnected) return;
+      ensureOverlayInDom(ctx);
     }, 1500);
 
     // 切房 / 离房时彻底清理状态、覆盖层与样式

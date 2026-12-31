@@ -232,7 +232,10 @@ function renderBackupAndResetSection(container, ctx) {
   exportRow.append(exportFileBtn, copyJsonBtn);
 
   // ==================== 2. 导入配置（文件 + 粘贴 JSON） ====================
-  const selectedShardSet = new Set(KNOWN_SHARD_KEYS);
+  // 隐藏尚未落地的 Plan B 分片芯片（dyex:followWatch / dyex:roomPrefs），保持导入校验层兼容
+  const UNIMPLEMENTED_SHARD_KEYS = new Set(["dyex:followWatch", "dyex:roomPrefs"]);
+  const VISIBLE_SHARD_KEYS = KNOWN_SHARD_KEYS.filter((k) => !UNIMPLEMENTED_SHARD_KEYS.has(k));
+  const selectedShardSet = new Set(VISIBLE_SHARD_KEYS);
 
   const fileInput = ui.el("input", {
     type: "file",
@@ -257,7 +260,7 @@ function renderBackupAndResetSection(container, ctx) {
 
   const applyRawImportText = (rawText) => {
     const allowedShards =
-      selectedShardSet.size === KNOWN_SHARD_KEYS.length ? null : Array.from(selectedShardSet);
+      selectedShardSet.size === VISIBLE_SHARD_KEYS.length ? null : Array.from(selectedShardSet);
     const validation = validateBackupPayload(rawText, {
       knownSettingSchema: ctx.storage?.schema || null,
       allowedShards,
@@ -338,7 +341,7 @@ function renderBackupAndResetSection(container, ctx) {
   });
 
   const shardChipsWrap = ui.el("div", { className: "dyex-row-inline" });
-  for (const shardKey of KNOWN_SHARD_KEYS) {
+  for (const shardKey of VISIBLE_SHARD_KEYS) {
     const meta = SHARD_METADATA[shardKey];
     const chip = ui.createChip({
       label: meta?.label || shardKey,
@@ -437,7 +440,8 @@ function renderBackupAndResetSection(container, ctx) {
 
   const disarmResetButton = () => {
     if (disarmTimer) {
-      clearTimeout(disarmTimer);
+      if (typeof ctx.clearTimeout === "function") ctx.clearTimeout(disarmTimer);
+      else clearTimeout(disarmTimer);
       disarmTimer = null;
     }
     resetArmed = false;
@@ -500,7 +504,8 @@ function renderBackupAndResetSection(container, ctx) {
 
   return () => {
     if (disarmTimer) {
-      clearTimeout(disarmTimer);
+      if (typeof ctx.clearTimeout === "function") ctx.clearTimeout(disarmTimer);
+      else clearTimeout(disarmTimer);
       disarmTimer = null;
     }
   };
@@ -508,7 +513,7 @@ function renderBackupAndResetSection(container, ctx) {
 
 function renderAboutSection(container, ctx) {
   const ui = ctx.ui;
-  const version = ctx.version || "0.2.0";
+  const version = ctx.version || "0.2.3";
   const activeModules = ctx.registry?.getActiveModules?.() || [];
   const preemptedModules = ctx.registry?.getPreemptedModules?.() || [];
   const currentRoute = ctx.router?.getCurrentRoute?.() || ctx.route || null;

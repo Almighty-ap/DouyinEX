@@ -15,7 +15,8 @@ import {
   DM_SPEED_DEFAULT,
 } from "../lib/barrage.js";
 import { normalizeFavorites } from "../lib/favorites.js";
-import { normalizeHistory } from "../lib/history.js";
+import { HISTORY_CAPACITY_MAX, normalizeHistory } from "../lib/history.js";
+import { error as logError, warnOncePerKey } from "./log.js";
 
 export const SCHEMA_VERSION = 2;
 
@@ -40,6 +41,11 @@ export const SHARD_DEFAULTS = Object.freeze({
   [STORAGE_KEYS.FOLLOW_WATCH]: () => [],
   [STORAGE_KEYS.ROOM_PREFS]: () => ({}),
 });
+
+const UNUSED_WATCH_SHARDS = new Set([
+  STORAGE_KEYS.FOLLOW_WATCH,
+  STORAGE_KEYS.ROOM_PREFS,
+]);
 
 const AREA_KEYS = DM_AREAS.map((a) => a.key);
 
@@ -89,7 +95,7 @@ export const BASE_SETTINGS_SCHEMA = Object.freeze({
     type: "array",
     default: () => [],
     storage: STORAGE_KEYS.HISTORY,
-    normalize: normalizeHistory,
+    normalize: (raw) => normalizeHistory(raw, HISTORY_CAPACITY_MAX),
   },
 });
 
@@ -172,9 +178,8 @@ export function createMemoryBackend(initial = {}, { mode = "gm" } = {}) {
       return map.has(key) ? structuredClone(map.get(key)) : fallback;
     },
     set(key, value) {
-      const oldVal = map.has(key) ? structuredClone(map.get(key)) : undefined;
       map.set(key, structuredClone(value));
-      return oldVal;
+      return true;
     },
     has(key) {
       return map.has(key);
@@ -244,7 +249,11 @@ export function createRuntimeBackend() {
       set(key, value) {
         try {
           GM_setValue(key, value);
-        } catch {}
+          return true;
+        } catch (err) {
+          warnOncePerKey(`storage:gmSet:${key}`, `GM_setValue failed for ${key}`, err);
+          return false;
+        }
       },
       has(key) {
         try {
@@ -295,7 +304,11 @@ export function createRuntimeBackend() {
     set(key, value) {
       try {
         localStorage.setItem(key, JSON.stringify(value));
-      } catch {}
+        return true;
+      } catch (err) {
+        warnOncePerKey(`storage:lsSet:${key}`, `localStorage.setItem failed for ${key}`, err);
+        return false;
+      }
     },
     has(key) {
       try {
@@ -325,9 +338,16 @@ export function createRuntimeBackend() {
         try {
           oldVal = e.oldValue === null ? undefined : JSON.parse(e.oldValue);
         } catch {}
-        try {
-          newVal = e.newValue === null ? undefined : JSON.parse(e.newValue);
-        } catch {}
+        if (e.newValue === null) {
+          newVal = undefined;
+        } else {
+          try {
+            newVal = JSON.parse(e.newValue);
+          } catch (err) {
+            warnOncePerKey(`storage:lsParse:${key}`, `ignored malformed storage event for ${key}`, err);
+            return;
+          }
+        }
         fn(key, oldVal, newVal, true);
       };
       window.addEventListener("storage", handler);
@@ -345,7 +365,46 @@ export function createStorage({ backend = createRuntimeBackend(), schema = {} } 
   const shardListeners = new Map(); // shardKey -> Set<fn>
   const backendUnsubs = new Map(); // storageKey -> unsubFn
   let cache = null;
+  let cachedSnapshot = null;
   let migratedChecked = false;
+
+  function invalidateSnapshot() {
+    cachedSnapshot = null;
+  }
+
+  function buildImmutableSnapshot(obj) {
+    const snap = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (Array.isArray(v)) {
+        snap[k] = Object.freeze([...v]);
+      } else if (isPlainObject(v)) {
+        snap[k] = Object.freeze({ ...v });
+      } else {
+        snap[k] = v;
+      }
+    }
+    return Object.freeze(snap);
+  }
+
+  function emitListeners(set, label, ...args) {
+    if (!set || set.size === 0) return;
+    for (const fn of Array.from(set)) {
+      try {
+        fn(...args);
+      } catch (err) {
+        logError("storage", `${label} listener threw`, err);
+      }
+    }
+  }
+
+  function hasKey(storageKey) {
+    if (typeof backend.has === "function") {
+      try {
+        return !!backend.has(storageKey);
+      } catch {}
+    }
+    return backend.get(storageKey, undefined) !== undefined;
+  }
 
   function getShardDefault(shardKey) {
     const fn = SHARD_DEFAULTS[shardKey];
@@ -405,6 +464,29 @@ export function createStorage({ backend = createRuntimeBackend(), schema = {} } 
       core[k] = v;
     }
     return core;
+  }
+
+  /**
+   * 跨标签页防 Lost-Update 合并落盘：
+   * 写入前先读取后端最新 `dyex:settings`，仅覆盖本次变更键，避免覆盖其他标签页并发修改的不同键。
+   */
+  function persistCoreSettings(stateObj, changedKeys = null) {
+    const sharded = getShardedFieldMap();
+    if (Array.isArray(changedKeys) && changedKeys.length > 0) {
+      const latestRaw = backend.get(STORAGE_KEYS.SETTINGS, null);
+      const merged = isPlainObject(latestRaw)
+        ? { ...latestRaw, schemaVersion: SCHEMA_VERSION }
+        : splitSettingsForPersist(stateObj);
+      for (const shardedField of sharded.keys()) {
+        delete merged[shardedField];
+      }
+      for (const k of changedKeys) {
+        if (k === "schemaVersion" || sharded.has(k)) continue;
+        merged[k] = stateObj[k];
+      }
+      return backend.set(STORAGE_KEYS.SETTINGS, merged);
+    }
+    return backend.set(STORAGE_KEYS.SETTINGS, splitSettingsForPersist(stateObj));
   }
 
   /**
@@ -477,12 +559,15 @@ export function createStorage({ backend = createRuntimeBackend(), schema = {} } 
     delete coreSettings.roomPrefs;
 
     backend.set(STORAGE_KEYS.SETTINGS, coreSettings);
-    backend.set(STORAGE_KEYS.FAVORITES, favorites);
-    backend.set(STORAGE_KEYS.HISTORY, history);
-    backend.set(STORAGE_KEYS.BLACKLIST, blacklist);
-    backend.set(STORAGE_KEYS.LOOP_PRESETS, migratedLoopPresets);
-    backend.set(STORAGE_KEYS.FOLLOW_WATCH, followWatch);
-    backend.set(STORAGE_KEYS.ROOM_PREFS, roomPrefs);
+    const setShardIfMissing = (shardKey, val) => {
+      if (!hasKey(shardKey)) backend.set(shardKey, val);
+    };
+    setShardIfMissing(STORAGE_KEYS.FAVORITES, favorites);
+    setShardIfMissing(STORAGE_KEYS.HISTORY, history);
+    setShardIfMissing(STORAGE_KEYS.BLACKLIST, blacklist);
+    setShardIfMissing(STORAGE_KEYS.LOOP_PRESETS, migratedLoopPresets);
+    setShardIfMissing(STORAGE_KEYS.FOLLOW_WATCH, followWatch);
+    setShardIfMissing(STORAGE_KEYS.ROOM_PREFS, roomPrefs);
     backend.set(STORAGE_KEYS.META, {
       schemaVersion: SCHEMA_VERSION,
       migratedFrom: 1,
@@ -492,53 +577,74 @@ export function createStorage({ backend = createRuntimeBackend(), schema = {} } 
     return { migrated: true, from: 1, to: SCHEMA_VERSION };
   }
 
+  function watchStorageKey(storageKey) {
+    if (typeof backend.addChangeListener !== "function") return;
+    if (backendUnsubs.has(storageKey)) return;
+    const unsub = backend.addChangeListener(storageKey, (_name, _oldVal, newVal, remote) => {
+      if (!remote) return;
+      if (storageKey === STORAGE_KEYS.SETTINGS) {
+        if (newVal === undefined || !isPlainObject(newVal)) {
+          warnOncePerKey(
+            "storage:remoteSettingsInvalid",
+            "ignored invalid remote settings payload"
+          );
+          return;
+        }
+        const prev = cache ? { ...cache } : load();
+        const mergedRaw = { ...newVal };
+        for (const [fieldKey] of getShardedFieldMap()) {
+          mergedRaw[fieldKey] = prev[fieldKey];
+        }
+        const next = normalizeSettingsObject(mergedRaw);
+        cache = next;
+        invalidateSnapshot();
+        const allKeys = new Set([...Object.keys(prev), ...Object.keys(next)]);
+        const sharded = getShardedFieldMap();
+        for (const k of allKeys) {
+          if (sharded.has(k) || k === "schemaVersion") continue;
+          if (JSON.stringify(prev[k]) !== JSON.stringify(next[k])) {
+            emitListeners(settingListeners, `setting(${k})`, k, next[k], { remote: true });
+          }
+        }
+        return;
+      }
+
+      if (newVal === undefined) {
+        warnOncePerKey(
+          `storage:remoteShardInvalid:${storageKey}`,
+          `ignored undefined remote shard payload for ${storageKey}`
+        );
+        return;
+      }
+
+      // 分片键远端同步
+      const normalizedShardVal = normalizeShardValue(storageKey, newVal);
+      if (cache) {
+        for (const [fieldKey, shardKey] of getShardedFieldMap()) {
+          if (shardKey === storageKey) {
+            cache[fieldKey] = normalizedShardVal;
+            invalidateSnapshot();
+            emitListeners(settingListeners, `setting(${fieldKey})`, fieldKey, normalizedShardVal, {
+              remote: true,
+            });
+          }
+        }
+      }
+      emitListeners(shardListeners.get(storageKey), `shard(${storageKey})`, normalizedShardVal, {
+        remote: true,
+        key: storageKey,
+      });
+    });
+    backendUnsubs.set(storageKey, unsub);
+  }
+
   function ensureSyncWatchers() {
     if (typeof backend.addChangeListener !== "function") return;
 
-    const watchKey = (storageKey) => {
-      if (backendUnsubs.has(storageKey)) return;
-      const unsub = backend.addChangeListener(storageKey, (_name, _oldVal, newVal, remote) => {
-        if (!remote) return;
-        if (storageKey === STORAGE_KEYS.SETTINGS) {
-          const prev = cache ? { ...cache } : load();
-          const mergedRaw = { ...(isPlainObject(newVal) ? newVal : {}) };
-          for (const [fieldKey, shardKey] of getShardedFieldMap()) {
-            mergedRaw[fieldKey] = prev[fieldKey];
-          }
-          const next = normalizeSettingsObject(mergedRaw);
-          cache = next;
-          const allKeys = new Set([...Object.keys(prev), ...Object.keys(next)]);
-          const sharded = getShardedFieldMap();
-          for (const k of allKeys) {
-            if (sharded.has(k) || k === "schemaVersion") continue;
-            if (JSON.stringify(prev[k]) !== JSON.stringify(next[k])) {
-              settingListeners.forEach((fn) => fn(k, next[k], { remote: true }));
-            }
-          }
-          return;
-        }
-
-        // 分片键远端同步
-        const normalizedShardVal = normalizeShardValue(storageKey, newVal);
-        if (cache) {
-          for (const [fieldKey, shardKey] of getShardedFieldMap()) {
-            if (shardKey === storageKey) {
-              cache[fieldKey] = normalizedShardVal;
-              settingListeners.forEach((fn) => fn(fieldKey, normalizedShardVal, { remote: true }));
-            }
-          }
-        }
-        const listeners = shardListeners.get(storageKey);
-        if (listeners) {
-          listeners.forEach((fn) => fn(normalizedShardVal, { remote: true, key: storageKey }));
-        }
-      });
-      backendUnsubs.set(storageKey, unsub);
-    };
-
-    watchKey(STORAGE_KEYS.SETTINGS);
+    watchStorageKey(STORAGE_KEYS.SETTINGS);
     for (const shardKey of getAllKnownShardKeys()) {
-      watchKey(shardKey);
+      if (UNUSED_WATCH_SHARDS.has(shardKey)) continue;
+      watchStorageKey(shardKey);
     }
   }
 
@@ -566,11 +672,37 @@ export function createStorage({ backend = createRuntimeBackend(), schema = {} } 
     }
 
     cache = normalizeSettingsObject(combined);
+    invalidateSnapshot();
     return cache;
   }
 
+  /**
+   * 极轻 Stage 1 单键读取：未加载全量缓存时直接读取核心设置，不触发迁移、分片读取或跨页监听挂载。
+   */
+  function peekFlag(key, fallback = undefined) {
+    if (cache) {
+      return cache[key] !== undefined ? cache[key] : fallback;
+    }
+    const rawSettings = backend.get(STORAGE_KEYS.SETTINGS, null);
+    const src = isPlainObject(rawSettings)
+      ? rawSettings
+      : typeof backend.getLegacy === "function"
+        ? backend.getLegacy()
+        : null;
+    const fieldSchema = fullSchema[key];
+    if (isPlainObject(src) && Object.prototype.hasOwnProperty.call(src, key) && src[key] !== undefined) {
+      return fieldSchema ? normalizeFieldValue(key, src[key], fieldSchema) : src[key];
+    }
+    if (fallback !== undefined) return fallback;
+    return fieldSchema ? cloneDefault(fieldSchema.default) : undefined;
+  }
+
   function getSettings() {
-    return load();
+    const s = load();
+    if (!cachedSnapshot) {
+      cachedSnapshot = buildImmutableSnapshot(s);
+    }
+    return cachedSnapshot;
   }
 
   function setSetting(key, value) {
@@ -579,6 +711,7 @@ export function createStorage({ backend = createRuntimeBackend(), schema = {} } 
     let normalizedVal = fieldSchema ? normalizeFieldValue(key, value, fieldSchema) : value;
 
     const notifications = [];
+    const changedCoreKeys = [];
 
     // BUG-5 跨字段不变量：loopMin / loopMax 协同校验
     if (key === "loopMax" && typeof s.loopMin === "number" && normalizedVal < s.loopMin) {
@@ -590,38 +723,122 @@ export function createStorage({ backend = createRuntimeBackend(), schema = {} } 
     const peerChanged = !!(peer && s[peer]);
     if (peerChanged) {
       s[peer] = false;
+      changedCoreKeys.push(peer);
       notifications.push([peer, false]);
     }
 
     s[key] = normalizedVal;
+    if (!fieldSchema?.storage) {
+      changedCoreKeys.push(key);
+    }
     notifications.push([key, normalizedVal]);
 
     let bumpedLoopMax = false;
     if (key === "loopMin" && typeof s.loopMax === "number" && s.loopMax < normalizedVal) {
       s.loopMax = normalizedVal;
       bumpedLoopMax = true;
+      changedCoreKeys.push("loopMax");
       notifications.push(["loopMax", normalizedVal]);
     }
 
-    // 分片写入或主设置写入
+    invalidateSnapshot();
+
+    // 分片写入或主设置合并落盘
     if (fieldSchema?.storage) {
       backend.set(fieldSchema.storage, normalizedVal);
-      const shardSet = shardListeners.get(fieldSchema.storage);
-      if (shardSet) {
-        shardSet.forEach((fn) => fn(normalizedVal, { remote: false, key: fieldSchema.storage }));
-      }
+      emitListeners(
+        shardListeners.get(fieldSchema.storage),
+        `shard(${fieldSchema.storage})`,
+        normalizedVal,
+        { remote: false, key: fieldSchema.storage }
+      );
       if (peerChanged || bumpedLoopMax) {
-        backend.set(STORAGE_KEYS.SETTINGS, splitSettingsForPersist(s));
+        persistCoreSettings(s, changedCoreKeys);
       }
     } else {
-      backend.set(STORAGE_KEYS.SETTINGS, splitSettingsForPersist(s));
+      persistCoreSettings(s, changedCoreKeys);
     }
 
     for (const [k, v] of notifications) {
-      settingListeners.forEach((fn) => fn(k, v));
+      emitListeners(settingListeners, `setting(${k})`, k, v);
     }
 
     return normalizedVal;
+  }
+
+  /**
+   * 原子批量更新多个设置键：仅执行一次主设置合并落盘，避免多键连写引发 N 次全量序列化。
+   */
+  function setSettings(patch) {
+    if (!isPlainObject(patch)) return getSettings();
+    const entries = Object.entries(patch);
+    if (entries.length === 0) return getSettings();
+
+    const s = load();
+    const notifications = [];
+    const changedCoreKeys = new Set();
+    const changedShards = new Map();
+
+    for (const [key, value] of entries) {
+      if (key === "schemaVersion") continue;
+      const fieldSchema = fullSchema[key];
+      let normalizedVal = fieldSchema ? normalizeFieldValue(key, value, fieldSchema) : value;
+
+      if (key === "loopMax" && typeof s.loopMin === "number" && normalizedVal < s.loopMin) {
+        normalizedVal = s.loopMin;
+      }
+
+      const peer = normalizedVal ? fieldSchema?.mutex : null;
+      if (peer && s[peer]) {
+        s[peer] = false;
+        changedCoreKeys.add(peer);
+        notifications.push([peer, false]);
+      }
+
+      s[key] = normalizedVal;
+      if (fieldSchema?.storage) {
+        changedShards.set(fieldSchema.storage, normalizedVal);
+      } else {
+        changedCoreKeys.add(key);
+      }
+      notifications.push([key, normalizedVal]);
+
+      if (key === "loopMin" && typeof s.loopMax === "number" && s.loopMax < normalizedVal) {
+        s.loopMax = normalizedVal;
+        changedCoreKeys.add("loopMax");
+        notifications.push(["loopMax", normalizedVal]);
+      }
+    }
+
+    invalidateSnapshot();
+
+    if (changedCoreKeys.size > 0) {
+      persistCoreSettings(s, Array.from(changedCoreKeys));
+    }
+    for (const [shardKey, val] of changedShards.entries()) {
+      backend.set(shardKey, val);
+      emitListeners(shardListeners.get(shardKey), `shard(${shardKey})`, val, {
+        remote: false,
+        key: shardKey,
+      });
+    }
+
+    const deduped = [];
+    const lastIdxByKey = new Map();
+    for (const pair of notifications) {
+      const prevIdx = lastIdxByKey.get(pair[0]);
+      if (prevIdx !== undefined) {
+        deduped[prevIdx] = pair;
+      } else {
+        lastIdxByKey.set(pair[0], deduped.length);
+        deduped.push(pair);
+      }
+    }
+    for (const [k, v] of deduped) {
+      emitListeners(settingListeners, `setting(${k})`, k, v);
+    }
+
+    return getSettings();
   }
 
   function onSettingChange(fn) {
@@ -648,20 +865,24 @@ export function createStorage({ backend = createRuntimeBackend(), schema = {} } 
     // 同步回映射了该分片的 setting 字段
     for (const [fieldKey, def] of Object.entries(fullSchema)) {
       if (def.storage === shardKey) {
-        if (cache) cache[fieldKey] = normalized;
-        settingListeners.forEach((fn) => fn(fieldKey, normalized));
+        if (cache) {
+          cache[fieldKey] = normalized;
+          invalidateSnapshot();
+        }
+        emitListeners(settingListeners, `setting(${fieldKey})`, fieldKey, normalized);
       }
     }
 
-    const set = shardListeners.get(shardKey);
-    if (set) {
-      set.forEach((fn) => fn(normalized, { remote: false, key: shardKey }));
-    }
+    emitListeners(shardListeners.get(shardKey), `shard(${shardKey})`, normalized, {
+      remote: false,
+      key: shardKey,
+    });
     return normalized;
   }
 
   function onShardChange(shardKey, fn) {
     ensureSyncWatchers();
+    watchStorageKey(shardKey);
     if (!shardListeners.has(shardKey)) shardListeners.set(shardKey, new Set());
     shardListeners.get(shardKey).add(fn);
     return () => shardListeners.get(shardKey)?.delete(fn);
@@ -682,9 +903,10 @@ export function createStorage({ backend = createRuntimeBackend(), schema = {} } 
         } else {
           cache[key] = normalizeFieldValue(key, cache[key], def);
         }
+        invalidateSnapshot();
       }
     }
-    if (changed) ensureSyncWatchers();
+    if (changed && cache) ensureSyncWatchers();
   }
 
   function exportAllConfig() {
@@ -764,18 +986,21 @@ export function createStorage({ backend = createRuntimeBackend(), schema = {} } 
     }
 
     cache = nextSettings;
+    invalidateSnapshot();
     backend.set(STORAGE_KEYS.SETTINGS, splitSettingsForPersist(nextSettings));
     for (const [shardKey, val] of Object.entries(nextShards)) {
       backend.set(shardKey, val);
-      const set = shardListeners.get(shardKey);
-      if (set) set.forEach((fn) => fn(val, { remote: false, key: shardKey }));
+      emitListeners(shardListeners.get(shardKey), `shard(${shardKey})`, val, {
+        remote: false,
+        key: shardKey,
+      });
     }
 
     const updatedKeys = [];
     for (const k of new Set([...Object.keys(prev), ...Object.keys(nextSettings)])) {
       if (JSON.stringify(prev[k]) !== JSON.stringify(nextSettings[k])) {
         updatedKeys.push(k);
-        settingListeners.forEach((fn) => fn(k, nextSettings[k]));
+        emitListeners(settingListeners, `setting(${k})`, k, nextSettings[k]);
       }
     }
 
@@ -803,6 +1028,7 @@ export function createStorage({ backend = createRuntimeBackend(), schema = {} } 
 
     const next = normalizeSettingsObject(defaults);
     cache = next;
+    invalidateSnapshot();
     backend.set(STORAGE_KEYS.SETTINGS, splitSettingsForPersist(next));
 
     if (includeShards) {
@@ -810,24 +1036,27 @@ export function createStorage({ backend = createRuntimeBackend(), schema = {} } 
         if (keepShardSet.has(shardKey)) continue;
         const defVal = getShardDefault(shardKey);
         backend.set(shardKey, defVal);
-        const set = shardListeners.get(shardKey);
-        if (set) set.forEach((fn) => fn(defVal, { remote: false, key: shardKey }));
+        emitListeners(shardListeners.get(shardKey), `shard(${shardKey})`, defVal, {
+          remote: false,
+          key: shardKey,
+        });
       }
     }
 
     for (const k of new Set([...Object.keys(prev), ...Object.keys(next)])) {
       if (JSON.stringify(prev[k]) !== JSON.stringify(next[k])) {
-        settingListeners.forEach((fn) => fn(k, next[k]));
+        emitListeners(settingListeners, `setting(${k})`, k, next[k]);
       }
     }
 
-    return next;
+    return getSettings();
   }
 
   function resetSettingsCacheForTest(initial = {}) {
     migratedChecked = true;
     cache = normalizeSettingsObject(initial);
-    return cache;
+    invalidateSnapshot();
+    return getSettings();
   }
 
   function destroy() {
@@ -848,8 +1077,10 @@ export function createStorage({ backend = createRuntimeBackend(), schema = {} } 
     normalizeSettings: normalizeSettingsObject,
     migrateIfNeeded,
     registerSettingsSchema,
+    peekFlag,
     getSettings,
     setSetting,
+    setSettings,
     onSettingChange,
     getShard,
     setShard,
@@ -1050,8 +1281,10 @@ export const storage = createStorage();
 
 export const normalizeSettings = (raw) => storage.normalizeSettings(raw);
 export const registerSettingsSchema = (s) => storage.registerSettingsSchema(s);
+export const peekFlag = (k, fallback) => storage.peekFlag(k, fallback);
 export const getSettings = () => storage.getSettings();
 export const setSetting = (k, v) => storage.setSetting(k, v);
+export const setSettings = (patch) => storage.setSettings(patch);
 export const onSettingChange = (fn) => storage.onSettingChange(fn);
 export const getShard = (k, fallback) => storage.getShard(k, fallback);
 export const setShard = (k, v) => storage.setShard(k, v);

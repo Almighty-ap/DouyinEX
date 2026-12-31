@@ -42,10 +42,16 @@ test("parseLiveRoute 精确区分直播间页与各类非房间路径", () => {
   }
 });
 
-test("createRouter 三层 SPA 监听（urlchange / pushState / popstate / 同房去重）", () => {
+test("createRouter 分级零劫持 SPA 监听（Tier 1 urlchange 跳过 history/poll；无原生信号时降级 history 包装并卸载还原）", () => {
   let href = "https://live.douyin.com/111";
   const listeners = new Map();
-  const mockWin = {
+  const origPush = function pushState(_state, _title, url) {
+    href = new URL(url, "https://live.douyin.com").href;
+  };
+  const origReplace = function replaceState(_state, _title, url) {
+    href = new URL(url, "https://live.douyin.com").href;
+  };
+  const mockWinWithUrlChange = {
     onurlchange: null,
     location: {
       get href() {
@@ -64,43 +70,123 @@ test("createRouter 三层 SPA 监听（urlchange / pushState / popstate / 同房
     },
   };
   const mockHistory = {
-    pushState(_state, _title, url) {
-      href = new URL(url, "https://live.douyin.com").href;
+    pushState: origPush,
+    replaceState: origReplace,
+  };
+  let intervalCalls = 0;
+
+  // Tier 1: 支持 window.onurlchange 时不得劫持 history 也不得启动轮询
+  const r1 = createRouter({
+    win: mockWinWithUrlChange,
+    sandboxWin: null,
+    history: mockHistory,
+    pollMs: 500,
+    setIntervalFn: () => {
+      intervalCalls += 1;
+      return 1;
     },
-    replaceState(_state, _title, url) {
-      href = new URL(url, "https://live.douyin.com").href;
+    clearIntervalFn: () => {},
+  });
+  const changes1 = [];
+  r1.onRouteChange((next, prev) => changes1.push([prev.key, next.key]));
+  r1.start();
+  assert.equal(mockHistory.pushState, origPush, "有 onurlchange 时不得劫持 history.pushState");
+  assert.equal(mockHistory.replaceState, origReplace, "有 onurlchange 时不得劫持 history.replaceState");
+  assert.equal(intervalCalls, 0, "有 onurlchange 时不得启动 setInterval 轮询");
+
+  href = "https://live.douyin.com/follow";
+  mockWinWithUrlChange.dispatch("urlchange", { url: href });
+  assert.deepEqual(changes1, [["room:111", "follow:/follow"]]);
+
+  href = "https://live.douyin.com/333";
+  mockWinWithUrlChange.dispatch("popstate", {});
+  assert.deepEqual(changes1[1], ["follow:/follow", "room:333"]);
+  r1.stop();
+
+  // Tier 1b: 浏览器原生 Navigation API（无 onurlchange 时跳过 history 劫持与轮询）
+  const navListeners = new Map();
+  href = "https://live.douyin.com/111";
+  const mockNavWin = {
+    location: {
+      get href() {
+        return href;
+      },
+    },
+    navigation: {
+      addEventListener(type, fn) {
+        if (!navListeners.has(type)) navListeners.set(type, new Set());
+        navListeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        navListeners.get(type)?.delete(fn);
+      },
+      dispatch(type) {
+        navListeners.get(type)?.forEach((fn) => fn({}));
+      },
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const rNav = createRouter({
+    win: mockNavWin,
+    sandboxWin: null,
+    history: mockHistory,
+    pollMs: 500,
+    setIntervalFn: () => {
+      intervalCalls += 1;
+      return 2;
+    },
+    clearIntervalFn: () => {},
+  });
+  const navChanges = [];
+  rNav.onRouteChange((next, prev) => navChanges.push([prev.key, next.key]));
+  rNav.start();
+  assert.equal(mockHistory.pushState, origPush, "有 Navigation API 时不得劫持 history");
+  assert.equal(intervalCalls, 0, "有 Navigation API 时不得启动轮询");
+  href = "https://live.douyin.com/444";
+  mockNavWin.navigation.dispatch("currententrychange");
+  assert.deepEqual(navChanges, [["room:111", "room:444"]]);
+  rNav.stop();
+
+  // 兜底模式（无 onurlchange 且无 navigation）：包装 history 并保留原生 toString，stop() 后完整还原
+  href = "https://live.douyin.com/111";
+  const mockWinFallback = {
+    location: {
+      get href() {
+        return href;
+      },
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
     },
   };
-
-  const router = createRouter({
-    win: mockWin,
+  const r2 = createRouter({
+    win: mockWinFallback,
+    sandboxWin: null,
     history: mockHistory,
     pollMs: 0,
   });
-
-  const changes = [];
-  router.onRouteChange((next, prev) => changes.push([prev.key, next.key]));
-  router.start();
+  const changes2 = [];
+  r2.onRouteChange((next, prev) => changes2.push([prev.key, next.key]));
+  r2.start();
+  assert.notEqual(mockHistory.pushState, origPush);
+  assert.equal(mockHistory.pushState.toString(), Function.prototype.toString.call(origPush));
 
   // 同房仅改 query 不应触发切房
   mockHistory.replaceState({}, "", "/111?enter_from=share");
-  assert.equal(changes.length, 0);
+  assert.equal(changes2.length, 0);
 
   // pushState 切房触发
   mockHistory.pushState({}, "", "/222");
-  assert.deepEqual(changes, [["room:111", "room:222"]]);
+  assert.deepEqual(changes2, [["room:111", "room:222"]]);
 
-  // urlchange 切去非房间页触发
-  href = "https://live.douyin.com/follow";
-  mockWin.dispatch("urlchange", { url: href });
-  assert.deepEqual(changes[1], ["room:222", "follow:/follow"]);
-
-  // popstate 切回房间页
-  href = "https://live.douyin.com/333";
-  mockWin.dispatch("popstate", {});
-  assert.deepEqual(changes[2], ["follow:/follow", "room:333"]);
-
-  router.stop();
+  r2.stop();
+  assert.equal(mockHistory.pushState, origPush, "stop() 后必须恢复原始 history.pushState");
+  assert.equal(mockHistory.replaceState, origReplace, "stop() 后必须恢复原始 history.replaceState");
 });
 
 test("createLifecycle 管理 roomEpoch、AbortController、BUG-6 容器门禁与异步切房竞态清理", async () => {
@@ -297,10 +383,17 @@ test("createRouter 兼容 Tampermonkey 沙箱 window.onurlchange（沙箱 window
   assert.equal(mockSandboxWin.listenerCount("urlchange"), 1);
   assert.equal(mockUnsafeWin.listenerCount("urlchange"), 0);
 
+  // 普通主站短视频切换 pathname 时 key 恒为 non-room:www，零路由抖动
+  href = "https://www.douyin.com/video/7400123456789012345";
+  mockSandboxWin.dispatch("urlchange", { url: href });
+  href = "https://www.douyin.com/discover";
+  mockSandboxWin.dispatch("urlchange", { url: href });
+  assert.equal(changes.length, 0, "普通 www.douyin.com 切换路径不得触发路由变更");
+
   // 点击搜索页直播卡片：Tampermonkey 在沙箱 window 派发 urlchange
   href = "https://www.douyin.com/search/CS?from_search=true&live_web_rid=269232552752&type=live";
   mockSandboxWin.dispatch("urlchange", { url: href });
-  assert.deepEqual(changes[0], ["non-room:www:/search/CS", "room:www:269232552752", true, "269232552752"]);
+  assert.deepEqual(changes[0], ["non-room:www", "room:www:269232552752", true, "269232552752"]);
 
   // 切换到另一个直播间浮层
   href = "https://www.douyin.com/search/CS?from_search=true&live_web_rid=998877&type=live";
@@ -310,7 +403,7 @@ test("createRouter 兼容 Tampermonkey 沙箱 window.onurlchange（沙箱 window
   // 关闭直播间浮层，回到搜索结果页
   href = "https://www.douyin.com/search/CS?from_search=true&type=live";
   mockSandboxWin.dispatch("urlchange", { url: href });
-  assert.deepEqual(changes[2], ["room:www:998877", "non-room:www:/search/CS", false, null]);
+  assert.deepEqual(changes[2], ["room:www:998877", "non-room:www", false, null]);
 
   router.stop();
   assert.equal(mockSandboxWin.listenerCount("urlchange"), 0);
@@ -373,6 +466,116 @@ test("createLifecycle 在 www.douyin.com SPA 打开与关闭直播浮层时零�
   // ROOM_READY_SELECTORS 必须包含 .douyin-player 与 #chatroom 以兼容主站浮层 DOM
   assert.ok(ROOM_READY_SELECTORS.includes(".douyin-player"));
   assert.ok(ROOM_READY_SELECTORS.includes("#chatroom"));
+
+  lifecycle.stop();
+});
+
+test("v0.2.3 回归：lifecycle 非直播主站页跳过 persist 模块挂载、支持按需 ensureModuleMounted、单次 unmount 防重、错误清理与定时器不泄漏", async () => {
+  const events = [];
+  const bus = createEventBus();
+  const fakeChatObserver = { id: "shared-chat-observer" };
+
+  let currentUrl = "https://www.douyin.com/video/111";
+  const router = createRouter({
+    win: null,
+    getUrl: () => currentUrl,
+    pollMs: 0,
+  });
+
+  let resolveAsyncMount = null;
+  let unmountCalls = 0;
+  let dupCleanupCalls = 0;
+  let seenChatObserver = null;
+  let mountAttempts = 0;
+  let shouldThrow = true;
+
+  const persistPanel = defineModule({
+    id: "panel",
+    routes: ["room", "non-room"],
+    persist: true,
+    mount(ctx) {
+      seenChatObserver = ctx.chatObserver;
+      events.push("mount:panel");
+      return () => events.push("dispose:panel");
+    },
+  });
+
+  const asyncRoomMod = defineModule({
+    id: "async-room",
+    routes: ["room"],
+    mount(ctx) {
+      const sharedCleanup = () => {
+        dupCleanupCalls += 1;
+      };
+      ctx.onCleanup(sharedCleanup);
+      // 验证 ctx.setTimeout / clearTimeout 可用且不会阻塞清理
+      const tid = ctx.setTimeout(() => events.push("should-not-fire"), 5000);
+      ctx.clearTimeout(tid);
+      return new Promise((resolve) => {
+        resolveAsyncMount = () => resolve(sharedCleanup);
+      });
+    },
+    unmount() {
+      unmountCalls += 1;
+    },
+  });
+
+  const flakyMod = defineModule({
+    id: "flaky-room",
+    routes: ["room"],
+    mount(ctx) {
+      mountAttempts += 1;
+      ctx.onCleanup(() => events.push(`partial-cleanup:${mountAttempts}`));
+      if (shouldThrow) {
+        shouldThrow = false;
+        throw new Error("boom sync mount");
+      }
+      events.push(`mount:flaky:${mountAttempts}`);
+    },
+  });
+
+  const registry = createRegistry([persistPanel, asyncRoomMod, flakyMod]);
+  const lifecycle = createLifecycle({
+    registry,
+    router,
+    services: { eventBus: bus, chatObserver: fakeChatObserver },
+    waitForRoomReadyFn: async () => ({ id: "room" }),
+  });
+
+  // 1. 非直播 www.douyin.com 页不得挂载 persist:true 模块
+  lifecycle.start();
+  await Promise.resolve();
+  assert.deepEqual(lifecycle.getMountedModuleIds(), []);
+  assert.deepEqual(events, []);
+
+  // 2. 点击油猴菜单触发 ensureModuleMounted("panel") 按需懒挂载，且透传 services.chatObserver
+  assert.equal(lifecycle.ensureModuleMounted("panel"), true);
+  assert.equal(seenChatObserver, fakeChatObserver);
+  assert.deepEqual(events, ["mount:panel"]);
+
+  // 3. 进入直播间：flakyMod 同步抛错时执行部分清理并移除僵尸项；asyncRoomMod 挂载挂起
+  currentUrl = "https://www.douyin.com/live/555";
+  router.checkNow();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.ok(events.includes("partial-cleanup:1"));
+  assert.equal(lifecycle.getMountedModuleIds().includes("flaky-room"), false);
+
+  // 4. asyncRoomMod 未 resolve 前切房：disposeRouteModules 触发一次 unmount，
+  //    随后旧 Promise resolve 时绝不得二次触发 unmount，且 sharedCleanup 仅执行一次
+  currentUrl = "https://www.douyin.com/live/666";
+  router.checkNow();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(unmountCalls, 1);
+  assert.equal(dupCleanupCalls, 1);
+
+  resolveAsyncMount();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(unmountCalls, 1, "异步 mount 竞态切房后 unmount 至多执行一次");
+  assert.equal(dupCleanupCalls, 1, "onCleanup 与 return disposer 为同一函数时不得重复执行");
+  assert.ok(events.includes("mount:flaky:2"), "上次 mount 失败被移除后，下次切房可重新挂载");
 
   lifecycle.stop();
 });

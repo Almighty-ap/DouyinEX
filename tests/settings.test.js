@@ -173,4 +173,11 @@ test("v1 -> v2 存储迁移幂等、保留全部存量字段与只读旧键备�
   const s2 = createStorage({ backend });
   assert.equal(s2.getSettings().simpleMode, false);
   assert.deepEqual(backend._dump()[STORAGE_KEYS.LEGACY_GM], legacySnapshot);
+
+  // Stage 1 迁移与快照保护：getSettings() 返回冻结对象，且 >50 条历史不被截断
+  assert.equal(Object.isFrozen(s2.getSettings()), true);
+  const longHistory = Array.from({ length: 85 }, (_, i) => `h-${i}`);
+  const bLong = createMemoryBackend({ [STORAGE_KEYS.LEGACY_GM]: { chatHistory: longHistory } }, { mode: "gm" });
+  const sLong = createStorage({ backend: bLong });
+  assert.equal(sLong.getSettings().chatHistory.length, 85);
 });

@@ -23,6 +23,11 @@ export const MEDIASTREAM_SPEED_UNSUPPORTED_MSG =
 export const MEDIASTREAM_RECALL_UNSUPPORTED_MSG =
   "WebCodecs 实时流无本地回看缓冲，不支持 ±3s 回退";
 
+export function formatMediaStreamRecallUnsupportedMsg(stepSec = RECALL_STEP_DEFAULT) {
+  const step = clampRecallStep(Math.abs(Number(stepSec)) || RECALL_STEP_DEFAULT, RECALL_STEP_DEFAULT);
+  return `WebCodecs 实时流无本地回看缓冲，不支持 ±${step}s 回退`;
+}
+
 export const RECALL_STEP_MIN = 1;
 export const RECALL_STEP_MAX = 10;
 export const RECALL_STEP_DEFAULT = 3;
@@ -316,7 +321,7 @@ export function formatPlaybackRate(rate) {
 export function applyPlaybackRateSafely(
   video,
   rate,
-  { streamMode = "", tolerance = PLAYBACK_RATE_TOLERANCE } = {}
+  { streamMode = "", tolerance = PLAYBACK_RATE_TOLERANCE, writeDataset = true } = {}
 ) {
   const target = normalizePlaybackRate(rate, DEFAULT_PLAYBACK_RATE);
   if (!video || typeof video !== "object") {
@@ -338,7 +343,7 @@ export function applyPlaybackRateSafely(
     try {
       video.playbackRate = DEFAULT_PLAYBACK_RATE;
     } catch {}
-    if (video.dataset) {
+    if (writeDataset && video.dataset) {
       delete video.dataset.dyexPlaybackRate;
     }
     const actual = Number(video.playbackRate);
@@ -354,7 +359,7 @@ export function applyPlaybackRateSafely(
   }
 
   if (isMediaStream) {
-    if (video.dataset) {
+    if (writeDataset && video.dataset) {
       delete video.dataset.dyexPlaybackRate;
     }
     const actual = Number(video.playbackRate);
@@ -372,7 +377,7 @@ export function applyPlaybackRateSafely(
   try {
     video.playbackRate = target;
   } catch {
-    if (video.dataset) {
+    if (writeDataset && video.dataset) {
       delete video.dataset.dyexPlaybackRate;
     }
     return {
@@ -392,7 +397,7 @@ export function applyPlaybackRateSafely(
     : PLAYBACK_RATE_TOLERANCE;
 
   if (!Number.isFinite(actualRate) || Math.abs(actualRate - target) >= tol) {
-    if (video.dataset) {
+    if (writeDataset && video.dataset) {
       delete video.dataset.dyexPlaybackRate;
     }
     return {
@@ -406,7 +411,7 @@ export function applyPlaybackRateSafely(
     };
   }
 
-  if (video.dataset) {
+  if (writeDataset && video.dataset) {
     video.dataset.dyexPlaybackRate = String(target);
   }
   return {
@@ -417,6 +422,76 @@ export function applyPlaybackRateSafely(
     actualRate,
     isMediaStream: false,
     message: "",
+  };
+}
+
+/**
+ * 评估当前播放器表面的倍速与缓冲回看能力（零 DOM 依赖，纯 Node 可测）。
+ * 返回 `{ streamMode, canChangeSpeed, canSeek, reason }`。
+ */
+export function getPlaybackCapabilities(surface = null, video = null, proxy = null, lockedVideos = null) {
+  const targetVideo = video || surface?.video || null;
+  const isCanvas = Boolean(
+    surface &&
+      (surface.renderMode === "wasm-canvas" ||
+        surface.mode === "canvas" ||
+        surface.streamMode === "wasm-canvas")
+  );
+  const proxyCoreType =
+    typeof proxy?.coreType === "string" ? proxy.coreType.trim().toLowerCase() : "";
+
+  let streamMode = "unknown";
+  if (isCanvas) {
+    streamMode = "wasm-canvas";
+  } else if (
+    Boolean(targetVideo?.srcObject) ||
+    surface?.streamMode === "mediastream" ||
+    proxyCoreType === "mediastream"
+  ) {
+    streamMode = "mediastream";
+  } else if (
+    surface?.streamMode === "mse" ||
+    proxyCoreType === "mse" ||
+    Boolean(targetVideo?.currentSrc) ||
+    Boolean(targetVideo?.src) ||
+    (Number(targetVideo?.buffered?.length) || 0) > 0 ||
+    (Number(targetVideo?.videoWidth) || 0) > 0 ||
+    (Number(targetVideo?.readyState) || 0) > 0
+  ) {
+    streamMode = "mse";
+  }
+
+  if (isCanvas) {
+    return { streamMode: "wasm-canvas", canChangeSpeed: false, canSeek: false, reason: "wasm-canvas" };
+  }
+  if (!targetVideo) {
+    return { streamMode, canChangeSpeed: false, canSeek: false, reason: "no_video" };
+  }
+  if (streamMode === "mediastream") {
+    return { streamMode: "mediastream", canChangeSpeed: false, canSeek: false, reason: "mediastream" };
+  }
+
+  const speedLocked = Boolean(
+    lockedVideos && typeof lockedVideos.has === "function" && lockedVideos.has(targetVideo)
+  );
+  const seekableEmpty = Boolean(
+    targetVideo.seekable && (Number(targetVideo.seekable.length) || 0) === 0
+  );
+
+  if (speedLocked) {
+    return {
+      streamMode,
+      canChangeSpeed: false,
+      canSeek: !seekableEmpty,
+      reason: "speed_locked",
+    };
+  }
+
+  return {
+    streamMode,
+    canChangeSpeed: true,
+    canSeek: !seekableEmpty,
+    reason: seekableEmpty ? "not_seekable" : null,
   };
 }
 
@@ -476,6 +551,7 @@ export function computeRecallSeek({
   currentTime,
   deltaSec,
   buffered,
+  seekable = undefined,
   hasSrcObject = false,
   streamMode = "",
   tailMargin = RECALL_TAIL_MARGIN,
@@ -498,13 +574,16 @@ export function computeRecallSeek({
     };
   }
 
+  const isMs = hasSrcObject || streamMode === "mediastream";
+  const stepMsg = formatMediaStreamRecallUnsupportedMsg(Math.abs(delta));
+
   const range = extractBufferRange(buffered);
   if (!range) {
-    if (hasSrcObject || streamMode === "mediastream") {
+    if (isMs) {
       return {
         ok: false,
         reason: "mediastream_no_buffer",
-        message: MEDIASTREAM_RECALL_UNSUPPORTED_MSG,
+        message: stepMsg,
       };
     }
     return {
@@ -512,6 +591,18 @@ export function computeRecallSeek({
       reason: "empty_buffer",
       message: "当前直播流无可回看缓冲（可能为 WebCodecs 或软解模式）",
     };
+  }
+
+  let seekableRange = null;
+  if (seekable !== undefined && seekable !== null) {
+    seekableRange = extractBufferRange(seekable);
+    if (!seekableRange) {
+      return {
+        ok: false,
+        reason: isMs ? "mediastream_no_buffer" : "not_seekable",
+        message: isMs ? stepMsg : "当前直播流不支持时间跳转",
+      };
+    }
   }
 
   if (range.duration < minRange) {
@@ -524,8 +615,20 @@ export function computeRecallSeek({
   }
 
   const margin = Number.isFinite(Number(tailMargin)) ? Math.max(0, Number(tailMargin)) : RECALL_TAIL_MARGIN;
-  const minTime = range.start;
-  const maxTime = Math.max(minTime, roundTo(range.end - margin, 3));
+  let minTime = range.start;
+  let maxTime = Math.max(minTime, roundTo(range.end - margin, 3));
+  if (seekableRange) {
+    minTime = Math.max(minTime, seekableRange.start);
+    maxTime = Math.min(maxTime, seekableRange.end);
+    if (maxTime < minTime) {
+      return {
+        ok: false,
+        reason: "not_seekable",
+        range,
+        message: "当前直播流无可寻址回看区间",
+      };
+    }
+  }
   const rawTarget = cur + delta;
   const targetTime = roundTo(Math.min(maxTime, Math.max(minTime, rawTarget)), 3);
   const actualDelta = roundTo(targetTime - cur, 2);
@@ -549,6 +652,81 @@ export function computeRecallSeek({
     moved,
     boundary,
     range,
+  };
+}
+
+/**
+ * 安全写入 `<video>.currentTime` 并校验 `seekable` 与回读位移，防止浏览器静默忽略跳转时弹出虚假回看 OSD。
+ */
+export function applyRecallSeekSafely(
+  video,
+  targetTime,
+  { beforeTime = null, minMoveSec = 0.05 } = {}
+) {
+  if (!video || typeof video !== "object") {
+    return { applied: false, rejected: true, reason: "no_video", actualTime: null, actualDelta: 0 };
+  }
+  const target = Number(targetTime);
+  if (!Number.isFinite(target) || target < 0) {
+    return { applied: false, rejected: true, reason: "invalid_target", actualTime: null, actualDelta: 0 };
+  }
+  const before =
+    beforeTime !== null && beforeTime !== undefined && Number.isFinite(Number(beforeTime))
+      ? Number(beforeTime)
+      : Number(video.currentTime);
+
+  if (video.seekable !== undefined && video.seekable !== null) {
+    const seekRange = extractBufferRange(video.seekable);
+    if (!seekRange) {
+      return {
+        applied: false,
+        rejected: true,
+        reason: "not_seekable",
+        actualTime: Number.isFinite(before) ? before : null,
+        actualDelta: 0,
+      };
+    }
+  }
+
+  try {
+    video.currentTime = target;
+  } catch {
+    return {
+      applied: false,
+      rejected: true,
+      reason: "seek_error",
+      actualTime: Number.isFinite(before) ? before : null,
+      actualDelta: 0,
+    };
+  }
+
+  const after = Number(video.currentTime);
+  const moveFloor = Number.isFinite(Number(minMoveSec)) && Number(minMoveSec) > 0
+    ? Number(minMoveSec)
+    : 0.05;
+  const expectedMove = Number.isFinite(before) ? Math.abs(target - before) : 0;
+
+  if (
+    !Number.isFinite(after) ||
+    (Number.isFinite(before) &&
+      expectedMove >= moveFloor &&
+      Math.abs(after - before) < moveFloor * 0.5)
+  ) {
+    return {
+      applied: false,
+      rejected: true,
+      reason: "seek_rejected",
+      actualTime: Number.isFinite(after) ? after : null,
+      actualDelta: 0,
+    };
+  }
+
+  return {
+    applied: true,
+    rejected: false,
+    reason: null,
+    actualTime: after,
+    actualDelta: Number.isFinite(before) ? roundTo(after - before, 2) : 0,
   };
 }
 
@@ -682,6 +860,74 @@ export function detectPotentialCorsRestriction({
 }
 
 /**
+ * 分类当前 `<video>` / 媒体表面的 Web Audio 绑定策略（零 DOM 依赖，纯 Node 可测）：
+ * - `"degrade-wasm"`: H.265 WASM 软解画布，旁路直通
+ * - `"wait-source"`: 元素缺失或尚未挂载 src/srcObject（`readyState === 0 && !currentSrc && !src && !srcObject`）
+ * - `"media-stream"`: `video.srcObject` 含活跃音轨，走安全克隆 + `createMediaStreamSource`（严禁 `createMediaElementSource`）
+ * - `"degrade-no-audio"`: `video.srcObject` 无任何活跃音轨，降级旁路
+ * - `"degrade-cors"`: 无 CORS 头的跨域直链，避免 Chrome 静默置零
+ * - `"media-element"`: 标准 MSE / 同源 / 已授权 CORS 流，走单次 `createMediaElementSource`
+ */
+export function classifyAudioSourceStrategy(video, surface = null, { pageOrigin = "" } = {}) {
+  if (
+    surface &&
+    typeof surface === "object" &&
+    (surface.renderMode === "wasm-canvas" ||
+      surface.mode === "canvas" ||
+      surface.streamMode === "wasm-canvas")
+  ) {
+    return "degrade-wasm";
+  }
+
+  const targetVideo = video || surface?.video || null;
+  if (!targetVideo || typeof targetVideo !== "object") {
+    return "wait-source";
+  }
+
+  if (targetVideo.srcObject) {
+    const srcObj = targetVideo.srcObject;
+    let audioTracks = [];
+    try {
+      if (typeof srcObj.getAudioTracks === "function") {
+        audioTracks = srcObj.getAudioTracks() || [];
+      } else if (typeof srcObj.getTracks === "function") {
+        audioTracks = (srcObj.getTracks() || []).filter((t) => t && t.kind === "audio");
+      }
+    } catch {
+      audioTracks = [];
+    }
+    const hasLiveAudio =
+      Array.isArray(audioTracks) &&
+      audioTracks.some((t) => t && typeof t === "object" && t.readyState !== "ended");
+    return hasLiveAudio ? "media-stream" : "degrade-no-audio";
+  }
+
+  const currentSrc = String(targetVideo.currentSrc || "").trim();
+  const src = String(targetVideo.src || "").trim();
+  const readyState = Number(targetVideo.readyState) || 0;
+  if (readyState === 0 && !currentSrc && !src) {
+    return "wait-source";
+  }
+
+  if (surface?.streamMode === "mediastream") {
+    return "degrade-no-audio";
+  }
+
+  const corsCheck = detectPotentialCorsRestriction({
+    currentSrc,
+    src,
+    hasSrcObject: false,
+    crossOrigin: targetVideo.crossOrigin,
+    pageOrigin,
+  });
+  if (corsCheck.blocked) {
+    return "degrade-cors";
+  }
+
+  return "media-element";
+}
+
+/**
  * WeakMap 单次绑定注册表：
  * 确保每个 `<video>` 元素在全生命周期内（即便跨 SPA 切房 / 模块重载）最多调用一次
  * `createMediaElementSource(video)`，彻底根除 `InvalidStateError`。
@@ -705,6 +951,11 @@ export function createVideoAudioBindRegistry() {
     get(video) {
       if (!video || typeof video !== "object") return null;
       return graphMap.get(video) || null;
+    },
+
+    delete(video) {
+      if (!video || typeof video !== "object") return false;
+      return graphMap.delete(video);
     },
 
     getOrCreate(video, factory) {

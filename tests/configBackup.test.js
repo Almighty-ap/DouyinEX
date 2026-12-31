@@ -356,3 +356,59 @@ test("VideoToolbar 与 ConfigTools 模块声明契约注册无误", () => {
     ["配置备份与重置", "关于与版本"]
   );
 });
+
+test("v0.2.3 回归：ConfigTools 导入分片面板隐藏未落地的 Plan B 分片芯片（关注开播提醒 / 房间偏好记忆）", () => {
+  const createdChips = [];
+  const makeFakeEl = () => ({
+    style: {},
+    className: "",
+    textContent: "",
+    value: "",
+    children: [],
+    classList: { add() {}, remove() {}, toggle() {} },
+    append(...items) {
+      this.children.push(...items);
+    },
+    appendChild(item) {
+      this.children.push(item);
+      return item;
+    },
+    addEventListener() {},
+    setAttribute() {},
+    focus() {},
+    click() {},
+  });
+  const fakeUi = {
+    el: () => makeFakeEl(),
+    createButton: () => makeFakeEl(),
+    createHint: () => makeFakeEl(),
+    createDivider: () => makeFakeEl(),
+    createSwitchRow: () => makeFakeEl(),
+    createChip: (opts) => {
+      createdChips.push(opts);
+      const chip = makeFakeEl();
+      chip.setActive = () => {};
+      return chip;
+    },
+  };
+
+  const backupSec = configToolsModule._panels.find((p) => p.id === "config-tools:backup");
+  assert.ok(backupSec);
+  const cleanup = backupSec.render(makeFakeEl(), {
+    ui: fakeUi,
+    storage: createStorage({ backend: createMemoryBackend() }),
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+  });
+  cleanup?.();
+
+  const titles = createdChips.map((c) => c.title);
+  assert.deepEqual(titles, [
+    "dyex:favorites",
+    "dyex:history",
+    "dyex:blacklist",
+    "dyex:loopPresets",
+  ]);
+  assert.equal(titles.includes("dyex:followWatch"), false);
+  assert.equal(titles.includes("dyex:roomPrefs"), false);
+});

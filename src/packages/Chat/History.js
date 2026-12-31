@@ -15,11 +15,6 @@ import { getChatHistory, isSelfSendRecent, recordSent } from "./historyStore.js"
 
 const ZERO_WIDTH = String.fromCharCode(0x200b);
 export const INPUT_BOX = ".webcast-chatroom___input-container";
-const CHATROOM_ROOT_SELECTORS = [
-  ".webcast-chatroom",
-  "#chatroom",
-  '[data-e2e="living-container"]',
-];
 const USER_EDIT_MS = 300;
 const WRITE_DEBOUNCE_MS = 50;
 const REPEAT_MIN_MS = 150;
@@ -31,21 +26,13 @@ function readEditorText(el) {
   return raw.split(ZERO_WIDTH).join("").replace(/\s+/g, " ").trim();
 }
 
-function queryChatroomRoot(doc) {
-  if (!doc || typeof doc.querySelector !== "function") return null;
-  for (const sel of CHATROOM_ROOT_SELECTORS) {
-    const el = doc.querySelector(sel);
-    if (el) return el;
-  }
-  return null;
-}
-
 /**
  * 创建可独立实例化与单测的发送历史控制器（无顶层 DOM 依赖，纯 Node 可测 BUG-3 重绑逻辑）。
  */
 export function createChatHistoryController({
   doc = typeof document !== "undefined" ? document : null,
   signal = null,
+  chatObserver = null,
   getHistory = () => getChatHistory(),
   isKeysEnabled = () => !!storage.getSettings().chatHistoryKeys,
   recordSentFn = (text) => recordSent(text),
@@ -69,8 +56,9 @@ export function createChatHistoryController({
 
   let observedBox = null;
   let boxObserver = null;
-  let observedRoot = null;
-  let rootObserver = null;
+  let observedBoxParent = null;
+  let parentObserver = null;
+  let unsubListChange = null;
   let pollTimer = null;
   let attachCount = 0;
   let disposed = false;
@@ -148,30 +136,35 @@ export function createChatHistoryController({
   }
 
   /**
-   * BUG-3 修复：检测输入容器与评论区根容器是否被重建或替换，发现失联即断开旧观察者并立即重绑。
+   * BUG-3 修复：检测输入容器是否被重建或替换，发现失联即断开旧观察者并立即重绑。
+   * 仅观察 `box.parentElement` 的直接子节点变化（`subtree: false`），绝不再对 `.webcast-chatroom` 开启 `subtree: true`
+   * 避免每条公屏新消息都触发 `ensureAttached()`。
    */
+  function syncParentObserver(box) {
+    const parent = box && isElement(box.parentElement) && box.parentElement !== box ? box.parentElement : null;
+    if (parent === observedBoxParent && (!observedBoxParent || observedBoxParent.isConnected !== false)) {
+      return;
+    }
+    parentObserver?.disconnect();
+    parentObserver = null;
+    observedBoxParent = parent && parent.isConnected !== false ? parent : null;
+    if (observedBoxParent && MutationObserverCtor) {
+      try {
+        parentObserver = new MutationObserverCtor(() => {
+          if (!isDead()) ensureAttached();
+        });
+        parentObserver.observe(observedBoxParent, { childList: true, subtree: false });
+      } catch {}
+    }
+  }
+
   function ensureAttached() {
     if (isDead() || !doc || typeof doc.querySelector !== "function") return false;
 
-    // 1. 维护外层聊天根容器观察者（当内部 INPUT_BOX 重建时第一时间触发重绑）
-    const root = queryChatroomRoot(doc);
-    if (root !== observedRoot || (observedRoot && !observedRoot.isConnected)) {
-      rootObserver?.disconnect();
-      rootObserver = null;
-      observedRoot = root && root.isConnected !== false ? root : null;
-      if (observedRoot && MutationObserverCtor) {
-        try {
-          rootObserver = new MutationObserverCtor(() => {
-            if (!isDead()) ensureAttached();
-          });
-          rootObserver.observe(observedRoot, { childList: true, subtree: true });
-        } catch {}
-      }
-    }
-
-    // 2. 维护 INPUT_BOX（或直接 CHAT_EDITOR）正文变化观察者
+    // 维护 INPUT_BOX（或直接 CHAT_EDITOR）正文变化观察者
     const box = doc.querySelector(INPUT_BOX) || findInputFn(doc);
     if (box && box === observedBox && box.isConnected !== false) {
+      syncParentObserver(box);
       return true;
     }
 
@@ -180,12 +173,14 @@ export function createChatHistoryController({
     observedBox = null;
 
     if (!box || box.isConnected === false) {
+      syncParentObserver(null);
       tracked = "";
       trackedEl = null;
       return false;
     }
 
     observedBox = box;
+    syncParentObserver(box);
     const currentInput = findInputFn(doc);
     trackedEl = currentInput && currentInput.isConnected !== false ? currentInput : null;
     tracked = trackedEl ? readEditorText(trackedEl) : "";
@@ -269,7 +264,13 @@ export function createChatHistoryController({
       doc.addEventListener("focusin", onFocusIn, true);
     }
     ensureAttached();
-    pollTimer = setIntervalFn(ensureAttached, REATTACH_POLL_MS);
+    if (chatObserver && typeof chatObserver.onListChange === "function") {
+      unsubListChange = chatObserver.onListChange(() => {
+        if (!isDead()) ensureAttached();
+      }, { signal });
+    } else {
+      pollTimer = setIntervalFn(ensureAttached, REATTACH_POLL_MS);
+    }
     signal?.addEventListener?.("abort", dispose, { once: true });
   }
 
@@ -277,6 +278,8 @@ export function createChatHistoryController({
     if (disposed) return;
     disposed = true;
     clearWriteTimer();
+    unsubListChange?.();
+    unsubListChange = null;
     if (pollTimer !== null && pollTimer !== undefined) {
       clearIntervalFn(pollTimer);
       pollTimer = null;
@@ -284,9 +287,9 @@ export function createChatHistoryController({
     boxObserver?.disconnect();
     boxObserver = null;
     observedBox = null;
-    rootObserver?.disconnect();
-    rootObserver = null;
-    observedRoot = null;
+    parentObserver?.disconnect();
+    parentObserver = null;
+    observedBoxParent = null;
     if (doc && typeof doc.removeEventListener === "function") {
       doc.removeEventListener("keydown", onKeyDown, true);
       doc.removeEventListener("focusin", onFocusIn, true);
@@ -315,6 +318,7 @@ export function mountChatHistory(ctx = {}) {
 
   const ctrl = createChatHistoryController({
     signal,
+    chatObserver: ctx.chatObserver || null,
     getHistory: () => getChatHistory(store),
     isKeysEnabled: () => !!store.getSettings().chatHistoryKeys,
     recordSentFn: (text) => recordSent(text, store),

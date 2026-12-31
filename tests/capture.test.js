@@ -5,15 +5,19 @@ import {
   CAPTURE_FORMATS,
   PREFERRED_RECORD_MIME_TYPES,
   RECORD_DEFAULT_SECONDS,
+  RECORD_MAX_BYTES_DEFAULT,
   RECORD_MAX_SECONDS,
   RECORD_MIN_SECONDS,
+  RECORD_VIDEO_BITRATE_TIERS,
   SURFACE_MODE_LABELS,
   acquireSafeRecordingTracks,
   buildCaptureFilename,
   clampRecordMaxSeconds,
+  classifyPixelSample,
   collectProtectedTrackIds,
   collectProtectedTracks,
   computeDisplayCaptureCropRect,
+  computeRecordingOptions,
   createOffscreenVideoCanvasCapture,
   formatByteSize,
   formatCaptureTimestamp,
@@ -25,6 +29,7 @@ import {
   normalizeCaptureFormat,
   planRecordingTracks,
   resolveSurfaceInfo,
+  resolveTargetRecordingFps,
   sanitizeFilenamePart,
   selectOwnedStoppableTracks,
   selectRecordingMimeType,
@@ -307,6 +312,21 @@ test("planRecordingTracks 正确合并视频轨与 F031 AudioBoost 增强音频�
   assert.equal(wasmWithAudio.audioSource, "enhanced");
   assert.equal(wasmWithAudio.warnNoAudio, false);
   assert.deepEqual(wasmWithAudio.tracks, [vLive, aEnhanced]);
+
+  // 5b. 非画布（video / mediastream）无任何可用音轨时同样明确告警 warnNoAudio=true
+  for (const mode of ["video", "mediastream"]) {
+    const videoNoAudio = planRecordingTracks({
+      surfaceMode: mode,
+      surfaceTracks: [vLive],
+      enhancedAudioTracks: [],
+    });
+    assert.equal(videoNoAudio.ok, true);
+    assert.equal(videoNoAudio.isCanvas, false);
+    assert.equal(videoNoAudio.hasAudio, false);
+    assert.equal(videoNoAudio.audioSource, "none");
+    assert.equal(videoNoAudio.warnNoAudio, true);
+    assert.deepEqual(videoNoAudio.tracks, [vLive]);
+  }
 
   // 6. 无活跃视频轨时返回失败
   const noVideo = planRecordingTracks({
@@ -876,7 +896,11 @@ function withMockBrowserGlobals(fn) {
 
   class FakeMediaRecorder {
     constructor(stream, opts = {}) {
+      if (FakeMediaRecorder.rejectBitrateOpts && opts && "videoBitsPerSecond" in opts) {
+        throw new Error("videoBitsPerSecond unsupported");
+      }
       this.stream = stream;
+      this.opts = opts;
       this.mimeType = opts.mimeType || "video/webm;codecs=vp9,opus";
       this.state = "inactive";
       this.stopCalls = 0;
@@ -900,6 +924,7 @@ function withMockBrowserGlobals(fn) {
     }
   }
   FakeMediaRecorder.isTypeSupported = () => true;
+  FakeMediaRecorder.rejectBitrateOpts = false;
 
   const fakeDoc = {
     head: null,
@@ -1128,5 +1153,322 @@ test("captureEngine 卸载守卫：pagehide / beforeunload 同步停录、清理
 
     ctrl.dispose();
     ctrl2.dispose();
+  });
+});
+
+test("computeRecordingOptions、resolveTargetRecordingFps 与 classifyPixelSample 纯函数覆盖码率/帧率/暗场判定", () => {
+  assert.equal(RECORD_MAX_BYTES_DEFAULT, 200 * 1024 * 1024);
+
+  // <=720p -> 3 Mbps
+  const opt720 = computeRecordingOptions({
+    mimeType: "video/webm;codecs=vp9,opus",
+    width: 1280,
+    height: 720,
+    hasAudio: true,
+  });
+  assert.equal(opt720.videoBitsPerSecond, RECORD_VIDEO_BITRATE_TIERS.sd720);
+  assert.equal(opt720.audioBitsPerSecond, 128_000);
+  assert.equal(opt720.mimeType, "video/webm;codecs=vp9,opus");
+
+  // 1080p 横屏与竖屏 -> 5 Mbps
+  assert.equal(
+    computeRecordingOptions({ width: 1920, height: 1080, hasAudio: false }).videoBitsPerSecond,
+    RECORD_VIDEO_BITRATE_TIERS.hd1080
+  );
+  assert.equal(
+    computeRecordingOptions({ width: 1080, height: 1920, hasAudio: false }).videoBitsPerSecond,
+    RECORD_VIDEO_BITRATE_TIERS.hd1080
+  );
+  assert.equal("audioBitsPerSecond" in computeRecordingOptions({ width: 1920, height: 1080, hasAudio: false }), false);
+
+  // >1080p (2K/4K) -> 8 Mbps
+  assert.equal(
+    computeRecordingOptions({ width: 2560, height: 1440 }).videoBitsPerSecond,
+    RECORD_VIDEO_BITRATE_TIERS.uhd
+  );
+
+  // FPS 读取与 [24, 60] 钳位
+  assert.equal(resolveTargetRecordingFps({ getSettings: () => ({ frameRate: 59.94 }) }), 60);
+  assert.equal(resolveTargetRecordingFps({ getSettings: () => ({ frameRate: 15 }) }), 24);
+  assert.equal(resolveTargetRecordingFps({ getSettings: () => ({ frameRate: 120 }) }), 60);
+  assert.equal(resolveTargetRecordingFps(null, 30), 30);
+
+  // 区分全透明空缓冲 vs 不透明黑场 vs 正常画面
+  assert.equal(classifyPixelSample(new Uint8ClampedArray(16)), "transparent-blank");
+  assert.equal(classifyPixelSample(new Uint8ClampedArray([0, 0, 0, 255, 1, 2, 1, 255])), "opaque-black");
+  assert.equal(classifyPixelSample(new Uint8ClampedArray([0, 0, 0, 255, 20, 40, 80, 255])), "content");
+});
+
+test("createOffscreenVideoCanvasCapture 推送模式 (captureStream(0) + requestFrame) 帧率节拍与动态分辨率同步", () => {
+  const rvfcQueue = [];
+  let rvfcSeq = 1;
+  const videoEl = {
+    videoWidth: 1920,
+    videoHeight: 1080,
+    requestVideoFrameCallback(cb) {
+      const id = rvfcSeq++;
+      rvfcQueue.push({ id, cb });
+      return id;
+    },
+    cancelVideoFrameCallback() {},
+  };
+
+  let requestedFrames = 0;
+  let capturedArg = null;
+  const drawCalls = [];
+  const pushTrack = {
+    id: "canvas-push-1",
+    kind: "video",
+    readyState: "live",
+    stopCalls: 0,
+    stop() {
+      this.stopCalls += 1;
+      this.readyState = "ended";
+    },
+    requestFrame() {
+      requestedFrames += 1;
+    },
+  };
+  const canvasObj = {
+    width: 0,
+    height: 0,
+    getContext: () => ({
+      drawImage(...args) {
+        drawCalls.push(args);
+      },
+    }),
+    captureStream(arg) {
+      capturedArg = arg;
+      return makeMockStream([pushTrack]);
+    },
+  };
+
+  const cap = createOffscreenVideoCanvasCapture(videoEl, {
+    fps: 30,
+    createCanvas: () => canvasObj,
+    preferPushMode: true,
+  });
+  assert.ok(cap);
+  assert.equal(cap.pushMode, true);
+  assert.equal(capturedArg, 0);
+  assert.equal(drawCalls.length, 1);
+  assert.equal(requestedFrames, 1);
+
+  // 60Hz 输入时间戳 (0, 16, 33, 49, 66ms) 按 30fps (32ms) 节拍绘制：仅 0, 33, 66 触发 drawImage & requestFrame
+  for (const ts of [0, 16, 33, 49, 66]) {
+    const next = rvfcQueue.shift();
+    if (ts === 66) {
+      // 模拟 PK 动态分辨率切换
+      videoEl.videoWidth = 1080;
+      videoEl.videoHeight = 1920;
+    }
+    next.cb(ts);
+  }
+  assert.equal(drawCalls.length, 4); // 首帧 + ts=0 + ts=33 + ts=66
+  assert.equal(requestedFrames, 4);
+  assert.equal(canvasObj.width, 1080);
+  assert.equal(canvasObj.height, 1920);
+
+  cap.cleanup();
+  stopOwnedTracksSafely(cap.tracks);
+  assert.equal(pushTrack.stopCalls, 1);
+});
+
+test("captureEngine: 码率上限 + 降级重试、200MB 内存字节上限自动停录、暗场不误弹 getDisplayMedia", async () => {
+  const { createCaptureController } = await loadCaptureEngine();
+
+  await withMockBrowserGlobals(async ({ createdRecorders, downloads }) => {
+    // 1. 验证 MediaRecorder 传入 1080p 5Mbps 码率 + 128kbps 音轨，且达到 recordMaxBytes 自动停录并清空 chunks
+    const origVideo = makeMockTrack("wc-bitrate-v", "video");
+    origVideo.getSettings = () => ({ frameRate: 60 });
+    const origAudio = makeMockTrack("wc-bitrate-a", "audio");
+    const videoEl = {
+      tagName: "VIDEO",
+      videoWidth: 1920,
+      videoHeight: 1080,
+      srcObject: makeMockStream([origVideo, origAudio]),
+    };
+    const toasts = [];
+    const ctrl = createCaptureController({
+      window: createMockEventTarget(),
+      webRid: "777001",
+      recordMaxBytes: 1024, // 1KB 测试上限
+      toast: (msg, type) => toasts.push({ msg, type }),
+      getSettings: () => ({ recordMaxSeconds: 300 }),
+      player: {
+        getMediaSurface: () => ({ element: videoEl, video: videoEl, mode: "video", streamMode: "mediastream" }),
+        getVideo: () => videoEl,
+      },
+    });
+
+    assert.equal(ctrl.startRecording(), true);
+    assert.equal(createdRecorders[0].opts.videoBitsPerSecond, 5_000_000);
+    assert.equal(createdRecorders[0].opts.audioBitsPerSecond, 128_000);
+
+    // 推送超过 1024 字节的数据块 -> 触发 max-size 自动停录保存
+    createdRecorders[0].ondataavailable({ data: new Blob([new Uint8Array(600)]) });
+    assert.equal(ctrl.isRecording(), true);
+    createdRecorders[0].ondataavailable({ data: new Blob([new Uint8Array(600)]) });
+    assert.equal(ctrl.isRecording(), false);
+    assert.equal(downloads.length, 1);
+    assert.ok(toasts.some((t) => t.msg.includes("内存上限")));
+
+    // 2. 浏览器拒绝 bitrate 选项时优雅回退仅 mimeType
+    globalThis.MediaRecorder.rejectBitrateOpts = true;
+    assert.equal(ctrl.startRecording(), true);
+    assert.equal("videoBitsPerSecond" in createdRecorders[1].opts, false);
+    ctrl.stopRecording({ reason: "manual" });
+    globalThis.MediaRecorder.rejectBitrateOpts = false;
+
+    // 3. WASM <canvas> 截图：不透明纯黑暗场在 preserveDrawingBuffer=true 下正常保存，绝不自动弹 getDisplayMedia
+    let displayMediaCalls = 0;
+    const origNav = globalThis.navigator;
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: {
+        mediaDevices: {
+          getDisplayMedia: async () => {
+            displayMediaCalls += 1;
+            const err = new Error("cancelled");
+            err.name = "AbortError";
+            throw err;
+          },
+        },
+      },
+    });
+
+    let probePixels = new Uint8ClampedArray(16 * 16 * 4);
+    for (let i = 0; i < probePixels.length; i += 4) {
+      probePixels[i] = 1;
+      probePixels[i + 1] = 1;
+      probePixels[i + 2] = 1;
+      probePixels[i + 3] = 255; // 不透明暗场
+    }
+
+    const origCreateEl = globalThis.document.createElement;
+    globalThis.document.createElement = (tag) => {
+      if (tag === "canvas") {
+        return {
+          tagName: "CANVAS",
+          width: 0,
+          height: 0,
+          getContext: () => ({
+            drawImage() {},
+            getImageData: () => ({ data: probePixels }),
+          }),
+          toBlob(cb, mime) {
+            cb(new Blob([new Uint8Array(32)], { type: mime || "image/png" }));
+          },
+        };
+      }
+      return origCreateEl(tag);
+    };
+
+    try {
+      const wasmCanvas = { tagName: "CANVAS", width: 1280, height: 720 };
+      const canvasCtrl = createCaptureController({
+        window: createMockEventTarget(),
+        webRid: "777002",
+        toast: (msg, type) => toasts.push({ msg, type }),
+        getSettings: () => ({ captureFormat: "png", captureCopyClipboard: false, preserveDrawingBuffer: true }),
+        player: {
+          getMediaSurface: () => ({ element: wasmCanvas, canvas: wasmCanvas, mode: "canvas", streamMode: "wasm-canvas" }),
+        },
+      });
+
+      // 不透明暗场 -> 直接截图成功，0 次 getDisplayMedia
+      const darkRes = await canvasCtrl.captureScreenshot();
+      assert.equal(darkRes.ok, true);
+      assert.equal(displayMediaCalls, 0);
+
+      // 全透明 WebGL 空帧 -> 返回 capture-restricted 并提示手动兜底，绝不自动调用 getDisplayMedia
+      probePixels = new Uint8ClampedArray(16 * 16 * 4); // 全 0 透明
+      const blankRes = await canvasCtrl.captureScreenshot();
+      assert.equal(blankRes.ok, false);
+      assert.equal(blankRes.reason, "capture-restricted");
+      assert.equal(blankRes.canManualDisplayCapture, true);
+      assert.equal(displayMediaCalls, 0);
+
+      // 显式手动调用 captureViaDisplayMediaManual 才触发 getDisplayMedia
+      const manualRes = await canvasCtrl.captureViaDisplayMediaManual();
+      assert.equal(manualRes.reason, "user-cancelled");
+      assert.equal(displayMediaCalls, 1);
+
+      canvasCtrl.dispose();
+    } finally {
+      globalThis.document.createElement = origCreateEl;
+      Object.defineProperty(globalThis, "navigator", { configurable: true, value: origNav });
+    }
+
+    ctrl.dispose();
+  });
+});
+
+test("captureEngine: 无音轨录制诚信告警区分 WebCodecs/video 与 H.265 WASM 画布文案", async () => {
+  const { createCaptureController } = await loadCaptureEngine();
+
+  await withMockBrowserGlobals(async () => {
+    // 1. WebCodecs MediaStream 无音频轨 -> 提示未暴露独立音频轨（而非误报 H.265 WASM）
+    const origVideo = makeMockTrack("wc-no-audio-v", "video");
+    const videoEl = {
+      tagName: "VIDEO",
+      videoWidth: 1920,
+      videoHeight: 1440,
+      srcObject: makeMockStream([origVideo]),
+    };
+    const videoToasts = [];
+    const videoCtrl = createCaptureController({
+      window: createMockEventTarget(),
+      webRid: "34022710754",
+      toast: (msg, type) => videoToasts.push({ msg, type }),
+      getSettings: () => ({ recordMaxSeconds: 60 }),
+      player: {
+        getMediaSurface: () => ({
+          element: videoEl,
+          video: videoEl,
+          mode: "video",
+          streamMode: "mediastream",
+        }),
+        getVideo: () => videoEl,
+      },
+    });
+    assert.equal(videoCtrl.startRecording(), true);
+    assert.deepEqual(videoToasts[0], {
+      msg: "当前直播流未暴露独立音频轨，本次录制将仅包含画面（无声）",
+      type: "warn",
+    });
+    videoCtrl.stopRecording({ reason: "manual" });
+    videoCtrl.dispose();
+
+    // 2. H.265 WASM 画布无增强音频流 -> 保持 H.265 WASM 文案
+    const canvasTrack = makeMockTrack("wasm-no-audio-v", "video");
+    const wasmCanvas = {
+      tagName: "CANVAS",
+      width: 1280,
+      height: 720,
+      captureStream: () => makeMockStream([canvasTrack]),
+    };
+    const canvasToasts = [];
+    const canvasCtrl = createCaptureController({
+      window: createMockEventTarget(),
+      webRid: "777009",
+      toast: (msg, type) => canvasToasts.push({ msg, type }),
+      getSettings: () => ({ recordMaxSeconds: 60 }),
+      player: {
+        getMediaSurface: () => ({
+          element: wasmCanvas,
+          canvas: wasmCanvas,
+          mode: "canvas",
+          streamMode: "wasm-canvas",
+        }),
+      },
+    });
+    assert.equal(canvasCtrl.startRecording(), true);
+    assert.deepEqual(canvasToasts[0], {
+      msg: "当前为 H.265 WASM 画布渲染，未检测到音频增强流，本次录制将仅包含画面（无声）",
+      type: "warn",
+    });
+    canvasCtrl.stopRecording({ reason: "manual" });
+    canvasCtrl.dispose();
   });
 });

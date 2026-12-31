@@ -1,27 +1,55 @@
-import shieldCss from "./Shield.css";
 import { storage } from "../../core/storage.js";
 import * as coreStyles from "../../core/styles.js";
-import { eventBus } from "../../core/eventBus.js";
 import { isElement } from "../../core/player.js";
-import { chatSender } from "../../core/chatSender.js";
+import { createChatObserver } from "../../core/chatObserver.js";
 import {
   parseKeywords,
   matchKeywords,
   parseLevelFromSrc,
   createRepeatFilter,
-  isActionableChatText,
 } from "../../lib/filter.js";
-import { makeFavoriteButton } from "./collect.js";
-import { toast } from "../../common/dom.js";
+import { normalizeChatText, isEnterRowText } from "../../lib/chatFilterPro.js";
 
 export const ITEM = ".webcast-chatroom___item";
 export const SYSTEM_MSG = ".webcast-chatroom__room-message";
 export const LIST = ".webcast-chatroom___list";
-export const PLUS_CLASS = "dyex-plus1";
-export const FAV_CLASS = "dyex-fav";
+export const CONTENT_EMOJI_SEL = ".webcast-chatroom___content-with-emoji-text";
 export const BTN_ATTR = "data-dyex-btn";
 export const HIDDEN_ATTR = "data-dyex-hidden";
-export const LEGACY_BTNS_STYLE_ID = "dyex-chat-legacy-btns";
+export const SHIELD_STYLE_ID = "dyex-chat-shield-hide";
+
+// 仅在非 visibility 占位模式下折叠隐藏，避免破坏 ChatPurify 的安全占位与原生 flex 布局
+export const SHIELD_HIDE_CSS = `:root:not([data-dyex-safe-hide="visibility"]) .webcast-chatroom___item[${HIDDEN_ATTR}="1"] { display: none !important; }`;
+
+// 观众榜底部独立高光进场横幅（如 [44] xxx 加入了直播间，位于 #chatroom 观众面板内、.webcast-chatroom 外）
+// 采用纯结构 :has() + CDN 资源语义前缀（零哈希类名），严格保护 live-room-audience 与聊天区本体
+const ENTER_BANNER_ROOTS = ["#chatroom", "#RightBackgroundLayout"];
+const ENTER_BANNER_TOKENS = ["enter_honor_level", "webcast/enter_"];
+const ENTER_BANNER_GUARD =
+  ":not(.webcast-chatroom)" +
+  ":not(.webcast-chatroom *)" +
+  ':not(:has([data-e2e="live-room-audience"]))' +
+  ":not(:has(.webcast-chatroom))" +
+  ":not(:has(.webcast-chatroom___list))" +
+  ":not(:has(.webcast-chatroom___input-container))";
+
+export const SHIELD_ENTER_BANNER_CSS =
+  ENTER_BANNER_ROOTS.flatMap((root) =>
+    ENTER_BANNER_TOKENS.flatMap((token) => [
+      `${root} :has(> [style*="${token}" i])${ENTER_BANNER_GUARD}`,
+      `${root} :has(> * > [style*="${token}" i])${ENTER_BANNER_GUARD}`,
+      `${root} [style*="${token}" i]${ENTER_BANNER_GUARD}`,
+      `${root} [src*="${token}" i]${ENTER_BANNER_GUARD}`,
+    ])
+  ).join(",\n") + " { display: none !important; }";
+
+function buildShieldStyleCss(settings) {
+  const parts = [SHIELD_HIDE_CSS];
+  if (settings?.shieldEnter) {
+    parts.push(SHIELD_ENTER_BANNER_CSS);
+  }
+  return parts.join("\n\n");
+}
 
 const SHIELD_RESCAN_KEYS = new Set([
   "shieldKeywords",
@@ -31,20 +59,36 @@ const SHIELD_RESCAN_KEYS = new Set([
   "simpleMode",
 ]);
 
-function notify(ctx, message, type = "info") {
-  const bus = ctx?.eventBus || eventBus;
-  if (bus?.listenerCount?.("ui:toast") > 0) {
-    bus.emit("ui:toast", { message, msg: message, text: message, type });
-    return;
-  }
-  toast(message, type);
-}
-
-/** 提取消息正文：去掉 +1 / 收藏 按钮文案；用户名与正文无稳定类名，取整条文本 */
+/**
+ * 只读提取公屏条目文本（零 `cloneNode(true)` 分配）：
+ * - 默认快路径直接读取 `item.textContent`；
+ * - 若条目内残留 `[data-dyex-btn]` 节点，走轻量递归文本遍历跳过按钮子树。
+ */
 export function getItemText(item) {
-  const clone = item.cloneNode(true);
-  clone.querySelectorAll(`[${BTN_ATTR}]`).forEach((n) => n.remove());
-  return clone.textContent.replace(/\s+/g, " ").trim();
+  if (!isElement(item)) return "";
+  const hasBtn =
+    typeof item.querySelector === "function" && !!item.querySelector(`[${BTN_ATTR}]`);
+  if (!hasBtn) {
+    return String(item.textContent || "").replace(/\s+/g, " ").trim();
+  }
+
+  const parts = [];
+  const walk = (node) => {
+    if (!node) return;
+    if (node.nodeType === 3) {
+      parts.push(String(node.nodeValue || ""));
+      return;
+    }
+    if (isElement(node)) {
+      if (typeof node.hasAttribute === "function" && node.hasAttribute(BTN_ATTR)) return;
+      const children = node.childNodes || [];
+      for (let i = 0; i < children.length; i += 1) {
+        walk(children[i]);
+      }
+    }
+  };
+  walk(item);
+  return parts.join("").replace(/\s+/g, " ").trim();
 }
 
 /** 拆出「用户名：正文」中的正文，拿不到分隔符时返回整条 */
@@ -54,42 +98,41 @@ export function getContentOnly(text) {
 }
 
 /** 送礼消息：正文不是普通文本节点，且「昵称：」后紧跟「送出了/赠送了」 */
-export function isGiftMessage(item) {
+export function isGiftMessage(item, preExtractedText = null, hasChatContentNode = null) {
   if (!isElement(item)) return false;
-  if (item.querySelector(".webcast-chatroom___content-with-emoji-text")) return false;
-  return /[：:]\s*(送出了|赠送了|送给)/.test(getItemText(item));
-}
-
-function hideItem(item) {
-  item.style.display = "none";
-  item.setAttribute(HIDDEN_ATTR, "1");
-}
-
-function textAtEvent(e, fallback) {
-  const node = e && e.currentTarget;
-  const item = isElement(node) && typeof node.closest === "function" ? node.closest(ITEM) : null;
-  if (!item) return fallback;
-  const text = getContentOnly(getItemText(item));
-  return text || fallback;
+  const hasContent =
+    hasChatContentNode !== null
+      ? hasChatContentNode
+      : !!item.querySelector?.(CONTENT_EMOJI_SEL);
+  if (hasContent) return false;
+  const text = preExtractedText !== null ? preExtractedText : getItemText(item);
+  return /[：:]\s*(送出了|赠送了|送给)/.test(text);
 }
 
 /**
  * 挂载公屏屏蔽模块（`chat-shield`）：
- * 关键词 / 正则 / 用户等级 / 10s 重复 / 进场消息 / 简洁模式送礼隐藏。
- * 与悬停按钮（`legacy-chat-hover-btns`）完全解耦，Wave 2 取代悬停按钮时屏蔽能力不受影响。
+ * - 关键词 / 正则 / 用户等级 / 10s 重复 / 进场消息 / 简洁模式送礼隐藏；
+ * - 复用 `ctx.chatObserver`（单观察者、无规则时 0 监听），独立测试环境下自动回退本地 `createChatObserver`；
+ * - 使用 `WeakMap` 签名缓存 + 双向 `data-dyex-hidden` 属性控制（零行内 `style.display`、虚拟列表 DOM 复用安全）。
  */
 export function mountChatShield(ctx = {}) {
+  const doc = ctx.doc || (typeof document !== "undefined" ? document : null);
+  if (!doc) return () => {};
+
   const store = ctx.storage || storage;
+  const styleSvc = ctx.styles || coreStyles;
   const signal = ctx.signal || null;
-  const getS = () => (typeof ctx.getSettings === "function" ? ctx.getSettings() : store.getSettings());
-  const isAborted = () => !!signal?.aborted;
+  const getS = () =>
+    typeof ctx.getSettings === "function" ? ctx.getSettings() : store.getSettings();
+  let cleaned = false;
+  const isAborted = () => !!signal?.aborted || cleaned;
 
   let rules = [];
   let rulesRaw = null;
+  let rulesVersion = 1;
   const isRepeat = createRepeatFilter(10000);
-  let handled = new WeakSet();
-  let listEl = null;
-  let observer = null;
+  let itemCache = new WeakMap(); // Element -> "${rulesVersion}\0${hasContent}\0${levelSrc}\0${rawText}"
+  let appliedCss = "";
 
   function refreshRules() {
     const raw = getS().shieldKeywords;
@@ -99,222 +142,178 @@ export function mountChatShield(ctx = {}) {
     }
   }
 
-  function shouldHide(item) {
-    if (item.matches(SYSTEM_MSG) || item.querySelector(SYSTEM_MSG)) return false;
+  function hasActiveShieldRules() {
+    refreshRules();
     const s = getS();
-    const text = getItemText(item);
+    return !!(
+      rules.length > 0 ||
+      Number(s.shieldLevelBelow) > 0 ||
+      s.shieldEnter ||
+      s.shieldRepeat ||
+      s.simpleMode
+    );
+  }
 
-    if (s.simpleMode && isGiftMessage(item)) return true;
-    if (s.shieldEnter && /来了$/.test(text)) return true;
+  function syncStyle() {
+    if (isAborted() || !doc.head) return;
+    if (hasActiveShieldRules()) {
+      const nextCss = buildShieldStyleCss(getS());
+      if (nextCss !== appliedCss) {
+        styleSvc.applyStyle(doc.head, SHIELD_STYLE_ID, nextCss);
+        appliedCss = nextCss;
+      }
+    } else if (appliedCss) {
+      styleSvc.removeStyle(doc.head, SHIELD_STYLE_ID);
+      appliedCss = "";
+    }
+  }
 
-    if (s.shieldLevelBelow > 0) {
-      const img = item.querySelector('img[src*="user_grade_level"]');
-      const level = img ? parseLevelFromSrc(img.getAttribute("src")) : null;
-      if (level !== null && level < s.shieldLevelBelow) return true;
+  function clearAllHiddenMarkers() {
+    try {
+      doc.querySelectorAll?.(`[${HIDDEN_ATTR}]`).forEach((el) => {
+        if (isElement(el)) el.removeAttribute(HIDDEN_ATTR);
+      });
+    } catch {}
+    itemCache = new WeakMap();
+  }
+
+  function shouldHide(item, { text, hasChatContentNode, isSecondary, levelSrc, settings }) {
+    if (item.matches?.(SYSTEM_MSG) || item.querySelector?.(SYSTEM_MSG)) return false;
+
+    if (settings.simpleMode && isGiftMessage(item, text, hasChatContentNode)) return true;
+    if (settings.shieldEnter && isEnterRowText(text, { hasChatContentNode })) return true;
+
+    if (Number(settings.shieldLevelBelow) > 0 && levelSrc) {
+      const level = parseLevelFromSrc(levelSrc);
+      if (level !== null && level < Number(settings.shieldLevelBelow)) return true;
     }
 
     const content = getContentOnly(text);
     if (rules.length && matchKeywords(content, rules)) return true;
-    if (s.shieldRepeat && isRepeat(content)) return true;
+    // 次级列表（list #1 底部飘条）常预览/重复 list #0 消息，跳过重复过滤以免污染 10s 窗口误伤主列表
+    if (settings.shieldRepeat && !isSecondary && isRepeat(content)) return true;
     return false;
   }
 
-  function processItem(item) {
-    if (!isElement(item) || handled.has(item)) return;
-    handled.add(item);
-    refreshRules();
-    if (shouldHide(item)) {
-      hideItem(item);
+  function evaluateItem(item, isSecondary = false) {
+    if (isAborted() || !isElement(item)) return;
+    if (!hasActiveShieldRules()) {
+      if (item.hasAttribute?.(HIDDEN_ATTR)) item.removeAttribute(HIDDEN_ATTR);
+      return;
+    }
+
+    const s = getS();
+    const rawText = normalizeChatText(getItemText(item));
+    const hasChatContentNode =
+      typeof item.querySelector === "function" && !!item.querySelector(CONTENT_EMOJI_SEL);
+    let levelSrc = "";
+    if (Number(s.shieldLevelBelow) > 0 && typeof item.querySelector === "function") {
+      const img = item.querySelector('img[src*="user_grade_level"]');
+      levelSrc = img?.getAttribute?.("src") || "";
+    }
+
+    const sig = `${rulesVersion}\0${isSecondary ? 1 : 0}\0${hasChatContentNode ? 1 : 0}\0${levelSrc}\0${rawText}`;
+    if (itemCache.get(item) === sig) return;
+    itemCache.set(item, sig);
+
+    if (shouldHide(item, { text: rawText, hasChatContentNode, isSecondary, levelSrc, settings: s })) {
+      if (item.getAttribute?.(HIDDEN_ATTR) !== "1") {
+        item.setAttribute?.(HIDDEN_ATTR, "1");
+      }
+    } else if (item.hasAttribute?.(HIDDEN_ATTR)) {
+      item.removeAttribute?.(HIDDEN_ATTR);
     }
   }
 
-  function scan(node) {
-    if (!isElement(node)) return;
-    if (node.matches(ITEM)) processItem(node);
-    node.querySelectorAll?.(ITEM).forEach(processItem);
+  function isSecondaryItem(item, primaryList) {
+    if (!primaryList || typeof item?.closest !== "function") return false;
+    const owningList = item.closest(LIST);
+    return !!owningList && owningList !== primaryList;
   }
 
-  function resolveList() {
-    if (isAborted() || typeof document === "undefined") return null;
-    const found = document.querySelector(LIST);
-    if (found && found === listEl && found.isConnected) return listEl;
-    observer?.disconnect();
-    observer = null;
-    listEl = found || null;
-    if (!listEl) return null;
-    listEl.querySelectorAll(ITEM).forEach(processItem);
-    observer = new MutationObserver((muts) => {
-      if (isAborted()) return;
-      for (const m of muts) for (const n of m.addedNodes) scan(n);
-    });
-    observer.observe(listEl, { childList: true, subtree: true });
-    return listEl;
+  function scanList(targetList = null) {
+    if (isAborted()) return;
+    if (!hasActiveShieldRules()) {
+      clearAllHiddenMarkers();
+      return;
+    }
+    const scope = targetList || doc;
+    const primaryList = chatObs.getListElement?.() || null;
+    try {
+      scope.querySelectorAll?.(ITEM).forEach((el) => {
+        evaluateItem(el, isSecondaryItem(el, primaryList));
+      });
+    } catch {}
   }
+
+  const ownsObserver = !ctx.chatObserver;
+  const chatObs =
+    ctx.chatObserver ||
+    createChatObserver({
+      doc,
+      MutationObserverCtor: ctx.MutationObserverCtor,
+      setIntervalFn:
+        typeof ctx.setInterval === "function" ? ctx.setInterval : (fn, ms) => setInterval(fn, ms),
+      clearIntervalFn:
+        typeof ctx.clearInterval === "function" ? ctx.clearInterval : (id) => clearInterval(id),
+      listSelector: LIST,
+      itemSelector: ITEM,
+    });
+
+  syncStyle();
+
+  const unsubObs = chatObs.subscribe({
+    id: "chat-shield",
+    signal,
+    includeSecondaryLists: true,
+    isActive: () => !isAborted() && hasActiveShieldRules(),
+    onItems(items, sourceList) {
+      if (isAborted() || !hasActiveShieldRules()) return;
+      const primaryList = chatObs.getListElement?.() || null;
+      const isSecondary = !!primaryList && !!sourceList && sourceList !== primaryList;
+      items.forEach((el) => evaluateItem(el, isSecondary));
+    },
+    onListChange(listEl) {
+      if (isAborted()) return;
+      if (listEl && hasActiveShieldRules()) {
+        // 扫描 doc 以覆盖全部 .webcast-chatroom___list 中已挂载条目
+        scanList(doc);
+      }
+    },
+  });
 
   function rescanAll() {
-    if (isAborted() || typeof document === "undefined") return;
-    handled = new WeakSet();
-    document.querySelectorAll(`[${HIDDEN_ATTR}]`).forEach((el) => {
-      el.style.display = "";
-      el.removeAttribute(HIDDEN_ATTR);
-    });
-    resolveList();
-    document.querySelectorAll(ITEM).forEach(processItem);
+    if (isAborted()) return;
+    rulesVersion += 1;
+    refreshRules();
+    syncStyle();
+    chatObs.refresh();
+    if (!hasActiveShieldRules()) {
+      clearAllHiddenMarkers();
+      return;
+    }
+    scanList(doc);
   }
 
-  resolveList();
-  const registerInterval =
-    typeof ctx.setInterval === "function" ? ctx.setInterval : (fn, ms) => setInterval(fn, ms);
-  const timerId = registerInterval(resolveList, 2000);
   const unsubSetting = (ctx.onSettingChange || store.onSettingChange)((key) => {
     if (!isAborted() && SHIELD_RESCAN_KEYS.has(key)) rescanAll();
   });
 
-  let cleaned = false;
   const dispose = () => {
     if (cleaned) return;
     cleaned = true;
-    if (typeof ctx.setInterval !== "function") clearInterval(timerId);
+    signal?.removeEventListener?.("abort", dispose);
+    unsubObs?.();
+    if (ownsObserver) chatObs.destroy();
     if (typeof ctx.onSettingChange !== "function") unsubSetting?.();
-    observer?.disconnect();
-    observer = null;
-    listEl = null;
-    handled = new WeakSet();
-  };
-
-  ctx.onCleanup?.(dispose);
-  return dispose;
-}
-
-/**
- * 挂载存量公屏悬停按钮模块（`legacy-chat-hover-btns`）：
- * 仅在该模块活跃（未被 Wave 2 `ChatOverlayBar` 取代）时才注入 `Shield.css` 并渲染 `+1` / 收藏按钮。
- */
-export function mountLegacyChatHoverBtns(ctx = {}) {
-  const store = ctx.storage || storage;
-  const styleSvc = ctx.styles || coreStyles;
-  const sender = ctx.chatSender || chatSender;
-  const signal = ctx.signal || null;
-  const getS = () => (typeof ctx.getSettings === "function" ? ctx.getSettings() : store.getSettings());
-  const isAborted = () => !!signal?.aborted;
-
-  let listEl = null;
-  let observer = null;
-
-  if (typeof document !== "undefined" && document.head) {
-    styleSvc.applyStyle(document.head, LEGACY_BTNS_STYLE_ID, shieldCss);
-  }
-
-  function addButtons(item) {
-    if (!isElement(item)) return;
-    if (item.hasAttribute(HIDDEN_ATTR)) return;
-    if (item.querySelector(`[${BTN_ATTR}]`)) return;
-    if (isGiftMessage(item)) return;
-    const itemText = getItemText(item);
-    if (!isActionableChatText(itemText)) return;
-    const text = getContentOnly(itemText);
-    if (!text) return;
-
-    if (getS().plus1) {
-      const plus = document.createElement("span");
-      plus.className = PLUS_CLASS;
-      plus.setAttribute(BTN_ATTR, "plus");
-      plus.textContent = "+1";
-      plus.title = "跟发这条弹幕";
-      plus.addEventListener("click", async (e) => {
-        e.stopPropagation();
-        // BUG-7 修复：公屏 +1 默认 record: false
-        const ok = await sender.sendChat(textAtEvent(e, text), {
-          record: false,
-          source: "plus1",
-          allowExpand: true,
-        });
-        if (!ok) notify(ctx, "发送失败：请确认已登录抖音，且聊天输入框可用", "error");
-      });
-      item.appendChild(plus);
-    }
-    item.appendChild(makeFavoriteButton(FAV_CLASS, (e) => textAtEvent(e, text), ctx));
-  }
-
-  function ensureButtonsOnHover(e) {
-    if (isAborted()) return;
-    const node = e.target;
-    const item = isElement(node) && typeof node.closest === "function" ? node.closest(ITEM) : null;
-    if (!item || item.hasAttribute(HIDDEN_ATTR)) return;
-    if (item.querySelector(`[${BTN_ATTR}]`)) return;
-    addButtons(item);
-  }
-
-  function scan(node) {
-    if (!isElement(node)) return;
-    if (node.matches(ITEM)) addButtons(node);
-    node.querySelectorAll?.(ITEM).forEach(addButtons);
-  }
-
-  function resolveList() {
-    if (isAborted() || typeof document === "undefined") return null;
-    const found = document.querySelector(LIST);
-    if (found && found === listEl && found.isConnected) return listEl;
-    observer?.disconnect();
-    observer = null;
-    listEl = found || null;
-    if (!listEl) return null;
-    listEl.querySelectorAll(ITEM).forEach(addButtons);
-    observer = new MutationObserver((muts) => {
-      if (isAborted()) return;
-      for (const m of muts) for (const n of m.addedNodes) scan(n);
-    });
-    observer.observe(listEl, { childList: true, subtree: true });
-    return listEl;
-  }
-
-  function refreshButtons() {
-    if (isAborted() || typeof document === "undefined") return;
-    document.querySelectorAll(`[${BTN_ATTR}]`).forEach((el) => el.remove());
-    resolveList();
-    document.querySelectorAll(ITEM).forEach(addButtons);
-  }
-
-  resolveList();
-  const registerInterval =
-    typeof ctx.setInterval === "function" ? ctx.setInterval : (fn, ms) => setInterval(fn, ms);
-  const timerId = registerInterval(resolveList, 2000);
-
-  if (typeof document !== "undefined") {
-    document.addEventListener("mouseover", ensureButtonsOnHover, signal ? { signal } : undefined);
-  }
-
-  const unsubSetting = (ctx.onSettingChange || store.onSettingChange)((key) => {
-    if (!isAborted() && (key === "plus1" || key === "simpleMode")) {
-      refreshButtons();
-    }
-  });
-
-  let cleaned = false;
-  const dispose = () => {
-    if (cleaned) return;
-    cleaned = true;
-    if (typeof ctx.setInterval !== "function") clearInterval(timerId);
-    if (typeof ctx.onSettingChange !== "function") unsubSetting?.();
-    if (!signal && typeof document !== "undefined") {
-      document.removeEventListener("mouseover", ensureButtonsOnHover);
-    }
-    observer?.disconnect();
-    observer = null;
-    listEl = null;
-    if (typeof document !== "undefined") {
-      document.querySelectorAll(`[${BTN_ATTR}]`).forEach((el) => el.remove());
-      if (document.head) {
-        styleSvc.removeStyle(document.head, LEGACY_BTNS_STYLE_ID);
-      }
+    clearAllHiddenMarkers();
+    if (appliedCss && doc.head) {
+      styleSvc.removeStyle(doc.head, SHIELD_STYLE_ID);
+      appliedCss = "";
     }
   };
 
+  signal?.addEventListener?.("abort", dispose, { once: true });
   ctx.onCleanup?.(dispose);
   return dispose;
-}
-
-/** 向后兼容入口 */
-export function initChatShield(ctx) {
-  return mountChatShield(ctx);
 }

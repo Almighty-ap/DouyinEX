@@ -38,6 +38,18 @@ function writeSetting(ctx, key, val) {
   return defaultStorage.setSetting(key, val);
 }
 
+function writeSettingsBatch(ctx, patch) {
+  if (typeof ctx?.setSettings === "function") return ctx.setSettings(patch);
+  if (typeof ctx?.storage?.setSettings === "function") return ctx.storage.setSettings(patch);
+  if (typeof defaultStorage?.setSettings === "function" && !ctx?.setSetting && !ctx?.storage?.setSetting) {
+    return defaultStorage.setSettings(patch);
+  }
+  for (const [k, v] of Object.entries(patch)) {
+    writeSetting(ctx, k, v);
+  }
+  return readSettings(ctx);
+}
+
 function triggerFlip(ctx) {
   const ctrl = getActiveVideoVisual();
   if (ctrl) return ctrl.toggleFlipX();
@@ -61,17 +73,19 @@ function triggerResetAll(ctx) {
     return;
   }
   const def = resolveFilterPreset("default");
-  writeSetting(ctx, "videoFitMode", "default");
-  writeSetting(ctx, "videoFitForceVertical", false);
-  writeSetting(ctx, "videoFlipX", false);
-  writeSetting(ctx, "videoRotate", 0);
-  writeSetting(ctx, "videoBrightness", def.brightness);
-  writeSetting(ctx, "videoContrast", def.contrast);
-  writeSetting(ctx, "videoSaturate", def.saturate);
-  writeSetting(ctx, "videoHue", def.hue);
-  writeSetting(ctx, "videoGrayscale", def.grayscale);
-  writeSetting(ctx, "videoSepia", def.sepia);
-  writeSetting(ctx, "videoFilterPreset", "default");
+  writeSettingsBatch(ctx, {
+    videoFitMode: "default",
+    videoFitForceVertical: false,
+    videoFlipX: false,
+    videoRotate: 0,
+    videoBrightness: def.brightness,
+    videoContrast: def.contrast,
+    videoSaturate: def.saturate,
+    videoHue: def.hue,
+    videoGrayscale: def.grayscale,
+    videoSepia: def.sepia,
+    videoFilterPreset: "default",
+  });
 }
 
 function renderPanel(container, ctx) {
@@ -114,8 +128,10 @@ function renderPanel(container, ctx) {
         const active = getActiveVideoVisual();
         if (active) active.resetFit();
         else {
-          writeSetting(ctx, "videoFitMode", "default");
-          writeSetting(ctx, "videoFitForceVertical", false);
+          writeSettingsBatch(ctx, {
+            videoFitMode: "default",
+            videoFitForceVertical: false,
+          });
         }
         ctx.toast?.("已恢复默认画面比例", "info");
       },
@@ -194,8 +210,10 @@ function renderPanel(container, ctx) {
       const active = getActiveVideoVisual();
       if (active) active.resetTransform();
       else {
-        writeSetting(ctx, "videoFlipX", false);
-        writeSetting(ctx, "videoRotate", 0);
+        writeSettingsBatch(ctx, {
+          videoFlipX: false,
+          videoRotate: 0,
+        });
       }
       zoomSliderRow.setValue(ZOOM_MIN);
       ctx.toast?.("已重置缩放、旋转与镜像", "info");
@@ -229,13 +247,15 @@ function renderPanel(container, ctx) {
           active.applyFilterPreset(preset.id);
         } else {
           const resolved = resolveFilterPreset(preset.id);
-          writeSetting(ctx, "videoBrightness", resolved.brightness);
-          writeSetting(ctx, "videoContrast", resolved.contrast);
-          writeSetting(ctx, "videoSaturate", resolved.saturate);
-          writeSetting(ctx, "videoHue", resolved.hue);
-          writeSetting(ctx, "videoGrayscale", resolved.grayscale);
-          writeSetting(ctx, "videoSepia", resolved.sepia);
-          writeSetting(ctx, "videoFilterPreset", resolved.preset);
+          writeSettingsBatch(ctx, {
+            videoBrightness: resolved.brightness,
+            videoContrast: resolved.contrast,
+            videoSaturate: resolved.saturate,
+            videoHue: resolved.hue,
+            videoGrayscale: resolved.grayscale,
+            videoSepia: resolved.sepia,
+            videoFilterPreset: resolved.preset,
+          });
         }
       },
     });
@@ -313,13 +333,15 @@ function renderPanel(container, ctx) {
         if (active) active.resetFilter();
         else {
           const def = resolveFilterPreset("default");
-          writeSetting(ctx, "videoBrightness", def.brightness);
-          writeSetting(ctx, "videoContrast", def.contrast);
-          writeSetting(ctx, "videoSaturate", def.saturate);
-          writeSetting(ctx, "videoHue", def.hue);
-          writeSetting(ctx, "videoGrayscale", def.grayscale);
-          writeSetting(ctx, "videoSepia", def.sepia);
-          writeSetting(ctx, "videoFilterPreset", "default");
+          writeSettingsBatch(ctx, {
+            videoBrightness: def.brightness,
+            videoContrast: def.contrast,
+            videoSaturate: def.saturate,
+            videoHue: def.hue,
+            videoGrayscale: def.grayscale,
+            videoSepia: def.sepia,
+            videoFilterPreset: "default",
+          });
         }
         ctx.toast?.("已重置色彩滤镜", "info");
       },

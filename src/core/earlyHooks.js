@@ -10,6 +10,8 @@
  *    否则只传 `xhr.response` 防止 `InvalidStateError`。
  */
 
+import { warnOncePerKey } from "./log.js";
+
 const ENTER_URL_RE = /\/webcast\/room\/web\/enter\b/;
 const ENTER_CACHE_MAX = 20;
 
@@ -111,6 +113,7 @@ export function createEarlyHooks(targetWin = getDefaultWindow()) {
   let wsPatched = false;
   let canvasPatched = false;
   let keepalivePatched = false;
+  let keepaliveListenersAttached = false;
 
   let keepaliveEnabled = false;
   let blockP2PEnabled = false;
@@ -138,7 +141,9 @@ export function createEarlyHooks(targetWin = getDefaultWindow()) {
     roomEnterSubs.forEach((cb) => {
       try {
         cb(entry);
-      } catch {}
+      } catch (err) {
+        warnOncePerKey("earlyHooks:roomEnterSub", "roomEnter listener threw", err);
+      }
     });
   }
 
@@ -156,7 +161,6 @@ export function createEarlyHooks(targetWin = getDefaultWindow()) {
 
   function patchFetch() {
     if (fetchPatched || !targetWin || typeof targetWin.fetch !== "function") return;
-    fetchPatched = true;
     const origFetch = targetWin.fetch;
 
     const wrappedFetch = function (...args) {
@@ -193,7 +197,9 @@ export function createEarlyHooks(targetWin = getDefaultWindow()) {
                     getArrayBuffer: () => cloned.arrayBuffer(),
                     args,
                   });
-                } catch {}
+                } catch (err) {
+                  warnOncePerKey("earlyHooks:fetchSub", "fetch subscriber threw", err);
+                }
               }
             },
             () => {}
@@ -207,14 +213,16 @@ export function createEarlyHooks(targetWin = getDefaultWindow()) {
     disguiseAsNative(wrappedFetch, origFetch, "fetch");
     try {
       targetWin.fetch = wrappedFetch;
-    } catch {}
+      fetchPatched = true;
+    } catch (err) {
+      warnOncePerKey("earlyHooks:patchFetch", "failed to patch fetch", err);
+    }
   }
 
   function patchXhr() {
     if (xhrPatched || !targetWin || typeof targetWin.XMLHttpRequest !== "function") return;
     const proto = targetWin.XMLHttpRequest.prototype;
     if (!proto || typeof proto.open !== "function" || typeof proto.send !== "function") return;
-    xhrPatched = true;
 
     const metaMap = new WeakMap();
     const origOpen = proto.open;
@@ -262,7 +270,9 @@ export function createEarlyHooks(targetWin = getDefaultWindow()) {
                   response,
                   xhr: this,
                 });
-              } catch {}
+              } catch (err) {
+                warnOncePerKey("earlyHooks:xhrSub", "XHR subscriber threw", err);
+              }
             }
           });
         }
@@ -274,13 +284,22 @@ export function createEarlyHooks(targetWin = getDefaultWindow()) {
     disguiseAsNative(wrappedSend, origSend, "send");
     try {
       proto.open = wrappedOpen;
-      proto.send = wrappedSend;
-    } catch {}
+      try {
+        proto.send = wrappedSend;
+      } catch (sendErr) {
+        try {
+          proto.open = origOpen;
+        } catch {}
+        throw sendErr;
+      }
+      xhrPatched = true;
+    } catch (err) {
+      warnOncePerKey("earlyHooks:patchXhr", "failed to patch XMLHttpRequest", err);
+    }
   }
 
   function patchWebSocket() {
     if (wsPatched || !targetWin || typeof targetWin.WebSocket !== "function") return;
-    wsPatched = true;
     const OrigWS = targetWin.WebSocket;
 
     const WrappedWS = function WebSocket(url, protocols) {
@@ -293,7 +312,9 @@ export function createEarlyHooks(targetWin = getDefaultWindow()) {
           wsMsgSubs.forEach((cb) => {
             try {
               cb({ url: wsUrl, data: event.data, socket: ws, event });
-            } catch {}
+            } catch (err) {
+              warnOncePerKey("earlyHooks:wsSub", "WebSocket subscriber threw", err);
+            }
           });
         });
       }
@@ -311,12 +332,14 @@ export function createEarlyHooks(targetWin = getDefaultWindow()) {
 
     try {
       targetWin.WebSocket = WrappedWS;
-    } catch {}
+      wsPatched = true;
+    } catch (err) {
+      warnOncePerKey("earlyHooks:patchWebSocket", "failed to patch WebSocket", err);
+    }
   }
 
   function ensureKeepalivePatch() {
     if (keepalivePatched || !doc) return;
-    keepalivePatched = true;
 
     const docProto = targetWin?.Document?.prototype || Object.getPrototypeOf(doc);
     const origHidden = docProto && Object.getOwnPropertyDescriptor(docProto, "hidden");
@@ -324,6 +347,8 @@ export function createEarlyHooks(targetWin = getDefaultWindow()) {
     const origWebkitHidden = docProto && Object.getOwnPropertyDescriptor(docProto, "webkitHidden");
     const origWebkitVis =
       docProto && Object.getOwnPropertyDescriptor(docProto, "webkitVisibilityState");
+
+    let patchFailed = false;
 
     const defineGetter = (prop, origDesc, fakeVal) => {
       try {
@@ -337,7 +362,10 @@ export function createEarlyHooks(targetWin = getDefaultWindow()) {
             return fakeVal === false ? false : "visible";
           },
         });
-      } catch {}
+      } catch (err) {
+        patchFailed = true;
+        warnOncePerKey(`earlyHooks:keepalive:${prop}`, `failed to patch document.${prop}`, err);
+      }
     };
 
     defineGetter("hidden", origHidden, false);
@@ -360,20 +388,30 @@ export function createEarlyHooks(targetWin = getDefaultWindow()) {
         writable: true,
         value: patchedHasFocus,
       });
-    } catch {}
-
-    const blockEvent = (e) => {
-      if (!keepaliveEnabled) return;
-      try {
-        e.stopImmediatePropagation();
-      } catch {}
-    };
-    if (typeof doc.addEventListener === "function") {
-      doc.addEventListener("visibilitychange", blockEvent, true);
-      doc.addEventListener("webkitvisibilitychange", blockEvent, true);
+    } catch (err) {
+      patchFailed = true;
+      warnOncePerKey("earlyHooks:keepalive:hasFocus", "failed to patch document.hasFocus", err);
     }
-    if (targetWin && typeof targetWin.addEventListener === "function") {
-      targetWin.addEventListener("blur", blockEvent, true);
+
+    if (!keepaliveListenersAttached) {
+      const blockEvent = (e) => {
+        if (!keepaliveEnabled) return;
+        try {
+          e.stopImmediatePropagation();
+        } catch {}
+      };
+      if (typeof doc.addEventListener === "function") {
+        doc.addEventListener("visibilitychange", blockEvent, true);
+        doc.addEventListener("webkitvisibilitychange", blockEvent, true);
+      }
+      if (targetWin && typeof targetWin.addEventListener === "function") {
+        targetWin.addEventListener("blur", blockEvent, true);
+      }
+      keepaliveListenersAttached = true;
+    }
+
+    if (!patchFailed) {
+      keepalivePatched = true;
     }
   }
 
@@ -381,7 +419,6 @@ export function createEarlyHooks(targetWin = getDefaultWindow()) {
     if (canvasPatched || !targetWin?.HTMLCanvasElement?.prototype) return;
     const proto = targetWin.HTMLCanvasElement.prototype;
     if (typeof proto.getContext !== "function") return;
-    canvasPatched = true;
     const origGetContext = proto.getContext;
 
     const wrappedGetContext = function (type, attrs, ...rest) {
@@ -401,7 +438,10 @@ export function createEarlyHooks(targetWin = getDefaultWindow()) {
     disguiseAsNative(wrappedGetContext, origGetContext, "getContext");
     try {
       proto.getContext = wrappedGetContext;
-    } catch {}
+      canvasPatched = true;
+    } catch (err) {
+      warnOncePerKey("earlyHooks:patchCanvas", "failed to patch canvas getContext", err);
+    }
   }
 
   function onFetchResponse(matcher, cb) {
@@ -442,9 +482,10 @@ export function createEarlyHooks(targetWin = getDefaultWindow()) {
 
   function enableBlockP2P() {
     if (!targetWin || blockP2PEnabled) return;
-    blockP2PEnabled = true;
+    let failed = false;
     for (const key of ["RTCPeerConnection", "webkitRTCPeerConnection", "mozRTCPeerConnection"]) {
-      if (key in targetWin && !savedRtc.has(key)) {
+      const hadKey = key in targetWin;
+      if (hadKey && !savedRtc.has(key)) {
         savedRtc.set(key, targetWin[key]);
       }
       try {
@@ -456,13 +497,21 @@ export function createEarlyHooks(targetWin = getDefaultWindow()) {
       } catch {
         try {
           targetWin[key] = undefined;
-        } catch {}
+        } catch (err) {
+          if (hadKey) {
+            failed = true;
+            warnOncePerKey(`earlyHooks:blockP2P:${key}`, `failed to disable ${key}`, err);
+          }
+        }
       }
+    }
+    if (!failed) {
+      blockP2PEnabled = true;
     }
   }
 
   function disableBlockP2P() {
-    if (!targetWin || !blockP2PEnabled) return;
+    if (!targetWin || (!blockP2PEnabled && savedRtc.size === 0)) return;
     blockP2PEnabled = false;
     for (const [key, orig] of savedRtc.entries()) {
       try {
@@ -474,7 +523,9 @@ export function createEarlyHooks(targetWin = getDefaultWindow()) {
       } catch {
         try {
           targetWin[key] = orig;
-        } catch {}
+        } catch (err) {
+          warnOncePerKey(`earlyHooks:restoreP2P:${key}`, `failed to restore ${key}`, err);
+        }
       }
     }
     savedRtc.clear();
@@ -505,7 +556,6 @@ export function createEarlyHooks(targetWin = getDefaultWindow()) {
     installed = true;
     patchFetch();
     patchXhr();
-    patchWebSocket();
 
     // 内置被动捕获 /webcast/room/web/enter/，供 Stage 2 StreamPro 等模块即取即用
     onFetchResponse(ENTER_URL_RE, ({ url, getJson }) => {
@@ -521,7 +571,9 @@ export function createEarlyHooks(targetWin = getDefaultWindow()) {
         } else if (typeof responseText === "string" && responseText.trim()) {
           recordRoomEnter(url, JSON.parse(responseText));
         }
-      } catch {}
+      } catch (err) {
+        warnOncePerKey("earlyHooks:xhrEnterParse", "failed to parse /enter/ XHR payload", err);
+      }
     });
   }
 

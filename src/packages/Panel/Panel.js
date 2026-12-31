@@ -110,7 +110,10 @@ export function mountPanel(ctx) {
   const collapsedState = new Map();
   let tabRenderController = null;
   let tabCleanups = [];
+  const tabActiveTimeouts = new Set();
+  const tabActiveIntervals = new Set();
   const toastTimers = new Set();
+  let legacyToastStyleInjected = false;
 
   // ==================== 创建 Open Shadow DOM 宿主 ====================
   const host = document.createElement("div");
@@ -118,9 +121,15 @@ export function mountPanel(ctx) {
   const shadowRoot = host.attachShadow({ mode: "open" });
 
   ctx?.styles?.applyStyle?.(shadowRoot, STYLE_ID, panelCss);
-  if (document.head) {
-    ctx?.styles?.applyStyle?.(document.head, LEGACY_TOAST_STYLE_ID, LEGACY_TOAST_CSS);
+
+  function ensureLegacyToastStyle() {
+    if (legacyToastStyleInjected || !document.head) return;
+    if (document.getElementById("dyex-toast")) {
+      ctx?.styles?.applyStyle?.(document.head, LEGACY_TOAST_STYLE_ID, LEGACY_TOAST_CSS);
+      legacyToastStyleInjected = true;
+    }
   }
+  ensureLegacyToastStyle();
 
   const root = document.createElement("div");
   root.className = "dyex-root";
@@ -381,6 +390,10 @@ export function mountPanel(ctx) {
       } catch {}
       tabRenderController = null;
     }
+    for (const id of tabActiveTimeouts) clearTimeout(id);
+    tabActiveTimeouts.clear();
+    for (const id of tabActiveIntervals) clearInterval(id);
+    tabActiveIntervals.clear();
     while (tabCleanups.length) {
       const fn = tabCleanups.pop();
       try {
@@ -415,23 +428,37 @@ export function mountPanel(ctx) {
       if (tabSignal.aborted) return null;
       const id = setInterval(() => {
         if (tabSignal.aborted) {
+          tabActiveIntervals.delete(id);
           clearInterval(id);
           return;
         }
         fn();
       }, ms);
-      registerTabCleanup(() => clearInterval(id));
+      tabActiveIntervals.add(id);
       return id;
+    };
+
+    const scopedClearInterval = (id) => {
+      if (id === null || id === undefined) return;
+      tabActiveIntervals.delete(id);
+      clearInterval(id);
     };
 
     const scopedSetTimeout = (fn, ms) => {
       if (tabSignal.aborted) return null;
       const id = setTimeout(() => {
+        tabActiveTimeouts.delete(id);
         if (tabSignal.aborted) return;
         fn();
       }, ms);
-      registerTabCleanup(() => clearTimeout(id));
+      tabActiveTimeouts.add(id);
       return id;
+    };
+
+    const scopedClearTimeout = (id) => {
+      if (id === null || id === undefined) return;
+      tabActiveTimeouts.delete(id);
+      clearTimeout(id);
     };
 
     const scopedWaitFor = (selector, timeout = 10000, interval = 250) => {
@@ -469,11 +496,14 @@ export function mountPanel(ctx) {
       signal: tabSignal,
       getSettings: () => storageSvc?.getSettings?.() || {},
       setSetting: (k, v) => storageSvc?.setSetting?.(k, v),
+      setSettings: (patch) => storageSvc?.setSettings?.(patch),
       onSettingChange: scopedOnSettingChange,
       onCleanup: registerTabCleanup,
       waitFor: scopedWaitFor,
       setInterval: scopedSetInterval,
+      clearInterval: scopedClearInterval,
       setTimeout: scopedSetTimeout,
+      clearTimeout: scopedClearTimeout,
       toast: showShadowToast,
       panel: {
         open,
@@ -1011,8 +1041,9 @@ export function mountPanel(ctx) {
     unsubToast();
 
     ctx?.styles?.removeStyle?.(shadowRoot, STYLE_ID);
-    if (document.head) {
+    if (legacyToastStyleInjected && document.head) {
       ctx?.styles?.removeStyle?.(document.head, LEGACY_TOAST_STYLE_ID);
+      legacyToastStyleInjected = false;
     }
     host.remove();
     if (activeController === controller) activeController = null;

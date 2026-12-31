@@ -20,6 +20,7 @@ import {
   detectUserConfiguredSpeed,
   createSmoothCatchupMachine,
 } from "../../lib/streamData.js";
+import { applyPlaybackRateSafely } from "../../lib/audioGain.js";
 
 const STYLE_ID = "dyex-sync-time-pro";
 
@@ -112,12 +113,16 @@ const SYNC_ICON = `
 // 房间级状态（严格绑定 mount(roomCtx)，绝不被面板 tabSignal 覆写）
 let activeRoomCtx = null;
 let lastSyncAt = 0;
+let lastTelemetrySig = "";
+let cachedSyncButton = null;
 const catchupMachine = createSmoothCatchupMachine();
+const speedLockedVideos = new WeakSet();
 const telemetryListeners = new Set();
 
 const telemetry = {
   valid: false,
   isMediaStream: false,
+  speedLocked: false,
   bufferSource: "none",
   latencySec: null,
   latencyText: "--",
@@ -256,6 +261,9 @@ function buildButtonTooltip() {
   if (telemetry.isMediaStream) {
     return `同步时间 · 实时流延迟 ${telemetry.latencyText}（点击刷新同步）`;
   }
+  if (telemetry.speedLocked) {
+    return `同步时间 · 缓冲延迟 ${telemetry.latencyText}（浏览器限制倍速）`;
+  }
   if (telemetry.reason === "user-speed" || telemetry.reason === "user-override") {
     return `同步时间 · 缓冲延迟 ${telemetry.latencyText}（已礼让手动倍速）`;
   }
@@ -305,8 +313,13 @@ function createSyncTimeButton(ctx) {
   return btn;
 }
 
-function ensureSyncTimeButton(ctx) {
+function ensureSyncTimeButton(ctx, { changed = true } = {}) {
   if (typeof document === "undefined") return null;
+  if (isElement(cachedSyncButton) && cachedSyncButton.isConnected) {
+    if (changed) updateButtonHud(cachedSyncButton);
+    return cachedSyncButton;
+  }
+
   const left = document.querySelector(".douyin-player-controls-left");
   if (!isElement(left)) return null;
   const slot = findRefreshSlot(left);
@@ -317,13 +330,31 @@ function ensureSyncTimeButton(ctx) {
     if (btn.previousElementSibling !== slot) {
       slot.insertAdjacentElement("afterend", btn);
     }
+    cachedSyncButton = btn;
     updateButtonHud(btn);
     return btn;
   }
 
   btn = createSyncTimeButton(ctx);
   slot.insertAdjacentElement("afterend", btn);
+  cachedSyncButton = btn;
   return btn;
+}
+
+function buildTelemetrySignature() {
+  const highLatency = !telemetry.catchingUp && telemetry.valid && telemetry.latencySec > 3.0;
+  return [
+    telemetry.valid ? "1" : "0",
+    telemetry.isMediaStream ? "1" : "0",
+    telemetry.speedLocked ? "1" : "0",
+    telemetry.bufferSource,
+    telemetry.latencyText,
+    telemetry.catchingUp ? "1" : "0",
+    telemetry.reason,
+    telemetry.currentRate,
+    telemetry.smoothCatchup ? "1" : "0",
+    highLatency ? "1" : "0",
+  ].join("|");
 }
 
 function sampleAndStep(ctx) {
@@ -339,11 +370,12 @@ function sampleAndStep(ctx) {
 
   const info = computeBufferLatency(video, proxy);
   const currentRate = Number(video?.playbackRate) || NORMAL_RATE;
+  let speedLocked = Boolean(video && speedLockedVideos.has(video));
 
-  // WebCodecs MediaStream 下 Chromium 忽略 playbackRate，平滑 1.25× 追帧仅在 MSE 缓冲流启用
-  const step = catchupMachine.step({
-    enabled: smoothEnabled && !info.isMediaStream,
-    latencySec: info.valid && !info.isMediaStream ? info.latencySec : null,
+  // WebCodecs MediaStream 或已被浏览器锁死倍速的流，禁用 1.25× 追帧（防 1Hz 无限重试）
+  let step = catchupMachine.step({
+    enabled: smoothEnabled && !info.isMediaStream && !speedLocked,
+    latencySec: info.valid && !info.isMediaStream && !speedLocked ? info.latencySec : null,
     currentRate,
     userSpeed,
     paused: !!video?.paused,
@@ -351,24 +383,46 @@ function sampleAndStep(ctx) {
 
   let appliedRate = currentRate;
   if (video && step.changed && step.rate !== null) {
-    try {
-      video.playbackRate = step.rate;
-      appliedRate = Number(video.playbackRate) || step.rate;
-    } catch {}
+    const applyRes = applyPlaybackRateSafely(video, step.rate, {
+      streamMode: info.isMediaStream ? "mediastream" : "",
+      writeDataset: false,
+    });
+    if (applyRes.rejected && step.rate !== NORMAL_RATE) {
+      catchupMachine.reset();
+      speedLockedVideos.add(video);
+      speedLocked = true;
+      appliedRate = Number.isFinite(applyRes.actualRate) ? applyRes.actualRate : NORMAL_RATE;
+      step = { active: false, rate: null, changed: false, reason: "speed-locked" };
+    } else {
+      appliedRate = Number.isFinite(applyRes.actualRate) ? applyRes.actualRate : step.rate;
+    }
   }
 
   telemetry.valid = info.valid;
   telemetry.isMediaStream = !!info.isMediaStream;
+  telemetry.speedLocked = speedLocked;
   telemetry.bufferSource = info.source || "none";
   telemetry.latencySec = info.latencySec;
   telemetry.latencyText = formatLatencyText(info.latencySec, info);
   telemetry.catchingUp = !!step.active;
-  telemetry.reason = info.isMediaStream && !step.active ? "mediastream" : step.reason;
+  telemetry.reason = speedLocked
+    ? "speed-locked"
+    : info.isMediaStream && !step.active
+      ? "mediastream"
+      : step.reason;
   telemetry.currentRate = appliedRate;
   telemetry.smoothCatchup = smoothEnabled;
 
-  ensureSyncTimeButton(ctx);
-  notifyTelemetry();
+  const nextSig = buildTelemetrySignature();
+  const changed = nextSig !== lastTelemetrySig;
+  if (changed) {
+    lastTelemetrySig = nextSig;
+  }
+
+  ensureSyncTimeButton(ctx, { changed });
+  if (changed) {
+    notifyTelemetry();
+  }
 }
 
 const syncTimeProModule = defineModule({
@@ -471,6 +525,12 @@ const syncTimeProModule = defineModule({
           statusBadge.style.background = "var(--dyex-accent-soft, rgba(254, 44, 85, 0.16))";
           statusBadge.style.color = "#ff8fa3";
           statusBadge.style.border = "1px solid var(--dyex-accent-border, rgba(254, 44, 85, 0.42))";
+        } else if (snap.speedLocked) {
+          statusBadge.textContent = "浏览器限制倍速";
+          statusBadge.style.display = "";
+          statusBadge.style.background = "rgba(245, 158, 11, 0.16)";
+          statusBadge.style.color = "#fcd34d";
+          statusBadge.style.border = "1px solid rgba(251, 191, 36, 0.35)";
         } else if (snap.isMediaStream) {
           statusBadge.textContent = snap.valid ? "WebCodecs 实时流" : "WebCodecs";
           statusBadge.style.display = "";
@@ -492,9 +552,22 @@ const syncTimeProModule = defineModule({
         } else {
           statusBadge.style.display = "none";
         }
+
+        const disableCatchup = !!(snap.isMediaStream || snap.speedLocked);
+        if (catchupInput) {
+          catchupInput.disabled = disableCatchup;
+        }
+        catchupSwitch.style.opacity = disableCatchup ? "0.65" : "";
+        if (disableCatchup) {
+          catchupModeBadge.textContent = snap.speedLocked ? "浏览器限制倍速" : "仅 MSE";
+          catchupModeBadge.style.display = "";
+        } else {
+          catchupModeBadge.textContent = "";
+          catchupModeBadge.style.display = "none";
+        }
       };
 
-      // 2. 平滑追帧开关（通过 ctx.ui 自动双向绑定 storage）
+      // 2. 平滑追帧开关（通过 ctx.ui 自动双向绑定 storage；MediaStream/锁倍速时禁用控件但保留用户配置）
       const catchupSwitch = ctx.ui?.createSwitchRow
         ? ctx.ui.createSwitchRow({
             label: "平滑追帧（仅 MSE 缓冲流）",
@@ -515,8 +588,24 @@ const syncTimeProModule = defineModule({
               ctx.setSetting?.("smoothCatchup", input.checked)
             );
             row.append(lbl, input);
+            row.input = input;
             return row;
           })();
+      const catchupInput =
+        catchupSwitch.input || catchupSwitch.querySelector?.('input[type="checkbox"]') || null;
+      const catchupModeBadge = document.createElement("span");
+      catchupModeBadge.className = "dyex-badge";
+      catchupModeBadge.style.display = "none";
+      catchupModeBadge.style.marginLeft = "6px";
+      catchupModeBadge.style.background = "rgba(245, 158, 11, 0.16)";
+      catchupModeBadge.style.color = "#fcd34d";
+      catchupModeBadge.style.border = "1px solid rgba(251, 191, 36, 0.35)";
+      const catchupLabelEl = catchupSwitch.querySelector?.(".dyex-label");
+      if (catchupLabelEl) {
+        catchupLabelEl.appendChild(catchupModeBadge);
+      } else {
+        catchupSwitch.appendChild(catchupModeBadge);
+      }
 
       // 3. 手动同步按钮行
       const actionRow = document.createElement("div");
@@ -562,6 +651,8 @@ const syncTimeProModule = defineModule({
   mount(ctx) {
     activeRoomCtx = ctx;
     lastSyncAt = 0;
+    lastTelemetrySig = "";
+    cachedSyncButton = null;
     catchupMachine.reset();
 
     if (typeof document !== "undefined") {
@@ -613,11 +704,14 @@ const syncTimeProModule = defineModule({
       }
       telemetry.valid = false;
       telemetry.isMediaStream = false;
+      telemetry.speedLocked = false;
       telemetry.bufferSource = "none";
       telemetry.latencySec = null;
       telemetry.latencyText = "--";
       telemetry.catchingUp = false;
       telemetry.reason = "idle";
+      lastTelemetrySig = "";
+      cachedSyncButton = null;
       if (activeRoomCtx === ctx) {
         activeRoomCtx = null;
       }

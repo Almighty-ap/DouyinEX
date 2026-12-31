@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   HISTORY_MAX,
+  HISTORY_CAPACITY_MAX as LIB_HISTORY_CAPACITY_MAX,
   normalizeHistory,
   pushHistory,
   nextHistoryIndex,
@@ -65,6 +66,9 @@ test("nextHistoryIndex 越界或非整数下标按未浏览处理", () => {
 });
 
 test("F040：历史容量可扩展至 200 条并存入分片 dyex:history", () => {
+  assert.equal(HISTORY_MAX, 50);
+  assert.equal(LIB_HISTORY_CAPACITY_MAX, 200);
+  assert.equal(HISTORY_CAPACITY_MAX, 200);
   const many = Array.from({ length: 220 }, (_, i) => `msg-${i}`);
   const out = normalizeHistory(many, HISTORY_CAPACITY_MAX);
   assert.equal(out.length, 200);

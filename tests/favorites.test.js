@@ -521,3 +521,169 @@ test("缺陷 #6：fillChat 支持 selectAll 回退、覆写残留自动重试与
   assert.equal(hUnfocusable.editor.textContent, "");
   assert.equal(hUnfocusable.logs.execCommands.length, 0);
 });
+
+test("Round 7 R-05b 回归：ByteDance EditorKit 连续 fillChat 严禁 Range/textContent 假成功，且未清空前不拼接 insertText", async () => {
+  const ROW2 = "⚠️哦美检测到你在串猎鹰，已为你自动发放志愿，第一志愿:team spir";
+  const ROW3 = "来个能画对世界地图，犯错了会主动承认的不会被零封的一线队";
+
+  function makeEditorKitHarness({
+    deleteSucceedsOnAttempt = 1,
+    insertMode = "normal", // "normal" | "spliceAt19"
+  } = {}) {
+    let modelText = "";
+    let domText = "";
+    let caret = 0;
+    let selectedAll = false;
+    let deleteAttempts = 0;
+    const logs = {
+      rangeCalls: 0,
+      pasteEvents: 0,
+      domTextWrites: 0,
+      execCommands: [],
+    };
+    const shadowHost = { id: "dyex-panel-host", blur() {} };
+
+    const editor = {
+      isConnected: true,
+      classList: { contains: (c) => c === "editor-kit-container" },
+      get innerText() {
+        return modelText;
+      },
+      get textContent() {
+        return domText;
+      },
+      set textContent(v) {
+        logs.domTextWrites += 1;
+        domText = String(v ?? "");
+      },
+      getAttribute: (k) => (k === "contenteditable" ? "true" : null),
+      matches: (s) => s.includes("editor-kit-container") || s.includes("contenteditable"),
+      getClientRects: () => [{ width: 260, height: 40 }],
+      contains: (n) => n === editor,
+      querySelector: (s) => (s.includes(".ace-line") ? { className: "ace-line" } : null),
+      querySelectorAll: (s) => (s.includes(".ace-line") ? [{ className: "ace-line" }] : []),
+      focus() {
+        doc.activeElement = editor;
+      },
+      dispatchEvent(evt) {
+        if (evt.type === "paste") logs.pasteEvents += 1;
+        return true;
+      },
+    };
+
+    const doc = {
+      activeElement: shadowHost,
+      querySelector(sel) {
+        if (sel.includes("editor-kit-container") || sel.includes("contenteditable")) return editor;
+        return null;
+      },
+      querySelectorAll: () => [],
+      getSelection: () => ({
+        rangeCount: 1,
+        anchorNode: editor,
+        removeAllRanges() {},
+        addRange() {},
+      }),
+      createRange: () => ({
+        selectNodeContents() {
+          // 模拟真实 EditorKit 被 Range.selectNodeContents(.ace-line) 污染后内部光标停在 offset 19
+          logs.rangeCalls += 1;
+          caret = Math.min(19, modelText.length);
+          selectedAll = false;
+        },
+        collapse() {},
+      }),
+      execCommand(cmd, _ui, val) {
+        logs.execCommands.push(cmd);
+        if (doc.activeElement !== editor) return false;
+        if (cmd === "selectAll") {
+          selectedAll = true;
+          return true;
+        }
+        if (cmd === "delete") {
+          deleteAttempts += 1;
+          if (selectedAll && deleteAttempts >= deleteSucceedsOnAttempt) {
+            modelText = "";
+            domText = "";
+            caret = 0;
+            selectedAll = false;
+            return true;
+          }
+          // 模拟首次 delete 未清空内部模型，光标仍留在 offset 19
+          caret = Math.min(19, modelText.length);
+          selectedAll = false;
+          return false;
+        }
+        if (cmd === "insertText") {
+          const payload = String(val ?? "");
+          if (insertMode === "spliceAt19" && modelText.length > 0) {
+            modelText = (modelText.slice(0, 19) + payload).slice(0, 50);
+            domText = modelText;
+            return true;
+          }
+          if (selectedAll) {
+            modelText = payload.slice(0, 50);
+          } else {
+            modelText = (modelText.slice(0, caret) + payload + modelText.slice(caret)).slice(0, 50);
+          }
+          domText = modelText;
+          caret = modelText.length;
+          selectedAll = false;
+          return true;
+        }
+        return false;
+      },
+    };
+    editor.ownerDocument = doc;
+    return {
+      doc,
+      editor,
+      logs,
+      getModel: () => modelText,
+      seedModel(t) {
+        modelText = t;
+        domText = t;
+        caret = Math.min(19, t.length);
+      },
+      refocusShadow() {
+        doc.activeElement = shadowHost;
+      },
+    };
+  }
+
+  // 1. 连续填充 Row2 -> Row3 -> Row2：零 Range.selectNodeContents、零 paste、零直接写 textContent、严格全等替换
+  const ek1 = makeEditorKitHarness();
+  assert.equal(await fillChat(ROW2, { doc: ek1.doc }), true);
+  assert.equal(ek1.getModel(), ROW2);
+  ek1.refocusShadow();
+  assert.equal(await fillChat(ROW3, { doc: ek1.doc }), true);
+  assert.equal(ek1.getModel(), ROW3);
+  ek1.refocusShadow();
+  assert.equal(await fillChat(ROW2, { doc: ek1.doc }), true);
+  assert.equal(ek1.getModel(), ROW2);
+  assert.equal(ek1.logs.rangeCalls, 0, "EditorKit 不得调用 Range.selectNodeContents");
+  assert.equal(ek1.logs.pasteEvents, 0, "EditorKit 不得派发合成 paste");
+  assert.equal(ek1.logs.domTextWrites, 0, "EditorKit 不得直接覆写 textContent 假造成功");
+
+  // 2. delete 首次未清空、第二次重试清空成功：不得把 Row2 拼接到 Row3 后面
+  const ek2 = makeEditorKitHarness({ deleteSucceedsOnAttempt: 2 });
+  ek2.seedModel(ROW3);
+  assert.equal(await fillChat(ROW2, { doc: ek2.doc }), true);
+  assert.equal(ek2.getModel(), ROW2);
+  assert.equal(ek2.logs.rangeCalls, 0);
+  assert.equal(ek2.logs.domTextWrites, 0);
+
+  // 3. delete 始终未能清空：严禁 insertText 拼接截断，且绝不走 textContent 兜底假报 true
+  const ek3 = makeEditorKitHarness({ deleteSucceedsOnAttempt: 99 });
+  ek3.seedModel(ROW3);
+  assert.equal(await fillChat(ROW2, { doc: ek3.doc }), false);
+  assert.equal(ek3.getModel(), ROW3, "未清空前不得调用 insertText 破坏原草稿");
+  assert.equal(ek3.logs.execCommands.includes("insertText"), false);
+  assert.equal(ek3.logs.domTextWrites, 0);
+
+  // 4. 即使 insertText 内部仍发生 19 字处拼接（LEN=50），matchesEditorText 严格全等校验必须返回 false，绝不假 toast 成功
+  const ek4 = makeEditorKitHarness({ deleteSucceedsOnAttempt: 99, insertMode: "spliceAt19" });
+  ek4.seedModel(ROW3);
+  assert.equal(await fillChat(ROW2, { doc: ek4.doc }), false);
+  assert.equal(ek4.logs.domTextWrites, 0);
+});

@@ -214,3 +214,169 @@ test("createLeaderElection 支持 BroadcastChannel + localStorage 租约切换�
     tabB.stop();
   }
 });
+
+test("v0.2.3 回归：v1->v2 迁移绝不覆盖已存在新分片、Stage 1 保留 200 条历史、peekFlag 零迁移零监听", () => {
+  const legacyHistory = Array.from({ length: 120 }, (_, i) => `old-${i}`);
+  const backend = createMemoryBackend({
+    [STORAGE_KEYS.LEGACY_GM]: {
+      keepalive: true,
+      dmFavorites: ["旧收藏"],
+      chatHistory: legacyHistory,
+    },
+    // 预设已存在的新分片值，迁移不得覆盖
+    [STORAGE_KEYS.FAVORITES]: ["保留的新收藏"],
+  });
+
+  const watchedKeys = [];
+  const origAddListener = backend.addChangeListener.bind(backend);
+  backend.addChangeListener = (key, fn) => {
+    watchedKeys.push(key);
+    return origAddListener(key, fn);
+  };
+
+  const store = createStorage({ backend });
+
+  // peekFlag 读取核心开关不触发迁移也不挂载监听器
+  assert.equal(store.peekFlag("keepalive", false), true);
+  assert.equal(store.peekFlag("preserveDrawingBuffer", true), true);
+  assert.equal(watchedKeys.length, 0, "peekFlag 不得挂载同步监听器");
+  assert.equal(backend.has(STORAGE_KEYS.META), false, "peekFlag 不得触发迁移");
+
+  // 触发加载与迁移
+  const s = store.getSettings();
+  assert.deepEqual(s.dmFavorites, ["保留的新收藏"], "已存在的新分片绝不可被迁移覆盖");
+  assert.equal(s.chatHistory.length, 120, "Stage 1 迁移与加载不得把 120 条历史截断至 50 条");
+  assert.equal(s.chatHistory[119], "old-119");
+
+  // 不再急切监听未落地的 Plan B 分片
+  assert.equal(watchedKeys.includes(STORAGE_KEYS.FOLLOW_WATCH), false);
+  assert.equal(watchedKeys.includes(STORAGE_KEYS.ROOM_PREFS), false);
+  assert.equal(watchedKeys.includes(STORAGE_KEYS.SETTINGS), true);
+  assert.equal(watchedKeys.includes(STORAGE_KEYS.FAVORITES), true);
+  store.destroy();
+});
+
+test("v0.2.3 回归：跨标签页防 Lost-Update、setSettings 单次原子批量写、getSettings 不可变快照与监听器错误隔离", () => {
+  const backend = createMemoryBackend();
+  let settingsWriteCount = 0;
+  const origSet = backend.set.bind(backend);
+  backend.set = (key, value) => {
+    if (key === STORAGE_KEYS.SETTINGS) settingsWriteCount += 1;
+    return origSet(key, value);
+  };
+
+  const tabA = createStorage({ backend });
+  const tabB = createStorage({ backend });
+  tabA.getSettings();
+  tabB.getSettings();
+
+  // 跨标签页并发修改不同键：tabA 改 hideGiftBar，未收到同步事件的 tabB 改 autoQuality，两者都必须保留
+  tabA.setSetting("hideGiftBar", true);
+  tabB.setSetting("autoQuality", false);
+  const onDisk = backend.get(STORAGE_KEYS.SETTINGS);
+  assert.equal(onDisk.hideGiftBar, true, "Tab A 的 hideGiftBar 不得被 Tab B 覆写丢失");
+  assert.equal(onDisk.autoQuality, false, "Tab B 的 autoQuality 必须正确落盘");
+
+  // setSettings 批量写入仅触发 1 次主设置落盘，且强制互斥与 BUG-5 约束
+  settingsWriteCount = 0;
+  const events = [];
+  tabA.onSettingChange(() => {
+    throw new Error("bad listener");
+  });
+  tabA.onSettingChange((k, v) => events.push([k, v]));
+
+  const snap = tabA.setSettings({
+    autoWebFull: true,
+    autoFull: true,
+    loopMin: 6000,
+    loopMax: 2000,
+    dmFontSize: 26,
+  });
+  assert.equal(settingsWriteCount, 1, "setSettings 多键批量更新仅应触发 1 次主设置写入");
+  assert.equal(snap.autoFull, true);
+  assert.equal(snap.autoWebFull, false);
+  assert.equal(snap.loopMin, 6000);
+  assert.equal(snap.loopMax, 6000);
+  assert.equal(snap.dmFontSize, 26);
+  // 即使前一个监听器抛错，后续监听器仍正常收到通知
+  assert.ok(events.some(([k, v]) => k === "dmFontSize" && v === 26));
+
+  // getSettings 返回冻结不可变快照，外部误改不会污染内部缓存
+  const frozen = tabA.getSettings();
+  assert.equal(Object.isFrozen(frozen), true);
+  assert.throws(() => {
+    frozen.dmFontSize = 12;
+  }, TypeError);
+  assert.throws(() => {
+    frozen.dmFavorites.push("injected");
+  }, TypeError);
+  assert.equal(tabA.getSettings().dmFontSize, 26);
+
+  // 远端同步收到 undefined / 非对象不得把配置重置为默认
+  backend.simulateRemoteChange(STORAGE_KEYS.SETTINGS, undefined);
+  assert.equal(tabA.getSettings().dmFontSize, 26);
+
+  tabA.destroy();
+  tabB.destroy();
+});
+
+test("v0.2.3 回归：localStorage 后端收到损坏 JSON storage 事件时直接忽略，不以 undefined 覆盖设置；写入异常返回 false", async () => {
+  const { createRuntimeBackend } = await import("../src/core/storage.js");
+  const prevWin = globalThis.window;
+  const prevLS = globalThis.localStorage;
+  const prevGMGet = globalThis.GM_getValue;
+  const prevGMSet = globalThis.GM_setValue;
+
+  const kv = new Map();
+  let throwOnSet = false;
+  const storageListeners = new Set();
+
+  globalThis.GM_getValue = undefined;
+  globalThis.GM_setValue = undefined;
+  globalThis.localStorage = {
+    getItem: (k) => (kv.has(k) ? kv.get(k) : null),
+    setItem: (k, v) => {
+      if (throwOnSet) throw new Error("QuotaExceededError");
+      kv.set(k, String(v));
+    },
+    removeItem: (k) => kv.delete(k),
+  };
+  globalThis.window = {
+    addEventListener(type, fn) {
+      if (type === "storage") storageListeners.add(fn);
+    },
+    removeEventListener(type, fn) {
+      if (type === "storage") storageListeners.delete(fn);
+    },
+  };
+
+  try {
+    const lsBackend = createRuntimeBackend();
+    assert.equal(lsBackend.mode, "localStorage");
+    const store = createStorage({ backend: lsBackend });
+    store.setSetting("dmFontSize", 30);
+    assert.equal(store.getSettings().dmFontSize, 30);
+
+    // 派发损坏 JSON 的 storage 事件：必须直接忽略，不得重置 dmFontSize 回默认值 20
+    for (const fn of storageListeners) {
+      fn({ key: STORAGE_KEYS.SETTINGS, oldValue: null, newValue: "{broken-json" });
+    }
+    assert.equal(store.getSettings().dmFontSize, 30);
+
+    // 写入抛 QuotaExceededError 时返回 false 而非抛出未捕获异常
+    throwOnSet = true;
+    assert.equal(lsBackend.set(STORAGE_KEYS.SETTINGS, { a: 1 }), false);
+
+    store.destroy();
+    assert.equal(storageListeners.size, 0);
+  } finally {
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+    if (prevLS === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = prevLS;
+    if (prevGMGet === undefined) delete globalThis.GM_getValue;
+    else globalThis.GM_getValue = prevGMGet;
+    if (prevGMSet === undefined) delete globalThis.GM_setValue;
+    else globalThis.GM_setValue = prevGMSet;
+  }
+});

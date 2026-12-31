@@ -8,6 +8,7 @@
 import { defineModule } from "../../core/registry.js";
 import { EVENTS } from "../../core/eventBus.js";
 import { isLiveActiveRoute } from "../../core/router.js";
+import { warnOncePerKey } from "../../core/log.js";
 
 let bootBlockP2PState = null;
 
@@ -34,7 +35,9 @@ function reloadPage(ctx) {
     if (typeof location !== "undefined" && typeof location.reload === "function") {
       location.reload();
     }
-  } catch {}
+  } catch (err) {
+    warnOncePerKey("blockP2P:reload", "failed to reload page", err);
+  }
 }
 
 export default defineModule({

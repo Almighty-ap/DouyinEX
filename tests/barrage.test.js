@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   extractBarrage,
   getLaneCount,
@@ -299,4 +300,23 @@ test("resolveDanmakuStyle 与 danmakuBridge：样式覆写与 suppress/consume �
   bridge.registerPreprocessor((it) => (it.text === "combo" ? { ...it, suppress: true } : it));
   const preSuppress = bridge.runPreprocessors({ text: "combo" });
   assert.equal(preSuppress.item.suppress, true);
+});
+
+test("Danmaku/Layer.js 结构不变量：ResizeObserver 尺寸缓存、rAF DocumentFragment 批处理与按需悬停巡检", () => {
+  const layerSrc = readFileSync(new URL("../src/packages/Danmaku/Layer.js", import.meta.url), "utf8");
+  assert.match(layerSrc, /ResizeObserver/, "应使用 ResizeObserver 缓存弹幕容器宽高");
+  assert.match(layerSrc, /createDocumentFragment/, "应使用 DocumentFragment 批量挂载新弹幕");
+  assert.match(layerSrc, /requestAnimationFrame/, "应按 rAF 批处理 write-read-write 消除逐条回流");
+  assert.doesNotMatch(
+    layerSrc,
+    /el\.querySelectorAll\("img"\)\.length/,
+    "应直接复用 parts 循环计数的 imgCount，避免重复 querySelectorAll"
+  );
+  assert.doesNotMatch(
+    layerSrc,
+    /const\s+hoverId\s*=\s*registerInterval\(dropStaleHover,\s*250\)/,
+    "250ms 悬停失焦巡检应仅在悬停激活期间运行，不得常驻空转"
+  );
+  assert.match(layerSrc, /startHoverTimer\(\)/);
+  assert.match(layerSrc, /stopHoverTimer\(\)/);
 });
