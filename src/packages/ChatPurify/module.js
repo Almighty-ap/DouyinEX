@@ -1,12 +1,138 @@
 import { defineModule } from "../../core/registry.js";
-import { SAFE_HIDE_MODES } from "../../lib/chatFilterPro.js";
-import { mountChatPurify } from "./Purify.js";
+import { storage } from "../../core/storage.js";
+import {
+  SAFE_HIDE_MODES,
+  CHAT_WIDTH_DEFAULT,
+  CHAT_WIDTH_MIN,
+  CHAT_WIDTH_MAX,
+  normalizeChatWidth,
+} from "../../lib/chatFilterPro.js";
+import {
+  mountChatPurify,
+  getActiveChatPurify,
+  measureCurrentChatWidth,
+} from "./Purify.js";
+
+function readChatWidth(ctx, store) {
+  const s =
+    typeof ctx?.getSettings === "function"
+      ? ctx.getSettings()
+      : typeof store?.getSettings === "function"
+        ? store.getSettings()
+        : {};
+  return normalizeChatWidth(s?.chatWidth);
+}
+
+function writeChatWidth(ctx, store, rawVal) {
+  const normalized = normalizeChatWidth(rawVal);
+  if (typeof ctx?.setSetting === "function") return ctx.setSetting("chatWidth", normalized);
+  if (typeof store?.setSetting === "function") return store.setSetting("chatWidth", normalized);
+  return normalized;
+}
+
+/** 设置页简明说明与恢复默认行（主交互为直播间聊天栏左边缘直接左右拖拽） */
+function createChatWidthInfoRow(container, ctx = {}) {
+  const ui = ctx.ui;
+  const store = ctx.storage || storage;
+  const doc = container?.ownerDocument || (typeof document !== "undefined" ? document : null);
+
+  if (!doc || typeof ui?.el !== "function") {
+    return null;
+  }
+
+  const labelWrap = ui.el(
+    "div",
+    { className: "dyex-label-wrap" },
+    ui.el("span", { className: "dyex-label", text: "右侧聊天栏宽度" }),
+    ui.el("span", {
+      className: "dyex-desc",
+      text: `将鼠标移至聊天栏左边缘按住左右拖动即可连续调节（${CHAT_WIDTH_MIN}–${CHAT_WIDTH_MAX}px）`,
+    })
+  );
+
+  const valEl = ui.el("span", {
+    className: "dyex-val",
+    dataset: { role: "chat-width-value" },
+  });
+
+  const resetBtn =
+    typeof ui.createButton === "function"
+      ? ui.createButton({
+          label: "恢复默认",
+          size: "sm",
+          title: "恢复抖音原生聊天栏宽度",
+        })
+      : ui.el("button", {
+          type: "button",
+          className: "dyex-btn dyex-btn-sm",
+          text: "恢复默认",
+          title: "恢复抖音原生聊天栏宽度",
+        });
+
+  const ctrl = ui.el("div", { className: "dyex-row-inline" }, valEl, resetBtn);
+  const row = ui.el("div", { className: "dyex-row" }, labelWrap, ctrl);
+  row.key = "chatWidth";
+
+  const syncUi = (rawWidth) => {
+    const w = normalizeChatWidth(rawWidth);
+    const isDefault = w === CHAT_WIDTH_DEFAULT;
+    if (isDefault) {
+      const measured =
+        getActiveChatPurify()?.getCurrentChatWidth?.() || measureCurrentChatWidth(doc);
+      valEl.textContent = "默认";
+      valEl.title = measured > 0 ? `跟随页面默认（当前约 ${measured}px）` : "跟随页面默认宽度";
+    } else {
+      valEl.textContent = `${w}px`;
+      valEl.title = `当前已手动拖拽设为 ${w}px`;
+    }
+    resetBtn.disabled = isDefault;
+  };
+
+  resetBtn.addEventListener("click", () => {
+    getActiveChatPurify()?.setChatWidthPreview?.(null);
+    const saved = writeChatWidth(ctx, store, CHAT_WIDTH_DEFAULT);
+    syncUi(saved);
+  });
+
+  syncUi(readChatWidth(ctx, store));
+
+  const onSettingChangeFn =
+    typeof ctx.onSettingChange === "function"
+      ? ctx.onSettingChange
+      : typeof store?.onSettingChange === "function"
+        ? store.onSettingChange
+        : null;
+
+  const offSetting = onSettingChangeFn
+    ? onSettingChangeFn((key, value) => {
+        if (key === "chatWidth") syncUi(value);
+      })
+    : null;
+
+  const cleanup = () => {
+    if (typeof ctx.onSettingChange !== "function") {
+      offSetting?.();
+    }
+  };
+  ctx.onCleanup?.(cleanup);
+  if (
+    typeof ctx.onCleanup !== "function" &&
+    ctx.signal &&
+    typeof ctx.signal.addEventListener === "function"
+  ) {
+    ctx.signal.addEventListener("abort", cleanup, { once: true });
+  }
+
+  return row;
+}
 
 function renderChatPurifyPanel(container, ctx = {}) {
   const ui = ctx.ui;
   if (!ui) return;
 
-  container.append(
+  const widthRow = createChatWidthInfoRow(container, ctx);
+
+  const rows = [
     ui.createSwitchRow({
       label: "精简用户名前缀徽章",
       desc: "隐藏财富等级 / 粉丝团 / 房管等前缀图标，保留消息正文表情",
@@ -17,6 +143,13 @@ function renderChatPurifyPanel(container, ctx = {}) {
       desc: "隐藏右侧顶部观众榜与活动横幅，让公屏列表占满纵向空间",
       key: "chatExpandHeight",
     }),
+  ];
+
+  if (widthRow) {
+    rows.push(widthRow);
+  }
+
+  rows.push(
     ui.createSwitchRow({
       label: "隐藏底部独立进场条",
       desc: "直接隐藏公屏底部独立「xxx 来了」进场飘条区",
@@ -42,6 +175,8 @@ function renderChatPurifyPanel(container, ctx = {}) {
       ],
     })
   );
+
+  container.append(...rows);
 }
 
 export default defineModule({
@@ -53,6 +188,11 @@ export default defineModule({
   settings: {
     chatStripBadges: { type: "boolean", default: false },
     chatExpandHeight: { type: "boolean", default: false },
+    chatWidth: {
+      type: "number",
+      default: CHAT_WIDTH_DEFAULT,
+      normalize: normalizeChatWidth,
+    },
     chatHideBottomEntryBar: { type: "boolean", default: false },
     chatHideLikeShare: { type: "boolean", default: false },
     chatHideScoreIntimacy: { type: "boolean", default: false },

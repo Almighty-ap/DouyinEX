@@ -28,10 +28,19 @@ import {
   computeOverlayBarPosition,
   buildStripBadgesCss,
   buildExpandChatHeightCss,
+  buildChatWidthCss,
   buildHideBottomEntryBarCss,
   buildVirtualSafeCollapseCss,
   buildSafeHideModeCss,
   buildChatPurifyCss,
+  CHAT_WIDTH_DEFAULT,
+  CHAT_WIDTH_MIN,
+  CHAT_WIDTH_MAX,
+  CHAT_RESIZER_HANDLE_WIDTH,
+  normalizeChatWidth,
+  computeChatWidthDragBounds,
+  computeDraggedChatWidth,
+  computeResizerHandleRect,
 } from "../src/lib/chatFilterPro.js";
 import { createStorage, createMemoryBackend, STORAGE_KEYS } from "../src/core/storage.js";
 import { createRegistry } from "../src/core/registry.js";
@@ -748,6 +757,12 @@ test("ChatPurify 模块元数据与注册表声明校验", () => {
   const schema = reg.getSettingsSchema();
   assert.equal(schema.chatStripBadges.default, false);
   assert.equal(schema.chatExpandHeight.default, false);
+  assert.equal(schema.chatWidth.type, "number");
+  assert.equal(schema.chatWidth.default, CHAT_WIDTH_DEFAULT);
+  assert.equal(typeof schema.chatWidth.normalize, "function");
+  assert.equal(schema.chatWidth.normalize(100), CHAT_WIDTH_MIN);
+  assert.equal(schema.chatWidth.normalize(999), CHAT_WIDTH_MAX);
+  assert.equal(schema.chatWidth.normalize(0), 0);
   assert.equal(schema.chatHideBottomEntryBar.default, false);
   assert.equal(schema.chatHideLikeShare.default, false);
   assert.equal(schema.chatHideScoreIntimacy.type, "boolean");
@@ -2181,4 +2196,144 @@ test("shieldRepeat 回归 11：同用户连发 2 条张三：666 左移 1 槽，
     assert.equal(el1.hasAttribute(HIDDEN_ATTR), false, `2 槽顺序 ${order.join(",")}: 王五：hi 应可见`);
     h.cleanup();
   }
+});
+
+test("Issue #4 normalizeChatWidth / 拖拽边界与几何计算 / buildChatWidthCss：连续 1px 无吸附、折叠守卫、窄视口保护与零哈希类名", () => {
+  // 1. 归一化边界（1px 连续精度，不吸附档位）
+  assert.equal(normalizeChatWidth(undefined), 0);
+  assert.equal(normalizeChatWidth(null), 0);
+  assert.equal(normalizeChatWidth(""), 0);
+  assert.equal(normalizeChatWidth("   "), 0);
+  assert.equal(normalizeChatWidth(false), 0);
+  assert.equal(normalizeChatWidth(true), 0);
+  assert.equal(normalizeChatWidth(NaN), 0);
+  assert.equal(normalizeChatWidth(Infinity), 0);
+  assert.equal(normalizeChatWidth(-120), 0);
+  assert.equal(normalizeChatWidth(0), 0);
+  assert.equal(normalizeChatWidth("0"), 0);
+
+  assert.equal(normalizeChatWidth(1), CHAT_WIDTH_MIN);
+  assert.equal(normalizeChatWidth(180), CHAT_WIDTH_MIN);
+  assert.equal(normalizeChatWidth(CHAT_WIDTH_MIN), CHAT_WIDTH_MIN);
+  assert.equal(normalizeChatWidth(317.4), 317);
+  assert.equal(normalizeChatWidth(299.6), 300);
+  assert.equal(normalizeChatWidth("323"), 323);
+  assert.equal(normalizeChatWidth(CHAT_WIDTH_MAX), CHAT_WIDTH_MAX);
+  assert.equal(normalizeChatWidth(900), CHAT_WIDTH_MAX);
+  assert.equal(CHAT_WIDTH_MAX, 600);
+
+  // 2. 动态拖拽边界计算（2K/1080p 与窄屏自动保护左侧播放器）
+  const b2k = computeChatWidthDragBounds({ viewportWidth: 2560, containerWidth: 2560, leftMinWidth: 736 });
+  assert.deepEqual(b2k, { min: 240, max: 600 });
+
+  const b1080Normal = computeChatWidthDragBounds({
+    viewportWidth: 1920,
+    containerWidth: 1744,
+    leftMinWidth: 736,
+    gapWidth: 11,
+  });
+  assert.deepEqual(b1080Normal, { min: 240, max: 600 });
+
+  const b1280Normal = computeChatWidthDragBounds({
+    viewportWidth: 1280,
+    containerWidth: 1104,
+    leftMinWidth: 736,
+    gapWidth: 11,
+  });
+  assert.deepEqual(b1280Normal, { min: 240, max: 357 });
+
+  const b1024Theater = computeChatWidthDragBounds({
+    viewportWidth: 1024,
+    containerWidth: 1024,
+    leftMinWidth: 736,
+    gapWidth: 0,
+  });
+  assert.deepEqual(b1024Theater, { min: 240, max: 288 });
+
+  // 3. 连续拖拽计算：向右拖变窄、向左拖变宽、1px 精度无吸附
+  const dragNarrow = computeDraggedChatWidth({
+    startWidth: 538,
+    startClientX: 2022,
+    currentClientX: 2243,
+    bounds: b2k,
+  });
+  assert.deepEqual(dragNarrow, { width: 317, rawWidth: 317, clamped: null });
+
+  const dragWiden = computeDraggedChatWidth({
+    startWidth: 317,
+    startClientX: 2243,
+    currentClientX: 2180,
+    bounds: b2k,
+  });
+  assert.deepEqual(dragWiden, { width: 380, rawWidth: 380, clamped: null });
+
+  const dragHitMin = computeDraggedChatWidth({
+    startWidth: 300,
+    startClientX: 2260,
+    currentClientX: 2450,
+    bounds: b2k,
+  });
+  assert.deepEqual(dragHitMin, { width: 240, rawWidth: 110, clamped: "min" });
+
+  const dragHitMax = computeDraggedChatWidth({
+    startWidth: 300,
+    startClientX: 980,
+    currentClientX: 700,
+    bounds: b1280Normal,
+  });
+  assert.deepEqual(dragHitMax, { width: 357, rawWidth: 580, clamped: "max" });
+
+  // 4. 手柄几何定位：贴合聊天栏左边缘，折叠态隐藏
+  const handleVis = computeResizerHandleRect({
+    chatRect: { left: 2022, top: 0, width: 538, height: 1440 },
+    viewport: { width: 2560, height: 1440 },
+    handleWidth: CHAT_RESIZER_HANDLE_WIDTH,
+  });
+  assert.deepEqual(handleVis, { visible: true, left: 2017, top: 0, width: 10, height: 1440 });
+
+  const handleFolded = computeResizerHandleRect({
+    chatRect: { left: 2560, top: 0, width: 0, height: 1440 },
+    viewport: { width: 2560, height: 1440 },
+  });
+  assert.equal(handleFolded.visible, false);
+
+  // 5. 默认 0 与无效值必须返回空串（保持原生布局零侵入）
+  assert.equal(buildChatWidthCss(0), "");
+  assert.equal(buildChatWidthCss(undefined), "");
+  assert.equal(buildChatWidthCss(-50), "");
+  assert.equal(buildChatPurifyCss({ chatWidth: 0 }), "");
+
+  // 6. 有效宽度 CSS 结构校验
+  const css = buildChatWidthCss(317);
+  assert.ok(css.length > 0);
+  const braces = countBraces(css);
+  assert.equal(braces.open, braces.close);
+  assert.equal((css.match(/\(/g) || []).length, (css.match(/\)/g) || []).length);
+  assert.equal((css.match(/\[/g) || []).length, (css.match(/\]/g) || []).length);
+
+  assert.match(
+    css,
+    /#RightBackgroundLayout:has\(> #chatroom\):not\(:has\(> #chatroom\[style\*="display: none" i\]\)\):not\(:has\(> #chatroom\[style\*="display:none" i\]\)\)/
+  );
+  assert.match(css, /--dyex-chat-width:\s*clamp\(240px,\s*min\(317px,\s*45vw\),\s*600px\)/);
+  assert.match(css, /--layout-side-area-width,\s*0px/);
+  assert.match(css, /flex-grow:\s*0\s*!important/);
+  assert.match(css, /flex-shrink:\s*1\s*!important/);
+  assert.match(css, /min-width:\s*calc\(240px \+ var\(--layout-side-area-width, 0px\)\)\s*!important/);
+
+  assert.match(css, />\s*#chatroom\s*>\s*div\s*\{[\s\S]*min-width:\s*0\s*!important/);
+  assert.match(css, /\.webcast-chatroom___input-container/);
+  assert.match(css, /\.editor-kit-container/);
+  assert.match(css, /\[contenteditable="true"\]/);
+  assert.match(css, /overflow-wrap:\s*anywhere/);
+
+  for (const observedHash of ["pXlzZ0Eg", "Iv8zTVVY", "pzKXdjhL", "nV4d5Z3Q", "c9Poqbe4", "XmdLH_WU"]) {
+    assert.equal(css.includes(observedHash), false, `不得包含硬编码哈希类名 ${observedHash}`);
+  }
+
+  const combined = buildChatPurifyCss({ chatExpandHeight: true, chatWidth: 317 });
+  assert.match(combined, /live-room-audience/);
+  assert.match(combined, /--dyex-chat-width:\s*clamp\(240px,\s*min\(317px,\s*45vw\),\s*600px\)/);
+  const cb = countBraces(combined);
+  assert.equal(cb.open, cb.close);
 });

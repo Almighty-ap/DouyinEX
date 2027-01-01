@@ -1,5 +1,5 @@
 /**
- * DouyinEX v0.2.4 双阶段引导入口（唯一允许静态导入 `virtual:dyex-modules` 的文件）：
+ * DouyinEX v0.2.5 双阶段引导入口（唯一允许静态导入 `virtual:dyex-modules` 的文件）：
  * - Stage 1（`@run-at document-start`，同步极轻层 < 2ms，严禁访问 `document.head` / `document.body`）
  * - Stage 2（`DOMContentLoaded` 或已就绪后）：聚合注册表、启动路由与生命周期、接入快捷键与油猴菜单
  */
@@ -19,7 +19,7 @@ import { chatSender } from "./core/chatSender.js";
 import { danmakuBridge } from "./core/danmakuBridge.js";
 import { chatObserver } from "./core/chatObserver.js";
 
-const VERSION = typeof __DYEX_VERSION__ !== "undefined" ? __DYEX_VERSION__ : "0.2.4";
+const VERSION = typeof __DYEX_VERSION__ !== "undefined" ? __DYEX_VERSION__ : "0.2.5";
 
 // ==================== Stage 1: document-start (<2ms, ZERO DOM head/body access) ====================
 try {

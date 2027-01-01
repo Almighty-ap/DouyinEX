@@ -16,10 +16,12 @@ import { isElement } from "../../core/player.js";
 import { createChatObserver } from "../../core/chatObserver.js";
 import {
   normalizeChatText,
+  normalizeChatWidth,
   isLikeShareFollowSpam,
   isScoreOrIntimacySpam,
   buildChatPurifyCss,
 } from "../../lib/chatFilterPro.js";
+import { mountChatResizer } from "./Resizer.js";
 
 export const PURIFY_STYLE_ID = "dyex-chat-purify";
 export const SPAM_ATTR = "data-dyex-purify-spam";
@@ -34,11 +36,32 @@ const CHAT_CONTENT_SEL = ".webcast-chatroom___content-with-emoji-text";
 const PURIFY_SETTING_KEYS = new Set([
   "chatStripBadges",
   "chatExpandHeight",
+  "chatWidth",
   "chatHideBottomEntryBar",
   "chatHideLikeShare",
   "chatHideScoreIntimacy",
   "chatSafeHideMode",
 ]);
+
+let activePurifyController = null;
+
+/** 获取当前活跃的公屏净化运行时控制器（供面板滑块做 0ms 实时宽度预览） */
+export function getActiveChatPurify() {
+  return activePurifyController;
+}
+
+/** 测量当前页面右侧聊天栏实际宽度（px，取整；未找到或折叠时返回 0） */
+export function measureCurrentChatWidth(doc = typeof document !== "undefined" ? document : null) {
+  if (!doc) return 0;
+  const target =
+    doc.getElementById?.("chatroom") ||
+    doc.getElementById?.("RightBackgroundLayout") ||
+    doc.querySelector?.(".webcast-chatroom") ||
+    null;
+  if (!isElement(target) || typeof target.getBoundingClientRect !== "function") return 0;
+  const width = Math.round(target.getBoundingClientRect().width || 0);
+  return width >= 20 ? width : 0;
+}
 
 function hasActiveSpamFilter(s) {
   return !!(s?.chatHideLikeShare || s?.chatHideScoreIntimacy);
@@ -55,10 +78,62 @@ export function mountChatPurify(ctx = {}) {
 
   const getS = () =>
     typeof ctx.getSettings === "function" ? ctx.getSettings() : store.getSettings();
+  const winObj = ctx.win || doc.defaultView || (typeof window !== "undefined" ? window : null);
+  const rafFn =
+    typeof ctx.requestAnimationFrame === "function"
+      ? ctx.requestAnimationFrame
+      : typeof winObj?.requestAnimationFrame === "function"
+        ? (cb) => winObj.requestAnimationFrame(cb)
+        : typeof requestAnimationFrame === "function"
+          ? (cb) => requestAnimationFrame(cb)
+          : null;
+  const cancelRafFn =
+    typeof ctx.cancelAnimationFrame === "function"
+      ? ctx.cancelAnimationFrame
+      : typeof winObj?.cancelAnimationFrame === "function"
+        ? (id) => winObj.cancelAnimationFrame(id)
+        : typeof cancelAnimationFrame === "function"
+          ? (id) => cancelAnimationFrame(id)
+          : null;
+
   let disposed = false;
   const isAborted = () => !!signal?.aborted || disposed;
 
   let itemCache = new WeakMap(); // Element -> last checked text signature
+  let previewChatWidth = null; // null 表示跟随已保存配置，数字表示拖动滑块实时预览态
+  let lastAppliedChatWidth = 0;
+  let resizeRafId = null;
+
+  function cancelScheduledResize() {
+    if (resizeRafId !== null && cancelRafFn) {
+      try {
+        cancelRafFn(resizeRafId);
+      } catch {}
+    }
+    resizeRafId = null;
+  }
+
+  function dispatchResizeEvent() {
+    if (!winObj || typeof winObj.dispatchEvent !== "function") return;
+    try {
+      const EventCtor = winObj.Event || (typeof Event === "function" ? Event : null);
+      if (EventCtor) winObj.dispatchEvent(new EventCtor("resize"));
+    } catch {}
+  }
+
+  /** 在布局宽度真正发生变化后合并至下一帧通知播放器/弹幕层重排 */
+  function scheduleLayoutResizeSync() {
+    if (!winObj || typeof winObj.dispatchEvent !== "function") return;
+    if (!rafFn) {
+      dispatchResizeEvent();
+      return;
+    }
+    if (resizeRafId !== null) return;
+    resizeRafId = rafFn(() => {
+      resizeRafId = null;
+      dispatchResizeEvent();
+    });
+  }
 
   function syncSafeHideRootAttr(mode) {
     const rootEl = doc.documentElement;
@@ -77,12 +152,15 @@ export function mountChatPurify(ctx = {}) {
     if (isAborted()) return;
     const s = getS();
     const safeMode = s.chatSafeHideMode === "visibility" ? "visibility" : "collapse";
+    const effectiveChatWidth =
+      previewChatWidth !== null ? previewChatWidth : normalizeChatWidth(s.chatWidth);
     syncSafeHideRootAttr(safeMode);
 
     if (!doc.head) return;
     const css = buildChatPurifyCss({
       chatStripBadges: !!s.chatStripBadges,
       chatExpandHeight: !!s.chatExpandHeight,
+      chatWidth: effectiveChatWidth,
       chatHideBottomEntryBar: !!s.chatHideBottomEntryBar,
       chatHideLikeShare: !!s.chatHideLikeShare,
       chatHideScoreIntimacy: !!s.chatHideScoreIntimacy,
@@ -92,6 +170,14 @@ export function mountChatPurify(ctx = {}) {
       styleSvc.applyStyle(doc.head, PURIFY_STYLE_ID, css);
     } else {
       styleSvc.removeStyle(doc.head, PURIFY_STYLE_ID);
+    }
+
+    if (effectiveChatWidth !== lastAppliedChatWidth) {
+      lastAppliedChatWidth = effectiveChatWidth;
+      // 拖拽预览期间高频按帧更新 CSS，CSS Flex / ResizeObserver 已实时跟进，仅在落盘或非预览切换时派发 window.resize
+      if (previewChatWidth === null) {
+        scheduleLayoutResizeSync();
+      }
     }
   }
 
@@ -204,17 +290,82 @@ export function mountChatPurify(ctx = {}) {
     }
   }
 
+  const setSettingVal = (k, v) =>
+    typeof ctx.setSetting === "function" ? ctx.setSetting(k, v) : store.setSetting(k, v);
+
+  const resizer = mountChatResizer({
+    doc,
+    win: winObj,
+    styles: styleSvc,
+    signal,
+    requestAnimationFrameFn: rafFn,
+    cancelAnimationFrameFn: cancelRafFn,
+    setIntervalFn: ctx.setInterval,
+    clearIntervalFn: ctx.clearInterval,
+    setTimeoutFn: ctx.setTimeout,
+    clearTimeoutFn: ctx.clearTimeout,
+    ResizeObserverCtor: ctx.ResizeObserverCtor,
+    MutationObserverCtor: ctx.MutationObserverCtor,
+    onPreviewWidth(nextWidth) {
+      if (isAborted()) return;
+      previewChatWidth = normalizeChatWidth(nextWidth);
+      applyStyles();
+    },
+    onCommitWidth(finalWidth) {
+      if (isAborted()) return;
+      previewChatWidth = null;
+      const saved = setSettingVal("chatWidth", normalizeChatWidth(finalWidth));
+      applyStyles();
+      scheduleLayoutResizeSync();
+      return saved;
+    },
+    onCancelPreview() {
+      if (isAborted()) return;
+      previewChatWidth = null;
+      applyStyles();
+    },
+  });
+
+  const controller = {
+    setChatWidthPreview(nextWidth) {
+      if (isAborted()) return;
+      previewChatWidth =
+        nextWidth === null || nextWidth === undefined ? null : normalizeChatWidth(nextWidth);
+      applyStyles();
+      resizer.syncPosition();
+    },
+    getCurrentChatWidth() {
+      return measureCurrentChatWidth(doc);
+    },
+    syncResizer() {
+      resizer.syncPosition();
+    },
+  };
+  activePurifyController = controller;
+
   syncAll();
 
   const unsubSetting = (ctx.onSettingChange || store.onSettingChange)((key) => {
     if (!isAborted() && PURIFY_SETTING_KEYS.has(key)) {
+      if (key === "chatWidth") previewChatWidth = null;
       syncAll();
+      if (key === "chatWidth" || key === "chatExpandHeight") {
+        resizer.syncPosition();
+      }
     }
   });
 
   const dispose = () => {
     if (disposed) return;
     disposed = true;
+    const hadCustomWidth = lastAppliedChatWidth > 0;
+    lastAppliedChatWidth = 0;
+    previewChatWidth = null;
+    if (activePurifyController === controller) {
+      activePurifyController = null;
+    }
+    resizer.destroy();
+    cancelScheduledResize();
     signal?.removeEventListener?.("abort", dispose);
     unsubObs?.();
     if (ownsObserver) chatObs.destroy();
@@ -224,6 +375,9 @@ export function mountChatPurify(ctx = {}) {
     clearAllBottomMarkers();
     if (doc.head) {
       styleSvc.removeStyle(doc.head, PURIFY_STYLE_ID);
+    }
+    if (hadCustomWidth) {
+      dispatchResizeEvent();
     }
   };
 

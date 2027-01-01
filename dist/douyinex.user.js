@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DouyinEX-抖音直播间增强插件
 // @namespace    https://github.com/Almighty-ap/DouyinEX
-// @version      0.2.4
+// @version      0.2.5
 // @description  抖音直播间增强：直播流解析与PotPlayer/FFmpeg外置播放、自动偏好画质、网页/完全全屏与分级净化、画面比例滤镜/镜像旋转缩放、倍速回看与同步追帧、音量增强与EQ、截图录屏、纯音频线路、滚轮调音量、悬浮弹幕接管/样式/聚合/小尾巴/屏蔽、公屏净化与黑名单、收藏/历史/多预设循环发送、自动抢免费福袋、后台保活、禁下播跳房、自定义快捷键与配置备份
 // @author       DouyinEX
 // @license      MIT
@@ -11288,6 +11288,10 @@
   var BLACKLIST_ROOM_MAX = 200;
   var BLACKLIST_MAX_ROOMS = 100;
   var SAFE_HIDE_MODES = Object.freeze(["collapse", "visibility"]);
+  var CHAT_WIDTH_DEFAULT = 0;
+  var CHAT_WIDTH_MIN = 240;
+  var CHAT_WIDTH_MAX = 600;
+  var CHAT_RESIZER_HANDLE_WIDTH = 10;
   var INVISIBLE_CHARS_RE = /[\u200b-\u200f\u202a-\u202e\ufeff]/g;
   var COLON_SPLIT_RE = /^([^：:]{1,48})[：:]\s*(.*)$/;
   var ENTER_SUFFIX_RE = /(?:来了|进入了?直播间|加入了?直播间)$/;
@@ -11922,9 +11926,138 @@ ${gate} .webcast-chatroom___list ~ .webcast-chatroom___list .webcast-chatroom___
       "F051: \u70B9\u8D5E/\u5206\u4EAB/\u5173\u6CE8\u53CA\u52A0\u5206/\u4EB2\u5BC6\u5EA6\u6D41\u6C34\u865A\u62DF\u5217\u8868\u5B89\u5168\u6298\u53E0\u9690\u85CF\uFF08\u7EDD\u4E0D\u8C03\u7528 .remove()\uFF09"
     );
   }
+  function normalizeChatWidth(raw) {
+    if (raw === void 0 || raw === null || raw === "" || typeof raw === "boolean") {
+      return CHAT_WIDTH_DEFAULT;
+    }
+    if (typeof raw === "string" && !raw.trim()) {
+      return CHAT_WIDTH_DEFAULT;
+    }
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) {
+      return CHAT_WIDTH_DEFAULT;
+    }
+    const rounded = Math.round(n);
+    return Math.min(CHAT_WIDTH_MAX, Math.max(CHAT_WIDTH_MIN, rounded));
+  }
+  function computeChatWidthDragBounds({
+    viewportWidth = 1920,
+    containerWidth = 0,
+    leftMinWidth = 736,
+    gapWidth = 0,
+    sideAreaWidth = 0,
+    minWidth = CHAT_WIDTH_MIN,
+    maxWidth = CHAT_WIDTH_MAX
+  } = {}) {
+    const safeMin = Math.max(120, Math.round(Number.isFinite(Number(minWidth)) ? Number(minWidth) : CHAT_WIDTH_MIN));
+    const safeHardMax = Math.max(safeMin, Math.round(Number.isFinite(Number(maxWidth)) ? Number(maxWidth) : CHAT_WIDTH_MAX));
+    let effectiveMax = safeHardMax;
+    const vw = Number(viewportWidth);
+    if (Number.isFinite(vw) && vw > 0) {
+      effectiveMax = Math.min(effectiveMax, Math.floor(vw * 0.45));
+    }
+    const cw = Number(containerWidth);
+    const lMin = Number.isFinite(Number(leftMinWidth)) && Number(leftMinWidth) > 0 ? Number(leftMinWidth) : 0;
+    const gap = Number.isFinite(Number(gapWidth)) && Number(gapWidth) > 0 ? Number(gapWidth) : 0;
+    const side = Number.isFinite(Number(sideAreaWidth)) && Number(sideAreaWidth) > 0 ? Number(sideAreaWidth) : 0;
+    if (Number.isFinite(cw) && cw > 0 && lMin > 0) {
+      effectiveMax = Math.min(effectiveMax, Math.floor(cw - lMin - gap - side));
+    }
+    return {
+      min: safeMin,
+      max: Math.max(safeMin, effectiveMax)
+    };
+  }
+  function computeDraggedChatWidth({
+    startWidth,
+    startClientX,
+    currentClientX,
+    bounds = { min: CHAT_WIDTH_MIN, max: CHAT_WIDTH_MAX }
+  } = {}) {
+    const min = Number.isFinite(Number(bounds?.min)) ? Math.round(Number(bounds.min)) : CHAT_WIDTH_MIN;
+    const max = Math.max(
+      min,
+      Number.isFinite(Number(bounds?.max)) ? Math.round(Number(bounds.max)) : CHAT_WIDTH_MAX
+    );
+    const baseW = Number(startWidth);
+    const sx = Number(startClientX);
+    const cx = Number(currentClientX);
+    if (!Number.isFinite(baseW) || !Number.isFinite(sx) || !Number.isFinite(cx)) {
+      return { width: min, rawWidth: min, clamped: "min" };
+    }
+    const rawWidth = Math.round(baseW + (sx - cx));
+    if (rawWidth <= min) {
+      return { width: min, rawWidth, clamped: rawWidth < min ? "min" : null };
+    }
+    if (rawWidth >= max) {
+      return { width: max, rawWidth, clamped: rawWidth > max ? "max" : null };
+    }
+    return { width: rawWidth, rawWidth, clamped: null };
+  }
+  function computeResizerHandleRect({
+    chatRect,
+    viewport = { width: 1920, height: 1080 },
+    handleWidth = CHAT_RESIZER_HANDLE_WIDTH,
+    minChatWidth = 20,
+    minChatHeight = 60
+  } = {}) {
+    const hw = Math.max(4, Math.round(Number(handleWidth) || CHAT_RESIZER_HANDLE_WIDTH));
+    const vw = Math.max(0, toNum(viewport?.width, 0));
+    const vh = Math.max(0, toNum(viewport?.height, 0));
+    const chat = normalizeRect(chatRect);
+    if (vw <= 0 || vh <= 0 || chat.width < minChatWidth || chat.height < minChatHeight || chat.right <= 0 || chat.left >= vw || chat.bottom <= 0 || chat.top >= vh) {
+      return { visible: false, left: 0, top: 0, width: hw, height: 0 };
+    }
+    const top = Math.max(0, Math.round(chat.top));
+    const bottom = Math.min(vh, Math.round(chat.bottom));
+    const height = Math.max(0, bottom - top);
+    if (height < minChatHeight) {
+      return { visible: false, left: 0, top: 0, width: hw, height: 0 };
+    }
+    const left = clamp(Math.round(chat.left - hw / 2), 0, Math.max(0, vw - hw));
+    return { visible: true, left, top, width: hw, height };
+  }
+  function buildChatWidthCss(rawWidth = CHAT_WIDTH_DEFAULT) {
+    const width = normalizeChatWidth(rawWidth);
+    if (width === CHAT_WIDTH_DEFAULT) return "";
+    const activeRightBar = '#RightBackgroundLayout:has(> #chatroom):not(:has(> #chatroom[style*="display: none" i])):not(:has(> #chatroom[style*="display:none" i]))';
+    return `/* Issue #4: \u81EA\u5B9A\u4E49\u53F3\u4FA7\u804A\u5929\u680F\u5BBD\u5EA6\uFF08\u96F6\u54C8\u5E0C\u7C7B\u540D\uFF0C\u4FDD\u7559\u6298\u53E0\u6001\u3001\u4FA7\u8FB9\u62BD\u5C49\u504F\u79FB\u4E0E\u7A84\u89C6\u53E3\u4FDD\u62A4\uFF09 */
+${activeRightBar} {
+  --dyex-chat-width: clamp(${CHAT_WIDTH_MIN}px, min(${width}px, 45vw), ${CHAT_WIDTH_MAX}px);
+  width: calc(var(--dyex-chat-width) + var(--layout-side-area-width, 0px)) !important;
+  flex-grow: 0 !important;
+  flex-shrink: 1 !important;
+  flex-basis: calc(var(--dyex-chat-width) + var(--layout-side-area-width, 0px)) !important;
+  min-width: calc(${CHAT_WIDTH_MIN}px + var(--layout-side-area-width, 0px)) !important;
+  max-width: calc(var(--dyex-chat-width) + var(--layout-side-area-width, 0px)) !important;
+}
+
+${activeRightBar} > #chatroom > div {
+  min-width: 0 !important;
+}
+
+#RightBackgroundLayout .webcast-chatroom,
+#RightBackgroundLayout .webcast-chatroom___list,
+#RightBackgroundLayout .webcast-chatroom___input-container {
+  max-width: 100% !important;
+  box-sizing: border-box !important;
+}
+
+#RightBackgroundLayout .webcast-chatroom___input-container,
+#RightBackgroundLayout .webcast-chatroom___input-container .editor-kit-container,
+#RightBackgroundLayout .webcast-chatroom___input-container [contenteditable="true"] {
+  min-width: 0 !important;
+}
+
+#RightBackgroundLayout .webcast-chatroom___item {
+  max-width: 100% !important;
+  overflow-wrap: anywhere;
+}`;
+  }
   function buildChatPurifyCss({
     chatStripBadges = false,
     chatExpandHeight = false,
+    chatWidth = CHAT_WIDTH_DEFAULT,
     chatHideBottomEntryBar = false,
     chatHideLikeShare = false,
     chatHideScoreIntimacy = false,
@@ -11933,6 +12066,8 @@ ${gate} .webcast-chatroom___list ~ .webcast-chatroom___list .webcast-chatroom___
     const parts = [];
     if (chatStripBadges) parts.push(buildStripBadgesCss());
     if (chatExpandHeight) parts.push(buildExpandChatHeightCss());
+    const widthCss = buildChatWidthCss(chatWidth);
+    if (widthCss) parts.push(widthCss);
     if (chatHideBottomEntryBar) parts.push(buildHideBottomEntryBarCss());
     const hideCss = buildSafeHideModeCss(chatSafeHideMode, {
       includeSpamRule: !!(chatHideLikeShare || chatHideScoreIntimacy)
@@ -14772,6 +14907,732 @@ ${gate} .webcast-chatroom___list ~ .webcast-chatroom___list .webcast-chatroom___
     default: () => module_default7
   });
 
+  // src/packages/ChatPurify/Resizer.js
+  var RESIZER_HOST_ID = "dyex-chat-resizer-host";
+  var RESIZER_STYLE_ID = "dyex-chat-resizer-style";
+  var DRAG_GUARD_STYLE_ID = "dyex-chat-resizer-drag-guard";
+  var DRAG_THRESHOLD_PX = 2;
+  var CLICK_SUPPRESS_MS = 120;
+  var ANCHOR_POLL_MS = 800;
+  var DRAG_GUARD_CSS = `/* Issue #4: \u62D6\u62FD\u8C03\u8282\u804A\u5929\u680F\u5BBD\u5EA6\u671F\u95F4\u4E34\u65F6\u7981\u6B62\u6587\u5B57\u9009\u4E2D\u3001\u9501\u5B9A\u53CC\u5411\u7F29\u653E\u5149\u6807\u5E76\u5173\u95ED\u5BB9\u5668\u5BBD\u5EA6\u7F13\u52A8\u5B9E\u73B0\u8DDF\u624B\u54CD\u5E94 */
+html,
+body,
+#ContainerBackgroundLayout,
+#LeftBackgroundLayout,
+#RightBackgroundLayout,
+#chatroom,
+#chatroom * {
+  user-select: none !important;
+  -webkit-user-select: none !important;
+  cursor: ew-resize !important;
+  cursor: col-resize !important;
+}
+
+#LeftBackgroundLayout,
+#RightBackgroundLayout,
+#chatroom {
+  transition: none !important;
+}`;
+  var RESIZER_SHADOW_CSS = `/* DouyinEX \u2014 Chat Sidebar Left-Edge Drag Resizer (Open Shadow DOM) */
+:host {
+  all: initial !important;
+  position: fixed !important;
+  top: 0 !important;
+  left: 0 !important;
+  width: 0 !important;
+  height: 0 !important;
+  overflow: visible !important;
+  z-index: 2147482850 !important;
+  pointer-events: none !important;
+  color-scheme: dark;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", sans-serif !important;
+}
+
+.dyex-resizer-root,
+.dyex-resizer-root *,
+.dyex-resizer-root *::before,
+.dyex-resizer-root *::after {
+  box-sizing: border-box;
+}
+
+.dyex-resizer-backdrop {
+  position: fixed;
+  inset: 0;
+  background: transparent;
+  pointer-events: none;
+  cursor: ew-resize;
+  cursor: col-resize;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+}
+
+.dyex-resizer-root.is-dragging .dyex-resizer-backdrop {
+  pointer-events: auto;
+}
+
+.dyex-resizer-hit {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: ${CHAT_RESIZER_HANDLE_WIDTH}px;
+  height: 0;
+  background: transparent;
+  pointer-events: auto;
+  cursor: ew-resize;
+  cursor: col-resize;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+}
+
+.dyex-resizer-hit.is-hidden {
+  display: none !important;
+  pointer-events: none !important;
+}
+
+.dyex-resizer-line {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 2px;
+  transform: translateX(-50%);
+  background: rgba(254, 44, 85, 0.78);
+  box-shadow: 0 0 8px rgba(254, 44, 85, 0.36);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.14s ease, width 0.12s ease, background 0.12s ease;
+}
+
+.dyex-resizer-hit:hover .dyex-resizer-line,
+.dyex-resizer-hit.is-hover .dyex-resizer-line {
+  opacity: 1;
+}
+
+.dyex-resizer-root.is-dragging .dyex-resizer-line {
+  opacity: 1;
+  width: 3px;
+  background: #fe2c55;
+  box-shadow: 0 0 12px rgba(254, 44, 85, 0.55);
+}
+
+.dyex-resizer-grip {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 5px;
+  height: 44px;
+  border-radius: 999px;
+  transform: translate(-50%, -50%);
+  background: rgba(255, 255, 255, 0.94);
+  border: 1px solid rgba(254, 44, 85, 0.88);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(254, 44, 85, 0.35);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.14s ease, transform 0.12s ease, background 0.12s ease;
+}
+
+.dyex-resizer-hit:hover .dyex-resizer-grip,
+.dyex-resizer-hit.is-hover .dyex-resizer-grip {
+  opacity: 1;
+}
+
+.dyex-resizer-root.is-dragging .dyex-resizer-grip {
+  opacity: 1;
+  background: #ffffff;
+  transform: translate(-50%, -50%) scaleY(1.12);
+  box-shadow: 0 3px 14px rgba(254, 44, 85, 0.5), 0 0 0 1.5px #fe2c55;
+}
+
+.dyex-resizer-tip {
+  position: absolute;
+  right: calc(100% + 10px);
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: rgba(18, 18, 24, 0.92);
+  border: 1px solid rgba(254, 44, 85, 0.52);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.48);
+  color: #f9fafb;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.25;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.1s ease, visibility 0.1s ease;
+}
+
+.dyex-resizer-root.is-dragging .dyex-resizer-tip {
+  opacity: 1;
+  visibility: visible;
+}
+`;
+  function getTargetMountParent2(doc) {
+    if (!doc) return null;
+    const fsEl = doc.fullscreenElement || doc.webkitFullscreenElement || null;
+    if (fsEl && isElement(fsEl) && fsEl.tagName !== "VIDEO" && fsEl.tagName !== "IFRAME") {
+      return fsEl;
+    }
+    return doc.body || doc.documentElement || null;
+  }
+  function isNodeFolded(doc, chatroomEl) {
+    if (doc?.querySelector?.('.chat_room_fold, [class*="chat_room_fold"]')) return true;
+    if (!isElement(chatroomEl)) return true;
+    const inlineStyle = String(chatroomEl.getAttribute?.("style") || "");
+    if (/display\s*:\s*none/i.test(inlineStyle)) return true;
+    if (typeof chatroomEl.getBoundingClientRect === "function") {
+      const r = chatroomEl.getBoundingClientRect();
+      if (!r || r.width < 20 || r.height < 60) return true;
+    }
+    return false;
+  }
+  function parsePx(raw, fallback = 0) {
+    const n = Number.parseFloat(String(raw ?? ""));
+    return Number.isFinite(n) ? n : fallback;
+  }
+  function readLiveDragBounds(doc, win2) {
+    const viewportWidth = win2?.innerWidth || doc?.documentElement?.clientWidth || 1920;
+    const containerEl = doc?.getElementById?.("ContainerBackgroundLayout") || null;
+    const leftEl = doc?.getElementById?.("LeftBackgroundLayout") || null;
+    const rightEl = doc?.getElementById?.("RightBackgroundLayout") || null;
+    const containerWidth = isElement(containerEl) && typeof containerEl.getBoundingClientRect === "function" ? containerEl.getBoundingClientRect().width : 0;
+    let leftMinWidth = 736;
+    let gapWidth = 0;
+    let sideAreaWidth = 0;
+    const getCS = win2?.getComputedStyle || (typeof getComputedStyle === "function" ? getComputedStyle : null);
+    if (getCS) {
+      if (isElement(leftEl)) {
+        try {
+          const cs = getCS(leftEl);
+          const parsedMin = parsePx(cs?.minWidth, 0);
+          if (parsedMin > 0) leftMinWidth = parsedMin;
+          gapWidth = parsePx(cs?.marginRight, 0);
+        } catch {
+        }
+      }
+      if (isElement(rightEl)) {
+        try {
+          const cs = getCS(rightEl);
+          sideAreaWidth = parsePx(cs?.getPropertyValue?.("--layout-side-area-width"), 0);
+        } catch {
+        }
+      }
+    }
+    return computeChatWidthDragBounds({
+      viewportWidth,
+      containerWidth,
+      leftMinWidth,
+      gapWidth,
+      sideAreaWidth,
+      minWidth: CHAT_WIDTH_MIN,
+      maxWidth: CHAT_WIDTH_MAX
+    });
+  }
+  function formatDragTip(width, clamped) {
+    if (clamped === "min") return `${width}px \xB7 \u6700\u5C0F`;
+    if (clamped === "max") return `${width}px \xB7 \u6700\u5927`;
+    return `${width}px`;
+  }
+  function mountChatResizer({
+    doc = typeof document !== "undefined" ? document : null,
+    win: win2 = null,
+    styles = styles_exports,
+    signal = null,
+    onPreviewWidth = null,
+    onCommitWidth = null,
+    onCancelPreview = null,
+    requestAnimationFrameFn = null,
+    cancelAnimationFrameFn = null,
+    setIntervalFn = null,
+    clearIntervalFn = null,
+    setTimeoutFn = null,
+    clearTimeoutFn = null,
+    ResizeObserverCtor = void 0,
+    MutationObserverCtor = void 0
+  } = {}) {
+    const noopCtrl = { syncPosition() {
+    }, isDragging: () => false, destroy() {
+    } };
+    if (!doc || typeof doc.createElement !== "function") return noopCtrl;
+    const winObj = win2 || doc.defaultView || (typeof window !== "undefined" ? window : null);
+    const rafFn = typeof requestAnimationFrameFn === "function" ? requestAnimationFrameFn : typeof winObj?.requestAnimationFrame === "function" ? (cb) => winObj.requestAnimationFrame(cb) : typeof requestAnimationFrame === "function" ? (cb) => requestAnimationFrame(cb) : null;
+    const cancelRafFn = typeof cancelAnimationFrameFn === "function" ? cancelAnimationFrameFn : typeof winObj?.cancelAnimationFrame === "function" ? (id) => winObj.cancelAnimationFrame(id) : typeof cancelAnimationFrame === "function" ? (id) => cancelAnimationFrame(id) : null;
+    const regInterval = typeof setIntervalFn === "function" ? setIntervalFn : (fn, ms) => setInterval(fn, ms);
+    const clrInterval = typeof clearIntervalFn === "function" ? clearIntervalFn : (id) => clearInterval(id);
+    const regTimeout = typeof setTimeoutFn === "function" ? setTimeoutFn : (fn, ms) => setTimeout(fn, ms);
+    const clrTimeout = typeof clearTimeoutFn === "function" ? clearTimeoutFn : (id) => clearTimeout(id);
+    const ROCtor = ResizeObserverCtor !== void 0 ? ResizeObserverCtor : typeof winObj?.ResizeObserver === "function" ? winObj.ResizeObserver : typeof ResizeObserver === "function" ? ResizeObserver : null;
+    const MOCtor = MutationObserverCtor !== void 0 ? MutationObserverCtor : typeof winObj?.MutationObserver === "function" ? winObj.MutationObserver : typeof MutationObserver === "function" ? MutationObserver : null;
+    doc.getElementById?.(RESIZER_HOST_ID)?.remove?.();
+    const host = doc.createElement("div");
+    if (!host || typeof host.attachShadow !== "function") return noopCtrl;
+    host.id = RESIZER_HOST_ID;
+    const shadowRoot = host.attachShadow({ mode: "open" });
+    styles.applyStyle(shadowRoot, RESIZER_STYLE_ID, RESIZER_SHADOW_CSS);
+    const root = doc.createElement("div");
+    root.className = "dyex-resizer-root";
+    const backdrop = doc.createElement("div");
+    backdrop.className = "dyex-resizer-backdrop";
+    backdrop.setAttribute("aria-hidden", "true");
+    const hitEl = doc.createElement("div");
+    hitEl.className = "dyex-resizer-hit is-hidden";
+    hitEl.setAttribute("role", "separator");
+    hitEl.setAttribute("aria-orientation", "vertical");
+    hitEl.setAttribute("aria-label", "\u5DE6\u53F3\u62D6\u52A8\u8C03\u8282\u804A\u5929\u680F\u5BBD\u5EA6");
+    hitEl.title = "\u6309\u4F4F\u5DE6\u53F3\u62D6\u52A8\u8C03\u8282\u804A\u5929\u680F\u5BBD\u5EA6";
+    const lineEl = doc.createElement("div");
+    lineEl.className = "dyex-resizer-line";
+    lineEl.setAttribute("aria-hidden", "true");
+    const gripEl = doc.createElement("div");
+    gripEl.className = "dyex-resizer-grip";
+    gripEl.setAttribute("aria-hidden", "true");
+    const tipEl = doc.createElement("div");
+    tipEl.className = "dyex-resizer-tip";
+    tipEl.setAttribute("aria-hidden", "true");
+    hitEl.append(lineEl, gripEl, tipEl);
+    root.append(backdrop, hitEl);
+    shadowRoot.appendChild(root);
+    let disposed = false;
+    const isAborted = () => disposed || !!signal?.aborted;
+    function syncHostParent() {
+      if (isAborted()) return;
+      const target = getTargetMountParent2(doc);
+      if (!target || host.parentNode === target) return;
+      try {
+        target.appendChild(host);
+      } catch {
+      }
+    }
+    syncHostParent();
+    let boundChatroom = null;
+    let boundRightBg = null;
+    let boundContainer = null;
+    let resizeObserver = null;
+    let attrObserver = null;
+    let anchorPollTimer = null;
+    let syncRafId = null;
+    let currentHandleRect = { visible: false, left: 0, top: 0, width: CHAT_RESIZER_HANDLE_WIDTH, height: 0 };
+    let dragging = false;
+    let dragPointerId = null;
+    let dragStartClientX = 0;
+    let dragLastClientX = 0;
+    let dragStartWidth = 0;
+    let dragBounds = { min: CHAT_WIDTH_MIN, max: CHAT_WIDTH_MAX };
+    let dragHasMoved = false;
+    let dragPendingWidth = null;
+    let dragPendingClamped = null;
+    let dragRafId = null;
+    let clickSuppressTimer = null;
+    function cancelSyncRaf() {
+      if (syncRafId !== null && cancelRafFn) {
+        try {
+          cancelRafFn(syncRafId);
+        } catch {
+        }
+      }
+      syncRafId = null;
+    }
+    function cancelDragRaf() {
+      if (dragRafId !== null && cancelRafFn) {
+        try {
+          cancelRafFn(dragRafId);
+        } catch {
+        }
+      }
+      dragRafId = null;
+    }
+    function clearClickSuppressor() {
+      if (clickSuppressTimer !== null) {
+        clrTimeout(clickSuppressTimer);
+        clickSuppressTimer = null;
+      }
+      winObj?.removeEventListener?.("click", swallowPostDragClick, true);
+    }
+    function swallowPostDragClick(e) {
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      e.stopImmediatePropagation?.();
+      clearClickSuppressor();
+    }
+    function armPostDragClickSuppressor() {
+      clearClickSuppressor();
+      if (!winObj || typeof winObj.addEventListener !== "function") return;
+      winObj.addEventListener("click", swallowPostDragClick, true);
+      clickSuppressTimer = regTimeout(() => {
+        clickSuppressTimer = null;
+        winObj?.removeEventListener?.("click", swallowPostDragClick, true);
+      }, CLICK_SUPPRESS_MS);
+    }
+    function updateGripVerticalPos(clientY) {
+      if (!currentHandleRect.visible || !Number.isFinite(Number(clientY))) return;
+      const h = currentHandleRect.height;
+      if (h <= 0) return;
+      const margin = Math.min(34, Math.floor(h / 2));
+      const localY = Math.round(
+        Math.min(h - margin, Math.max(margin, Number(clientY) - currentHandleRect.top))
+      );
+      gripEl.style.top = `${localY}px`;
+      tipEl.style.top = `${localY}px`;
+    }
+    function resolveAnchorElement() {
+      const chatroom = doc.getElementById?.("chatroom") || null;
+      if (isElement(chatroom)) return chatroom;
+      const rightBg = doc.getElementById?.("RightBackgroundLayout") || null;
+      if (isElement(rightBg)) return rightBg;
+      return null;
+    }
+    function applyHandleRect(rect) {
+      currentHandleRect = rect;
+      if (!rect.visible) {
+        hitEl.classList.add("is-hidden");
+        hitEl.classList.remove("is-hover");
+        return;
+      }
+      hitEl.classList.remove("is-hidden");
+      hitEl.style.left = `${rect.left}px`;
+      hitEl.style.top = `${rect.top}px`;
+      hitEl.style.width = `${rect.width}px`;
+      hitEl.style.height = `${rect.height}px`;
+    }
+    function syncPosition() {
+      if (isAborted()) return;
+      syncHostParent();
+      rebindObserversIfNeeded();
+      const anchor = resolveAnchorElement();
+      if (!anchor || isNodeFolded(doc, anchor)) {
+        if (dragging) {
+          finishDrag({ commit: false });
+        }
+        applyHandleRect({ visible: false, left: 0, top: 0, width: CHAT_RESIZER_HANDLE_WIDTH, height: 0 });
+        return;
+      }
+      const chatRect = typeof anchor.getBoundingClientRect === "function" ? anchor.getBoundingClientRect() : null;
+      const viewport = {
+        width: winObj?.innerWidth || doc.documentElement?.clientWidth || 1920,
+        height: winObj?.innerHeight || doc.documentElement?.clientHeight || 1080
+      };
+      const nextRect = computeResizerHandleRect({
+        chatRect,
+        viewport,
+        handleWidth: CHAT_RESIZER_HANDLE_WIDTH
+      });
+      applyHandleRect(nextRect);
+    }
+    function scheduleSyncPosition() {
+      if (isAborted()) return;
+      if (!rafFn) {
+        syncPosition();
+        return;
+      }
+      if (syncRafId !== null) return;
+      syncRafId = rafFn(() => {
+        syncRafId = null;
+        syncPosition();
+      });
+    }
+    function disconnectObservers() {
+      try {
+        resizeObserver?.disconnect?.();
+      } catch {
+      }
+      resizeObserver = null;
+      try {
+        attrObserver?.disconnect?.();
+      } catch {
+      }
+      attrObserver = null;
+      boundChatroom = null;
+      boundRightBg = null;
+      boundContainer = null;
+    }
+    function rebindObserversIfNeeded() {
+      const chatroom = doc.getElementById?.("chatroom") || null;
+      const rightBg = doc.getElementById?.("RightBackgroundLayout") || null;
+      const container = doc.getElementById?.("ContainerBackgroundLayout") || null;
+      if (chatroom === boundChatroom && rightBg === boundRightBg && container === boundContainer) {
+        return;
+      }
+      disconnectObservers();
+      boundChatroom = isElement(chatroom) ? chatroom : null;
+      boundRightBg = isElement(rightBg) ? rightBg : null;
+      boundContainer = isElement(container) ? container : null;
+      if (!boundChatroom && !boundRightBg) return;
+      if (ROCtor) {
+        try {
+          resizeObserver = new ROCtor(() => scheduleSyncPosition());
+          if (boundChatroom) resizeObserver.observe(boundChatroom);
+          if (boundRightBg && boundRightBg !== boundChatroom) resizeObserver.observe(boundRightBg);
+          if (boundContainer) resizeObserver.observe(boundContainer);
+        } catch {
+          resizeObserver = null;
+        }
+      }
+      if (MOCtor) {
+        try {
+          attrObserver = new MOCtor(() => scheduleSyncPosition());
+          if (boundChatroom) {
+            attrObserver.observe(boundChatroom, {
+              attributes: true,
+              attributeFilter: ["style", "class"]
+            });
+          }
+          if (boundRightBg && boundRightBg !== boundChatroom) {
+            attrObserver.observe(boundRightBg, {
+              childList: true,
+              attributes: true,
+              attributeFilter: ["style", "class"]
+            });
+          }
+        } catch {
+          attrObserver = null;
+        }
+      }
+    }
+    function flushDragPreviewFrame() {
+      dragRafId = null;
+      if (!dragging || isAborted()) return;
+      if (dragPendingWidth === null) return;
+      const widthToApply = dragPendingWidth;
+      const clamped = dragPendingClamped;
+      dragPendingWidth = null;
+      onPreviewWidth?.(widthToApply);
+      tipEl.textContent = formatDragTip(widthToApply, clamped);
+      syncPosition();
+    }
+    function onDragPointerMove(e) {
+      if (!dragging || isAborted()) return;
+      if (dragPointerId !== null && e.pointerId !== void 0 && e.pointerId !== dragPointerId) {
+        return;
+      }
+      e.preventDefault?.();
+      dragLastClientX = e.clientX;
+      updateGripVerticalPos(e.clientY);
+      if (!dragHasMoved) {
+        if (Math.abs(e.clientX - dragStartClientX) < DRAG_THRESHOLD_PX) return;
+        dragHasMoved = true;
+      }
+      const res = computeDraggedChatWidth({
+        startWidth: dragStartWidth,
+        startClientX: dragStartClientX,
+        currentClientX: e.clientX,
+        bounds: dragBounds
+      });
+      dragPendingWidth = res.width;
+      dragPendingClamped = res.clamped;
+      if (!rafFn) {
+        flushDragPreviewFrame();
+        return;
+      }
+      if (dragRafId === null) {
+        dragRafId = rafFn(flushDragPreviewFrame);
+      }
+    }
+    function onDragPointerUp(e) {
+      if (!dragging) return;
+      if (dragPointerId !== null && e.pointerId !== void 0 && e.pointerId !== dragPointerId) {
+        return;
+      }
+      if (typeof e.clientX === "number" && Number.isFinite(e.clientX)) {
+        dragLastClientX = e.clientX;
+        if (!dragHasMoved && Math.abs(dragLastClientX - dragStartClientX) >= DRAG_THRESHOLD_PX) {
+          dragHasMoved = true;
+        }
+      }
+      e.preventDefault?.();
+      finishDrag({ commit: true });
+    }
+    function onDragPointerCancel(e) {
+      if (!dragging) return;
+      if (dragPointerId !== null && e?.pointerId !== void 0 && e.pointerId !== dragPointerId) {
+        return;
+      }
+      finishDrag({ commit: false });
+    }
+    function onDragKeyDown(e) {
+      if (!dragging) return;
+      if (e?.key === "Escape") {
+        e.preventDefault?.();
+        e.stopPropagation?.();
+        e.stopImmediatePropagation?.();
+        finishDrag({ commit: false });
+      }
+    }
+    function onWindowBlur() {
+      if (!dragging) return;
+      finishDrag({ commit: false });
+    }
+    function onLostPointerCapture() {
+      if (!dragging) return;
+      finishDrag({ commit: false });
+    }
+    function detachDragListeners() {
+      winObj?.removeEventListener?.("pointermove", onDragPointerMove, true);
+      winObj?.removeEventListener?.("pointerup", onDragPointerUp, true);
+      winObj?.removeEventListener?.("pointercancel", onDragPointerCancel, true);
+      winObj?.removeEventListener?.("blur", onWindowBlur);
+    }
+    function finishDrag({ commit = false } = {}) {
+      if (!dragging) return;
+      const moved = dragHasMoved;
+      const pid = dragPointerId;
+      const startW = dragStartWidth;
+      const startX = dragStartClientX;
+      const lastX = dragLastClientX;
+      const bounds = dragBounds;
+      dragging = false;
+      dragPointerId = null;
+      dragHasMoved = false;
+      dragPendingWidth = null;
+      dragPendingClamped = null;
+      cancelDragRaf();
+      detachDragListeners();
+      if (pid !== null && typeof hitEl.releasePointerCapture === "function") {
+        try {
+          if (typeof hitEl.hasPointerCapture !== "function" || hitEl.hasPointerCapture(pid)) {
+            hitEl.releasePointerCapture(pid);
+          }
+        } catch {
+        }
+      }
+      root.classList.remove("is-dragging");
+      hitEl.classList.remove("is-hover");
+      if (doc.head) {
+        styles.removeStyle(doc.head, DRAG_GUARD_STYLE_ID);
+      }
+      if (moved) {
+        if (commit) {
+          const finalRes = computeDraggedChatWidth({
+            startWidth: startW,
+            startClientX: startX,
+            currentClientX: lastX,
+            bounds
+          });
+          armPostDragClickSuppressor();
+          onCommitWidth?.(finalRes.width);
+        } else {
+          onCancelPreview?.();
+        }
+        scheduleSyncPosition();
+      } else {
+        onCancelPreview?.();
+      }
+    }
+    function onHandlePointerDown(e) {
+      if (isAborted() || dragging) return;
+      if (e.button !== void 0 && e.button !== 0) return;
+      if (e.isPrimary === false) return;
+      const anchor = resolveAnchorElement();
+      if (!anchor || isNodeFolded(doc, anchor)) return;
+      const rect = typeof anchor.getBoundingClientRect === "function" ? anchor.getBoundingClientRect() : null;
+      const startW = Math.round(rect?.width || 0);
+      if (startW < 20) return;
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      try {
+        winObj?.getSelection?.()?.removeAllRanges?.();
+      } catch {
+      }
+      dragging = true;
+      dragPointerId = e.pointerId ?? null;
+      dragStartClientX = Number(e.clientX) || 0;
+      dragLastClientX = dragStartClientX;
+      dragStartWidth = startW;
+      dragBounds = readLiveDragBounds(doc, winObj);
+      dragHasMoved = false;
+      dragPendingWidth = null;
+      dragPendingClamped = null;
+      updateGripVerticalPos(e.clientY);
+      tipEl.textContent = `${startW}px`;
+      root.classList.add("is-dragging");
+      hitEl.classList.add("is-hover");
+      if (doc.head) {
+        styles.applyStyle(doc.head, DRAG_GUARD_STYLE_ID, DRAG_GUARD_CSS);
+      }
+      if (dragPointerId !== null && typeof hitEl.setPointerCapture === "function") {
+        try {
+          hitEl.setPointerCapture(dragPointerId);
+        } catch {
+        }
+      }
+      winObj?.addEventListener?.("pointermove", onDragPointerMove, { capture: true, passive: false });
+      winObj?.addEventListener?.("pointerup", onDragPointerUp, { capture: true });
+      winObj?.addEventListener?.("pointercancel", onDragPointerCancel, { capture: true });
+      winObj?.addEventListener?.("blur", onWindowBlur);
+    }
+    function onHandlePointerEnter(e) {
+      if (isAborted()) return;
+      hitEl.classList.add("is-hover");
+      updateGripVerticalPos(e.clientY);
+    }
+    function onHandlePointerMoveHover(e) {
+      if (isAborted() || dragging) return;
+      updateGripVerticalPos(e.clientY);
+    }
+    function onHandlePointerLeave() {
+      if (dragging) return;
+      hitEl.classList.remove("is-hover");
+    }
+    hitEl.addEventListener("pointerdown", onHandlePointerDown);
+    hitEl.addEventListener("pointerenter", onHandlePointerEnter);
+    hitEl.addEventListener("pointermove", onHandlePointerMoveHover);
+    hitEl.addEventListener("pointerleave", onHandlePointerLeave);
+    hitEl.addEventListener("lostpointercapture", onLostPointerCapture);
+    const onViewportOrFsChange = () => scheduleSyncPosition();
+    winObj?.addEventListener?.("keydown", onDragKeyDown, true);
+    winObj?.addEventListener?.("resize", onViewportOrFsChange, { passive: true });
+    doc.addEventListener?.("fullscreenchange", onViewportOrFsChange);
+    doc.addEventListener?.("webkitfullscreenchange", onViewportOrFsChange);
+    anchorPollTimer = regInterval(() => {
+      if (isAborted()) return;
+      if (!boundChatroom || !boundChatroom.isConnected) {
+        syncPosition();
+      }
+    }, ANCHOR_POLL_MS);
+    syncPosition();
+    function destroy() {
+      if (disposed) return;
+      disposed = true;
+      finishDrag({ commit: false });
+      cancelSyncRaf();
+      clearClickSuppressor();
+      if (anchorPollTimer !== null) {
+        clrInterval(anchorPollTimer);
+        anchorPollTimer = null;
+      }
+      disconnectObservers();
+      hitEl.removeEventListener("pointerdown", onHandlePointerDown);
+      hitEl.removeEventListener("pointerenter", onHandlePointerEnter);
+      hitEl.removeEventListener("pointermove", onHandlePointerMoveHover);
+      hitEl.removeEventListener("pointerleave", onHandlePointerLeave);
+      hitEl.removeEventListener("lostpointercapture", onLostPointerCapture);
+      winObj?.removeEventListener?.("keydown", onDragKeyDown, true);
+      winObj?.removeEventListener?.("resize", onViewportOrFsChange);
+      doc.removeEventListener?.("fullscreenchange", onViewportOrFsChange);
+      doc.removeEventListener?.("webkitfullscreenchange", onViewportOrFsChange);
+      if (doc.head) {
+        styles.removeStyle(doc.head, DRAG_GUARD_STYLE_ID);
+      }
+      try {
+        host.remove();
+      } catch {
+      }
+    }
+    return {
+      host,
+      shadowRoot,
+      hitEl,
+      syncPosition,
+      isDragging: () => dragging,
+      destroy
+    };
+  }
+
   // src/packages/ChatPurify/Purify.js
   var PURIFY_STYLE_ID = "dyex-chat-purify";
   var SPAM_ATTR = "data-dyex-purify-spam";
@@ -14784,11 +15645,23 @@ ${gate} .webcast-chatroom___list ~ .webcast-chatroom___list .webcast-chatroom___
   var PURIFY_SETTING_KEYS = /* @__PURE__ */ new Set([
     "chatStripBadges",
     "chatExpandHeight",
+    "chatWidth",
     "chatHideBottomEntryBar",
     "chatHideLikeShare",
     "chatHideScoreIntimacy",
     "chatSafeHideMode"
   ]);
+  var activePurifyController = null;
+  function getActiveChatPurify() {
+    return activePurifyController;
+  }
+  function measureCurrentChatWidth(doc = typeof document !== "undefined" ? document : null) {
+    if (!doc) return 0;
+    const target = doc.getElementById?.("chatroom") || doc.getElementById?.("RightBackgroundLayout") || doc.querySelector?.(".webcast-chatroom") || null;
+    if (!isElement(target) || typeof target.getBoundingClientRect !== "function") return 0;
+    const width = Math.round(target.getBoundingClientRect().width || 0);
+    return width >= 20 ? width : 0;
+  }
   function hasActiveSpamFilter(s) {
     return !!(s?.chatHideLikeShare || s?.chatHideScoreIntimacy);
   }
@@ -14800,9 +15673,44 @@ ${gate} .webcast-chatroom___list ~ .webcast-chatroom___list .webcast-chatroom___
     const styleSvc = ctx.styles || styles_exports;
     const signal = ctx.signal || null;
     const getS = () => typeof ctx.getSettings === "function" ? ctx.getSettings() : store.getSettings();
+    const winObj = ctx.win || doc.defaultView || (typeof window !== "undefined" ? window : null);
+    const rafFn = typeof ctx.requestAnimationFrame === "function" ? ctx.requestAnimationFrame : typeof winObj?.requestAnimationFrame === "function" ? (cb) => winObj.requestAnimationFrame(cb) : typeof requestAnimationFrame === "function" ? (cb) => requestAnimationFrame(cb) : null;
+    const cancelRafFn = typeof ctx.cancelAnimationFrame === "function" ? ctx.cancelAnimationFrame : typeof winObj?.cancelAnimationFrame === "function" ? (id) => winObj.cancelAnimationFrame(id) : typeof cancelAnimationFrame === "function" ? (id) => cancelAnimationFrame(id) : null;
     let disposed = false;
     const isAborted = () => !!signal?.aborted || disposed;
     let itemCache = /* @__PURE__ */ new WeakMap();
+    let previewChatWidth = null;
+    let lastAppliedChatWidth = 0;
+    let resizeRafId = null;
+    function cancelScheduledResize() {
+      if (resizeRafId !== null && cancelRafFn) {
+        try {
+          cancelRafFn(resizeRafId);
+        } catch {
+        }
+      }
+      resizeRafId = null;
+    }
+    function dispatchResizeEvent() {
+      if (!winObj || typeof winObj.dispatchEvent !== "function") return;
+      try {
+        const EventCtor = winObj.Event || (typeof Event === "function" ? Event : null);
+        if (EventCtor) winObj.dispatchEvent(new EventCtor("resize"));
+      } catch {
+      }
+    }
+    function scheduleLayoutResizeSync() {
+      if (!winObj || typeof winObj.dispatchEvent !== "function") return;
+      if (!rafFn) {
+        dispatchResizeEvent();
+        return;
+      }
+      if (resizeRafId !== null) return;
+      resizeRafId = rafFn(() => {
+        resizeRafId = null;
+        dispatchResizeEvent();
+      });
+    }
     function syncSafeHideRootAttr(mode) {
       const rootEl = doc.documentElement;
       if (!rootEl) return;
@@ -14819,11 +15727,13 @@ ${gate} .webcast-chatroom___list ~ .webcast-chatroom___list .webcast-chatroom___
       if (isAborted()) return;
       const s = getS();
       const safeMode = s.chatSafeHideMode === "visibility" ? "visibility" : "collapse";
+      const effectiveChatWidth = previewChatWidth !== null ? previewChatWidth : normalizeChatWidth(s.chatWidth);
       syncSafeHideRootAttr(safeMode);
       if (!doc.head) return;
       const css = buildChatPurifyCss({
         chatStripBadges: !!s.chatStripBadges,
         chatExpandHeight: !!s.chatExpandHeight,
+        chatWidth: effectiveChatWidth,
         chatHideBottomEntryBar: !!s.chatHideBottomEntryBar,
         chatHideLikeShare: !!s.chatHideLikeShare,
         chatHideScoreIntimacy: !!s.chatHideScoreIntimacy,
@@ -14833,6 +15743,12 @@ ${gate} .webcast-chatroom___list ~ .webcast-chatroom___list .webcast-chatroom___
         styleSvc.applyStyle(doc.head, PURIFY_STYLE_ID, css);
       } else {
         styleSvc.removeStyle(doc.head, PURIFY_STYLE_ID);
+      }
+      if (effectiveChatWidth !== lastAppliedChatWidth) {
+        lastAppliedChatWidth = effectiveChatWidth;
+        if (previewChatWidth === null) {
+          scheduleLayoutResizeSync();
+        }
       }
     }
     function syncBottomEntryStrip() {
@@ -14925,15 +15841,75 @@ ${gate} .webcast-chatroom___list ~ .webcast-chatroom___list .webcast-chatroom___
         scanList(chatObs.getListElement?.() || doc);
       }
     }
+    const setSettingVal = (k, v) => typeof ctx.setSetting === "function" ? ctx.setSetting(k, v) : store.setSetting(k, v);
+    const resizer = mountChatResizer({
+      doc,
+      win: winObj,
+      styles: styleSvc,
+      signal,
+      requestAnimationFrameFn: rafFn,
+      cancelAnimationFrameFn: cancelRafFn,
+      setIntervalFn: ctx.setInterval,
+      clearIntervalFn: ctx.clearInterval,
+      setTimeoutFn: ctx.setTimeout,
+      clearTimeoutFn: ctx.clearTimeout,
+      ResizeObserverCtor: ctx.ResizeObserverCtor,
+      MutationObserverCtor: ctx.MutationObserverCtor,
+      onPreviewWidth(nextWidth) {
+        if (isAborted()) return;
+        previewChatWidth = normalizeChatWidth(nextWidth);
+        applyStyles();
+      },
+      onCommitWidth(finalWidth) {
+        if (isAborted()) return;
+        previewChatWidth = null;
+        const saved = setSettingVal("chatWidth", normalizeChatWidth(finalWidth));
+        applyStyles();
+        scheduleLayoutResizeSync();
+        return saved;
+      },
+      onCancelPreview() {
+        if (isAborted()) return;
+        previewChatWidth = null;
+        applyStyles();
+      }
+    });
+    const controller = {
+      setChatWidthPreview(nextWidth) {
+        if (isAborted()) return;
+        previewChatWidth = nextWidth === null || nextWidth === void 0 ? null : normalizeChatWidth(nextWidth);
+        applyStyles();
+        resizer.syncPosition();
+      },
+      getCurrentChatWidth() {
+        return measureCurrentChatWidth(doc);
+      },
+      syncResizer() {
+        resizer.syncPosition();
+      }
+    };
+    activePurifyController = controller;
     syncAll();
     const unsubSetting = (ctx.onSettingChange || store.onSettingChange)((key) => {
       if (!isAborted() && PURIFY_SETTING_KEYS.has(key)) {
+        if (key === "chatWidth") previewChatWidth = null;
         syncAll();
+        if (key === "chatWidth" || key === "chatExpandHeight") {
+          resizer.syncPosition();
+        }
       }
     });
     const dispose = () => {
       if (disposed) return;
       disposed = true;
+      const hadCustomWidth = lastAppliedChatWidth > 0;
+      lastAppliedChatWidth = 0;
+      previewChatWidth = null;
+      if (activePurifyController === controller) {
+        activePurifyController = null;
+      }
+      resizer.destroy();
+      cancelScheduledResize();
       signal?.removeEventListener?.("abort", dispose);
       unsubObs?.();
       if (ownsObserver) chatObs.destroy();
@@ -14944,6 +15920,9 @@ ${gate} .webcast-chatroom___list ~ .webcast-chatroom___list .webcast-chatroom___
       if (doc.head) {
         styleSvc.removeStyle(doc.head, PURIFY_STYLE_ID);
       }
+      if (hadCustomWidth) {
+        dispatchResizeEvent();
+      }
     };
     signal?.addEventListener?.("abort", dispose, { once: true });
     ctx.onCleanup?.(dispose);
@@ -14951,10 +15930,88 @@ ${gate} .webcast-chatroom___list ~ .webcast-chatroom___list .webcast-chatroom___
   }
 
   // src/packages/ChatPurify/module.js
+  function readChatWidth(ctx, store) {
+    const s = typeof ctx?.getSettings === "function" ? ctx.getSettings() : typeof store?.getSettings === "function" ? store.getSettings() : {};
+    return normalizeChatWidth(s?.chatWidth);
+  }
+  function writeChatWidth(ctx, store, rawVal) {
+    const normalized = normalizeChatWidth(rawVal);
+    if (typeof ctx?.setSetting === "function") return ctx.setSetting("chatWidth", normalized);
+    if (typeof store?.setSetting === "function") return store.setSetting("chatWidth", normalized);
+    return normalized;
+  }
+  function createChatWidthInfoRow(container, ctx = {}) {
+    const ui = ctx.ui;
+    const store = ctx.storage || storage;
+    const doc = container?.ownerDocument || (typeof document !== "undefined" ? document : null);
+    if (!doc || typeof ui?.el !== "function") {
+      return null;
+    }
+    const labelWrap = ui.el(
+      "div",
+      { className: "dyex-label-wrap" },
+      ui.el("span", { className: "dyex-label", text: "\u53F3\u4FA7\u804A\u5929\u680F\u5BBD\u5EA6" }),
+      ui.el("span", {
+        className: "dyex-desc",
+        text: `\u5C06\u9F20\u6807\u79FB\u81F3\u804A\u5929\u680F\u5DE6\u8FB9\u7F18\u6309\u4F4F\u5DE6\u53F3\u62D6\u52A8\u5373\u53EF\u8FDE\u7EED\u8C03\u8282\uFF08${CHAT_WIDTH_MIN}\u2013${CHAT_WIDTH_MAX}px\uFF09`
+      })
+    );
+    const valEl = ui.el("span", {
+      className: "dyex-val",
+      dataset: { role: "chat-width-value" }
+    });
+    const resetBtn = typeof ui.createButton === "function" ? ui.createButton({
+      label: "\u6062\u590D\u9ED8\u8BA4",
+      size: "sm",
+      title: "\u6062\u590D\u6296\u97F3\u539F\u751F\u804A\u5929\u680F\u5BBD\u5EA6"
+    }) : ui.el("button", {
+      type: "button",
+      className: "dyex-btn dyex-btn-sm",
+      text: "\u6062\u590D\u9ED8\u8BA4",
+      title: "\u6062\u590D\u6296\u97F3\u539F\u751F\u804A\u5929\u680F\u5BBD\u5EA6"
+    });
+    const ctrl = ui.el("div", { className: "dyex-row-inline" }, valEl, resetBtn);
+    const row = ui.el("div", { className: "dyex-row" }, labelWrap, ctrl);
+    row.key = "chatWidth";
+    const syncUi = (rawWidth) => {
+      const w = normalizeChatWidth(rawWidth);
+      const isDefault = w === CHAT_WIDTH_DEFAULT;
+      if (isDefault) {
+        const measured = getActiveChatPurify()?.getCurrentChatWidth?.() || measureCurrentChatWidth(doc);
+        valEl.textContent = "\u9ED8\u8BA4";
+        valEl.title = measured > 0 ? `\u8DDF\u968F\u9875\u9762\u9ED8\u8BA4\uFF08\u5F53\u524D\u7EA6 ${measured}px\uFF09` : "\u8DDF\u968F\u9875\u9762\u9ED8\u8BA4\u5BBD\u5EA6";
+      } else {
+        valEl.textContent = `${w}px`;
+        valEl.title = `\u5F53\u524D\u5DF2\u624B\u52A8\u62D6\u62FD\u8BBE\u4E3A ${w}px`;
+      }
+      resetBtn.disabled = isDefault;
+    };
+    resetBtn.addEventListener("click", () => {
+      getActiveChatPurify()?.setChatWidthPreview?.(null);
+      const saved = writeChatWidth(ctx, store, CHAT_WIDTH_DEFAULT);
+      syncUi(saved);
+    });
+    syncUi(readChatWidth(ctx, store));
+    const onSettingChangeFn = typeof ctx.onSettingChange === "function" ? ctx.onSettingChange : typeof store?.onSettingChange === "function" ? store.onSettingChange : null;
+    const offSetting = onSettingChangeFn ? onSettingChangeFn((key, value) => {
+      if (key === "chatWidth") syncUi(value);
+    }) : null;
+    const cleanup = () => {
+      if (typeof ctx.onSettingChange !== "function") {
+        offSetting?.();
+      }
+    };
+    ctx.onCleanup?.(cleanup);
+    if (typeof ctx.onCleanup !== "function" && ctx.signal && typeof ctx.signal.addEventListener === "function") {
+      ctx.signal.addEventListener("abort", cleanup, { once: true });
+    }
+    return row;
+  }
   function renderChatPurifyPanel(container, ctx = {}) {
     const ui = ctx.ui;
     if (!ui) return;
-    container.append(
+    const widthRow = createChatWidthInfoRow(container, ctx);
+    const rows = [
       ui.createSwitchRow({
         label: "\u7CBE\u7B80\u7528\u6237\u540D\u524D\u7F00\u5FBD\u7AE0",
         desc: "\u9690\u85CF\u8D22\u5BCC\u7B49\u7EA7 / \u7C89\u4E1D\u56E2 / \u623F\u7BA1\u7B49\u524D\u7F00\u56FE\u6807\uFF0C\u4FDD\u7559\u6D88\u606F\u6B63\u6587\u8868\u60C5",
@@ -14964,7 +16021,12 @@ ${gate} .webcast-chatroom___list ~ .webcast-chatroom___list .webcast-chatroom___
         label: "\u9690\u85CF\u53F3\u4FA7\u699C\u5355\u5E76\u62C9\u9AD8\u516C\u5C4F",
         desc: "\u9690\u85CF\u53F3\u4FA7\u9876\u90E8\u89C2\u4F17\u699C\u4E0E\u6D3B\u52A8\u6A2A\u5E45\uFF0C\u8BA9\u516C\u5C4F\u5217\u8868\u5360\u6EE1\u7EB5\u5411\u7A7A\u95F4",
         key: "chatExpandHeight"
-      }),
+      })
+    ];
+    if (widthRow) {
+      rows.push(widthRow);
+    }
+    rows.push(
       ui.createSwitchRow({
         label: "\u9690\u85CF\u5E95\u90E8\u72EC\u7ACB\u8FDB\u573A\u6761",
         desc: "\u76F4\u63A5\u9690\u85CF\u516C\u5C4F\u5E95\u90E8\u72EC\u7ACB\u300Cxxx \u6765\u4E86\u300D\u8FDB\u573A\u98D8\u6761\u533A",
@@ -14990,6 +16052,7 @@ ${gate} .webcast-chatroom___list ~ .webcast-chatroom___list .webcast-chatroom___
         ]
       })
     );
+    container.append(...rows);
   }
   var module_default7 = defineModule({
     id: "chat-purify",
@@ -15000,6 +16063,11 @@ ${gate} .webcast-chatroom___list ~ .webcast-chatroom___list .webcast-chatroom___
     settings: {
       chatStripBadges: { type: "boolean", default: false },
       chatExpandHeight: { type: "boolean", default: false },
+      chatWidth: {
+        type: "number",
+        default: CHAT_WIDTH_DEFAULT,
+        normalize: normalizeChatWidth
+      },
       chatHideBottomEntryBar: { type: "boolean", default: false },
       chatHideLikeShare: { type: "boolean", default: false },
       chatHideScoreIntimacy: { type: "boolean", default: false },
@@ -17933,7 +19001,7 @@ header [data-e2e*="unread" i],
   }
   function renderAboutSection(container, ctx) {
     const ui = ctx.ui;
-    const version = ctx.version || "0.2.4";
+    const version = ctx.version || "0.2.5";
     const activeModules = ctx.registry?.getActiveModules?.() || [];
     const preemptedModules = ctx.registry?.getPreemptedModules?.() || [];
     const currentRoute = ctx.router?.getCurrentRoute?.() || ctx.route || null;
@@ -25029,7 +26097,7 @@ header [data-e2e*="unread" i],
     if (route.type === "search") return { text: "\u641C\u7D22\u9875", isRoom: false };
     return { text: "\u975E\u623F\u95F4\u9875", isRoom: false };
   }
-  function getTargetMountParent2(doc) {
+  function getTargetMountParent3(doc) {
     if (!doc) return null;
     const fsEl = doc.fullscreenElement || doc.webkitFullscreenElement || null;
     if (fsEl && isElement(fsEl) && fsEl.tagName !== "VIDEO" && fsEl.tagName !== "IFRAME") {
@@ -25174,7 +26242,7 @@ header [data-e2e*="unread" i],
     shadowRoot.appendChild(root);
     function syncHostParent() {
       if (disposed) return;
-      const target = getTargetMountParent2(document);
+      const target = getTargetMountParent3(document);
       if (!target) return;
       if (host.parentNode !== target) {
         try {
@@ -31830,7 +32898,7 @@ header [data-e2e*="unread" i],
   }
 
   // src/main.js
-  var VERSION = true ? "0.2.4" : "0.2.4";
+  var VERSION = true ? "0.2.5" : "0.2.5";
   try {
     const initialHref = win?.location?.href || (typeof location !== "undefined" ? location.href : "");
     const earlyRoute = parseLiveRoute(initialHref);

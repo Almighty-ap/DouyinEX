@@ -7,7 +7,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Tampermonkey-✔-499C3B?style=for-the-badge&logo=tampermonkey&logoColor=white" />
-  <img src="https://img.shields.io/badge/version-0.2.4-fe2c55?style=for-the-badge" />
+  <img src="https://img.shields.io/badge/version-0.2.5-fe2c55?style=for-the-badge" />
   <img src="https://img.shields.io/badge/UserScript-ES2020-fe2c55?style=for-the-badge" />
   <img src="https://img.shields.io/badge/抖音直播-live.douyin.com_%7C_www.douyin.com-000000?style=for-the-badge&logo=tiktok&logoColor=white" />
   <img src="https://img.shields.io/badge/License-MIT-2ea44f?style=for-the-badge" />
@@ -88,7 +88,7 @@ v0.2.0 重构了底层架构：使用 `src/core/` 模块注册表（支持 `repl
 - **画面悬浮弹幕**：接管抖音原生 `canvas` 渲染，用 DOM 复刻悬浮弹幕（保留轨道与颜色），失败时自动回退原生 `canvas`。外观默认跟随抖音自带「弹幕设置」面板（不透明度、显示区域、字号、移动速度），也可由「弹幕样式」模块覆盖。
 - **弹幕与公屏屏蔽**：支持关键词（一行一条，支持 `/正则/`）、用户等级下限、10 秒内重复弹幕去重、进场消息（含公屏「xxx 来了 / 加入了直播间」、底部独立浮条及顶部高等级进场横幅）过滤。
 - **公屏悬浮操作条与黑名单**：Shadow DOM 单实例悬浮操作条，支持 `+1`（800ms 冷却）、收藏、`@回复`、复制、屏蔽、拉黑（支持「当前房间」和「全局」两种作用域）；悬停时可暂停公屏自动滚底，滚轮仍可上下翻看。
-- **公屏深度净化**：隐藏财富等级/粉丝团/房管等前缀图标（保留正文表情）、顶部观众榜与活动横幅并自动拉高公屏、底部独立进场飘条、点赞/分享/推荐/关注等系统提示行；高流速直播间可切换占位隐藏以减少列表抖动。
+- **公屏深度净化**：隐藏财富等级/粉丝团/房管等前缀图标（保留正文表情）、顶部观众榜与活动横幅并自动拉高公屏、在直播间聊天栏左边缘按住左右拖拽连续调节宽度（240–600px，设置页支持一键恢复默认）、隐藏底部独立进场飘条、屏蔽点赞/分享/推荐/关注及加分/亲密度里程等系统提示行；高流速直播间可切换占位隐藏以减少列表抖动。
 - **弹幕样式与去炫彩底框**：去掉悬浮弹幕和右侧公屏的炫彩/渐变气泡底框，或自定义覆盖原生悬浮弹幕外观。
 - **重复弹幕聚合（×N）**：合并相似弹幕并显示计数，忽略大小写、全半角、空格与标点差异，字号按对数曲线增长且上限 40px。
 
@@ -161,7 +161,7 @@ DouyinEX/
 │   ├── common/              # 环境适配、DOM 工具、设置适配
 │   ├── lib/                 # 纯函数逻辑：流解析、过滤、弹幕轨道/合并/尾缀、音频增益、截帧、画面变换、备份等
 │   └── packages/            # 功能模块目录（Panel、PlaybackControl、VideoVisual、AudioBoost、CameraCapture、ChatOverlayBar 等）
-├── tests/                   # node:test 单元测试（27 个测试文件，266 条用例）
+├── tests/                   # node:test 单元测试（27 个测试文件，291 条用例）
 └── dist/douyinex.user.js    # 构建产物（安装使用的文件）
 ```
 
@@ -211,6 +211,18 @@ node --test tests/core-registry.test.js
 ---
 
 ## 更新日志
+
+### v0.2.5（2027-01-01）
+
+- **新增**：
+  - **右侧聊天栏左边缘拖拽调宽（[#4](https://github.com/Almighty-ap/DouyinEX/issues/4)）**：
+    - 鼠标移至直播间右侧聊天栏左边缘自动出现分界竖线高亮、跟随指尖的圆角抓手与 `ew-resize / col-resize` 光标，按住左键左右拖动即可连续、实时调节聊天栏宽度（`240–600px`，1px 精度、无档位吸附，无需打开设置面板），左侧播放器同步联动扩宽。
+    - 拖拽手柄挂载于独立 Open Shadow DOM（零侵入 React DOM），拖拽期间按 `rAF` 逐帧预览并显示实时像素胶囊，同时禁用文字选中、关闭宿主宽度缓动并拦截松手穿透点击，避免误选文字或误触播放器/聊天区；松手后一次性持久化保存（`chatWidth`），按 `Esc`、指针取消或窗口失焦时回滚至拖拽前宽度。
+    - 默认未调节态（`0`）零 CSS 注入以保持原生布局；严格守卫手动/全屏折叠聊天室（折叠归 `0px` 并自动隐藏手柄、展开恢复）、保留 `--layout-side-area-width` 侧边抽屉偏移与窄窗口下左侧播放器保护（自动弹性退让且零横向溢出），同时解除 `#chatroom` 内部 `min-width: 300px` 限制并保护公屏与底部输入栏。
+    - 在「弹幕与公屏 → 公屏深度净化」保留简明拖拽说明、当前宽度读数与一键「恢复默认」，完整兼容配置备份导入/导出与全局重置。
+- **验证情况**：
+  - 单元测试：`node --test tests/*.test.js`（27 个文件）291/291 通过，`node --check dist/douyinex.user.js` 通过。
+  - 隔离浏览器实机回归：覆盖非直播 `www.douyin.com` 零挂载、2K（`538px → 317px` / `240px` / `391px`）与 1080p（剧场 `403px → 277px`、普通模式 `277px → 333px`）悬停与连续拖拽、`Esc` 取消回滚且不误退剧场模式、`1280×720` 窄屏护栏、折叠/展开、刷新持久化、恢复默认及跨房清理。
 
 ### v0.2.4（2027-01-01）
 

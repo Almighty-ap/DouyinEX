@@ -13,6 +13,10 @@ export const BLACKLIST_GLOBAL_MAX = 500;
 export const BLACKLIST_ROOM_MAX = 200;
 export const BLACKLIST_MAX_ROOMS = 100;
 export const SAFE_HIDE_MODES = Object.freeze(["collapse", "visibility"]);
+export const CHAT_WIDTH_DEFAULT = 0; // 0 表示跟随抖音页面默认宽度
+export const CHAT_WIDTH_MIN = 240;
+export const CHAT_WIDTH_MAX = 600;
+export const CHAT_RESIZER_HANDLE_WIDTH = 10;
 
 const INVISIBLE_CHARS_RE = /[\u200b-\u200f\u202a-\u202e\ufeff]/g;
 const COLON_SPLIT_RE = /^([^：:]{1,48})[：:]\s*(.*)$/;
@@ -898,11 +902,191 @@ export function buildSafeHideModeCss(mode = "collapse", { includeSpamRule = fals
 }
 
 /**
+ * 规范化右侧聊天栏宽度配置（Issue #4）：
+ * - `0` / 空值 / 非正数 / 布尔值 / 非有限值统一归一为 `0`（跟随页面默认宽度）；
+ * - 正数按 1px 连续精度四舍五入并钳位至 `[CHAT_WIDTH_MIN, CHAT_WIDTH_MAX]`（240–600px，不吸附档位）。
+ */
+export function normalizeChatWidth(raw) {
+  if (raw === undefined || raw === null || raw === "" || typeof raw === "boolean") {
+    return CHAT_WIDTH_DEFAULT;
+  }
+  if (typeof raw === "string" && !raw.trim()) {
+    return CHAT_WIDTH_DEFAULT;
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) {
+    return CHAT_WIDTH_DEFAULT;
+  }
+  const rounded = Math.round(n);
+  return Math.min(CHAT_WIDTH_MAX, Math.max(CHAT_WIDTH_MIN, rounded));
+}
+
+/**
+ * 计算当前视口/容器下的安全拖拽宽度上下界（优先保护左侧播放器，避免窄窗口空拉或溢出）。
+ */
+export function computeChatWidthDragBounds({
+  viewportWidth = 1920,
+  containerWidth = 0,
+  leftMinWidth = 736,
+  gapWidth = 0,
+  sideAreaWidth = 0,
+  minWidth = CHAT_WIDTH_MIN,
+  maxWidth = CHAT_WIDTH_MAX,
+} = {}) {
+  const safeMin = Math.max(120, Math.round(Number.isFinite(Number(minWidth)) ? Number(minWidth) : CHAT_WIDTH_MIN));
+  const safeHardMax = Math.max(safeMin, Math.round(Number.isFinite(Number(maxWidth)) ? Number(maxWidth) : CHAT_WIDTH_MAX));
+
+  let effectiveMax = safeHardMax;
+
+  const vw = Number(viewportWidth);
+  if (Number.isFinite(vw) && vw > 0) {
+    effectiveMax = Math.min(effectiveMax, Math.floor(vw * 0.45));
+  }
+
+  const cw = Number(containerWidth);
+  const lMin = Number.isFinite(Number(leftMinWidth)) && Number(leftMinWidth) > 0 ? Number(leftMinWidth) : 0;
+  const gap = Number.isFinite(Number(gapWidth)) && Number(gapWidth) > 0 ? Number(gapWidth) : 0;
+  const side = Number.isFinite(Number(sideAreaWidth)) && Number(sideAreaWidth) > 0 ? Number(sideAreaWidth) : 0;
+  if (Number.isFinite(cw) && cw > 0 && lMin > 0) {
+    effectiveMax = Math.min(effectiveMax, Math.floor(cw - lMin - gap - side));
+  }
+
+  return {
+    min: safeMin,
+    max: Math.max(safeMin, effectiveMax),
+  };
+}
+
+/**
+ * 根据指针水平位移计算右侧聊天栏连续目标宽度（1px 精度、不吸附档位）：
+ * - 向右拖动（`currentClientX > startClientX`）使右侧聊天栏变窄；
+ * - 向左拖动（`currentClientX < startClientX`）使右侧聊天栏变宽。
+ */
+export function computeDraggedChatWidth({
+  startWidth,
+  startClientX,
+  currentClientX,
+  bounds = { min: CHAT_WIDTH_MIN, max: CHAT_WIDTH_MAX },
+} = {}) {
+  const min = Number.isFinite(Number(bounds?.min)) ? Math.round(Number(bounds.min)) : CHAT_WIDTH_MIN;
+  const max = Math.max(
+    min,
+    Number.isFinite(Number(bounds?.max)) ? Math.round(Number(bounds.max)) : CHAT_WIDTH_MAX
+  );
+  const baseW = Number(startWidth);
+  const sx = Number(startClientX);
+  const cx = Number(currentClientX);
+  if (!Number.isFinite(baseW) || !Number.isFinite(sx) || !Number.isFinite(cx)) {
+    return { width: min, rawWidth: min, clamped: "min" };
+  }
+  const rawWidth = Math.round(baseW + (sx - cx));
+  if (rawWidth <= min) {
+    return { width: min, rawWidth, clamped: rawWidth < min ? "min" : null };
+  }
+  if (rawWidth >= max) {
+    return { width: max, rawWidth, clamped: rawWidth > max ? "max" : null };
+  }
+  return { width: rawWidth, rawWidth, clamped: null };
+}
+
+/**
+ * 计算聊天栏左边缘拖拽手柄的视口固定定位矩形；聊天栏折叠或不可见时返回 `visible: false`。
+ */
+export function computeResizerHandleRect({
+  chatRect,
+  viewport = { width: 1920, height: 1080 },
+  handleWidth = CHAT_RESIZER_HANDLE_WIDTH,
+  minChatWidth = 20,
+  minChatHeight = 60,
+} = {}) {
+  const hw = Math.max(4, Math.round(Number(handleWidth) || CHAT_RESIZER_HANDLE_WIDTH));
+  const vw = Math.max(0, toNum(viewport?.width, 0));
+  const vh = Math.max(0, toNum(viewport?.height, 0));
+  const chat = normalizeRect(chatRect);
+
+  if (
+    vw <= 0 ||
+    vh <= 0 ||
+    chat.width < minChatWidth ||
+    chat.height < minChatHeight ||
+    chat.right <= 0 ||
+    chat.left >= vw ||
+    chat.bottom <= 0 ||
+    chat.top >= vh
+  ) {
+    return { visible: false, left: 0, top: 0, width: hw, height: 0 };
+  }
+
+  const top = Math.max(0, Math.round(chat.top));
+  const bottom = Math.min(vh, Math.round(chat.bottom));
+  const height = Math.max(0, bottom - top);
+  if (height < minChatHeight) {
+    return { visible: false, left: 0, top: 0, width: hw, height: 0 };
+  }
+
+  const left = clamp(Math.round(chat.left - hw / 2), 0, Math.max(0, vw - hw));
+  return { visible: true, left, top, width: hw, height };
+}
+
+/**
+ * Issue #4：生成右侧聊天栏自定义宽度 CSS（零哈希类名）：
+ * - `0`（默认）返回空串，对原页面零注入、零影响；
+ * - 严格守卫折叠态（`#chatroom` 隐藏时不命中），避免破坏全屏自动折叠或手动折叠；
+ * - 保留抖音原生 `--layout-side-area-width` 侧边抽屉偏移；
+ * - 使用 `flex-shrink: 1` + `min-width: 240px` + `min(<width>, 45vw)`，在窄窗口下优先保护左侧播放器，
+ *   不产生整页水平滚动条；
+ * - 同步解除 `#chatroom > div` 的 `min-width: 300px` 锁死，并保护公屏列表与底部输入栏不溢出。
+ */
+export function buildChatWidthCss(rawWidth = CHAT_WIDTH_DEFAULT) {
+  const width = normalizeChatWidth(rawWidth);
+  if (width === CHAT_WIDTH_DEFAULT) return "";
+
+  const activeRightBar =
+    "#RightBackgroundLayout:has(> #chatroom)" +
+    ':not(:has(> #chatroom[style*="display: none" i]))' +
+    ':not(:has(> #chatroom[style*="display:none" i]))';
+
+  return `/* Issue #4: 自定义右侧聊天栏宽度（零哈希类名，保留折叠态、侧边抽屉偏移与窄视口保护） */
+${activeRightBar} {
+  --dyex-chat-width: clamp(${CHAT_WIDTH_MIN}px, min(${width}px, 45vw), ${CHAT_WIDTH_MAX}px);
+  width: calc(var(--dyex-chat-width) + var(--layout-side-area-width, 0px)) !important;
+  flex-grow: 0 !important;
+  flex-shrink: 1 !important;
+  flex-basis: calc(var(--dyex-chat-width) + var(--layout-side-area-width, 0px)) !important;
+  min-width: calc(${CHAT_WIDTH_MIN}px + var(--layout-side-area-width, 0px)) !important;
+  max-width: calc(var(--dyex-chat-width) + var(--layout-side-area-width, 0px)) !important;
+}
+
+${activeRightBar} > #chatroom > div {
+  min-width: 0 !important;
+}
+
+#RightBackgroundLayout .webcast-chatroom,
+#RightBackgroundLayout .webcast-chatroom___list,
+#RightBackgroundLayout .webcast-chatroom___input-container {
+  max-width: 100% !important;
+  box-sizing: border-box !important;
+}
+
+#RightBackgroundLayout .webcast-chatroom___input-container,
+#RightBackgroundLayout .webcast-chatroom___input-container .editor-kit-container,
+#RightBackgroundLayout .webcast-chatroom___input-container [contenteditable="true"] {
+  min-width: 0 !important;
+}
+
+#RightBackgroundLayout .webcast-chatroom___item {
+  max-width: 100% !important;
+  overflow-wrap: anywhere;
+}`;
+}
+
+/**
  * 按当前配置合成 `ChatPurify` 全部 Light DOM CSS。
  */
 export function buildChatPurifyCss({
   chatStripBadges = false,
   chatExpandHeight = false,
+  chatWidth = CHAT_WIDTH_DEFAULT,
   chatHideBottomEntryBar = false,
   chatHideLikeShare = false,
   chatHideScoreIntimacy = false,
@@ -911,6 +1095,8 @@ export function buildChatPurifyCss({
   const parts = [];
   if (chatStripBadges) parts.push(buildStripBadgesCss());
   if (chatExpandHeight) parts.push(buildExpandChatHeightCss());
+  const widthCss = buildChatWidthCss(chatWidth);
+  if (widthCss) parts.push(widthCss);
   if (chatHideBottomEntryBar) parts.push(buildHideBottomEntryBarCss());
   const hideCss = buildSafeHideModeCss(chatSafeHideMode, {
     includeSpamRule: !!(chatHideLikeShare || chatHideScoreIntimacy),
