@@ -2,8 +2,9 @@
  * F025 — 4 层防卡顿 / 防后台暂停保活模块：
  * - Layer 1: 委托 `ctx.earlyHooks.enableKeepalive()` / `disableKeepalive()` 伪装可见性，
  *            同时保留 `isRealDocumentFocused()` 供弹幕层与快捷键系统使用；
- * - Layer 2: 周期性轻量保活脉冲（仅在失焦或空闲时触发，绝不阻断或抢占用户交互）；
- * - Layer 3: 语义识别抖音「继续观看 / 仍在观看吗」挂机提示弹窗并安全自动点击；
+ * - Layer 2: 无合成鼠标/点击事件的周期性健康巡检（兜底复检挂机弹窗与非人工暂停续播，
+ *            严禁向播放器容器派发合成 mousemove/click 等干扰控制栏自动隐藏与鼠标交互的事件）；
+ * - Layer 3: 语义识别抖音「继续观看 / 仍在观看吗」挂机提示弹窗并安全自动点击（严格排除播放器控制栏与顶/底栏）；
  * - Layer 4: 追踪播放器内可信人工操作时间戳 + `<video>` `pause` 监听，
  *            经纯函数分类器严格区分用户主动暂停与后台/空闲自动暂停，仅对后者带退避自动续播。
  */
@@ -23,7 +24,6 @@ import {
 } from "../../lib/keepalive.js";
 
 const ACTIVITY_INTERVAL_MS = 25000;
-const IDLE_PULSE_THRESHOLD_MS = 20000;
 const SCAN_INTERVAL_MS = 2000;
 const CONTINUE_CLICK_COOLDOWN_MS = 3000;
 const RESUME_DEBOUNCE_MS = 250;
@@ -80,6 +80,21 @@ function isInsideExcludedArea(node) {
   return false;
 }
 
+/** Layer 3 挂机弹窗自动点击的额外禁区：严禁误点播放器控制栏、顶栏主播区或底栏 */
+function isInsideContinueExcludedArea(node) {
+  if (isInsideExcludedArea(node)) return true;
+  try {
+    if (
+      node.closest(
+        ".douyin-player-controls, .xgplayer-controls, .douyin-player-controls-inner, #PlayerControlLayout, #HeaderLayout, #room_info_bar, #BottomLayout"
+      )
+    ) {
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
 function isVisibleElement(node) {
   if (!isElement(node)) return false;
   try {
@@ -117,7 +132,11 @@ function findBestContinueButton(doc) {
   let bestScore = 0;
 
   const inspectContainer = (container, inOverlay) => {
-    if (!isElement(container) || isInsideExcludedArea(container) || !isVisibleElement(container)) {
+    if (
+      !isElement(container) ||
+      isInsideContinueExcludedArea(container) ||
+      !isVisibleElement(container)
+    ) {
       return;
     }
     const contextText = (container.textContent || "").replace(/\s+/g, " ").trim();
@@ -126,7 +145,7 @@ function findBestContinueButton(doc) {
 
     const clickables = container.querySelectorAll('button, [role="button"], a, div, span');
     for (const el of clickables) {
-      if (!isElement(el) || !isVisibleElement(el)) continue;
+      if (!isElement(el) || isInsideContinueExcludedArea(el) || !isVisibleElement(el)) continue;
       // 跳过含大量子元素的容器节点，仅考察紧凑按钮节点
       if (el.children.length > 2) continue;
       const label = (el.textContent || "").replace(/\s+/g, " ").trim();
@@ -155,7 +174,7 @@ function findBestContinueButton(doc) {
     try {
       const buttons = playerRoot.querySelectorAll('button, [role="button"]');
       for (const btn of buttons) {
-        if (!isElement(btn) || isInsideExcludedArea(btn) || !isVisibleElement(btn)) continue;
+        if (!isElement(btn) || isInsideContinueExcludedArea(btn) || !isVisibleElement(btn)) continue;
         const label = (btn.textContent || "").replace(/\s+/g, " ").trim();
         if (!label || label.length > 24) continue;
 
@@ -221,7 +240,7 @@ export default defineModule({
 
       const mainRow = ui.createSwitchRow({
         label: "启用 4 层后台保活",
-        desc: "防切标签后台降帧或自动暂停，保留真实焦点状态供弹幕与快捷键判定",
+        desc: "防切标签后台降帧或自动暂停，无合成鼠标/点击干扰播放器控制栏，保留真实焦点判定",
         key: "keepalive",
         onChange(enabled) {
           syncEarlyHook(ctx, enabled);
@@ -448,29 +467,16 @@ export default defineModule({
       video.addEventListener("playing", onPlaying, { signal: layerSignal });
     };
 
-    // Layer 2: 轻量级非阻塞保活脉冲（仅在后台失焦或长期空闲时发送）
+    // Layer 2: 无合成鼠标/点击事件的周期性健康巡检（不向播放器派发 mousemove/click，避免唤起控制栏）
     const pulseActivity = () => {
       const s = readSettings();
       if (signal.aborted || !s.keepalive) return;
 
       const now = Date.now();
       const focused = getRealFocused(ctx);
-      const idleLongEnough = !lastRealUserActionAt || now - lastRealUserActionAt >= IDLE_PULSE_THRESHOLD_MS;
 
-      if (!focused || idleLongEnough) {
-        const container = ctx.player?.getPlayerContainer?.() || document.querySelector(".douyin-player");
-        if (isElement(container)) {
-          try {
-            container.dispatchEvent(
-              new MouseEvent("mousemove", {
-                bubbles: true,
-                cancelable: false,
-                clientX: 0,
-                clientY: 0,
-              })
-            );
-          } catch {}
-        }
+      if (typeof ctx.earlyHooks?.isKeepaliveEnabled === "function" && !ctx.earlyHooks.isKeepaliveEnabled()) {
+        syncEarlyHook(ctx, true);
       }
 
       if (s.keepaliveClickContinue) {

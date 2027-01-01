@@ -13,6 +13,10 @@ import {
   buildCleanPurifyCss,
   isLotteryShortTouchNode,
   syncShortTouchVisibility,
+  PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR,
+  isProtectedRoomInfoBarSlot,
+  isPlayerTopRightActivityBadge,
+  syncPlayerTopRightBadges,
   isProtectedRoomContent,
   classifyPassiveLoginPrompt,
   classifyCloseJumpOverlay,
@@ -23,6 +27,7 @@ import { createHotkeyManager } from "../src/core/hotkey.js";
 import { createEventBus, EVENTS } from "../src/core/eventBus.js";
 import { createStorage, createMemoryBackend } from "../src/core/storage.js";
 import cleanPurifyModule from "../src/packages/CleanPurify/module.js";
+import { mountCleanPurify } from "../src/packages/CleanPurify/CleanPurify.js";
 import disableCloseJumpModule from "../src/packages/DisableCloseJump/module.js";
 import hotkeySettingsModule from "../src/packages/HotkeySettings/module.js";
 import {
@@ -46,6 +51,7 @@ function createEl(tag, attrs = {}, children = []) {
     children: [],
     parentElement: null,
     isConnected: true,
+    matches: () => false,
     _text: typeof attrMap.text === "string" ? attrMap.text : "",
     get textContent() {
       if (this.children.length === 0) return this._text;
@@ -57,6 +63,16 @@ function createEl(tag, attrs = {}, children = []) {
       if (name === "id") return this.id || null;
       if (name === "class") return this.className || null;
       return name in this.attributes ? String(this.attributes[name]) : null;
+    },
+    setAttribute(name, val) {
+      this.attributes[name] = String(val);
+      if (name === "id") this.id = String(val);
+      if (name === "class") this.className = String(val);
+    },
+    removeAttribute(name) {
+      delete this.attributes[name];
+      if (name === "id") this.id = "";
+      if (name === "class") this.className = "";
     },
   };
 
@@ -652,9 +668,307 @@ test("v0.2.3 回归：内部 CLEAN_*_CSS 常量不再对外导出", async () => 
     "CLEAN_GIFT_EFFECTS_CSS",
     "CLEAN_DYNAMIC_BG_CSS",
     "CLEAN_PK_AND_ACTIVITY_CSS",
+    "CLEAN_PLAYER_TOP_RIGHT_BADGES_CSS",
     "CLEAN_SHORT_TOUCH_CSS",
     "CLEAN_TOP_NAV_NOTICE_CSS",
   ]) {
     assert.equal(name in mod, false, `${name} 不应继续对外导出`);
   }
+});
+
+// ==================== 6. Issue #6 播放器右上角排行榜/PK/活动标识精准可配置隐藏 ====================
+
+test("Issue #6: buildCleanPurifyCss 支持独立开关 hidePlayerTopRightBadges，不误伤底栏/礼物特效/小黄车且零哈希类名", () => {
+  assert.equal(buildCleanPurifyCss({ hidePlayerTopRightBadges: false }), "");
+
+  const onlyTopRight = buildCleanPurifyCss({ hidePlayerTopRightBadges: true });
+  assert.ok(onlyTopRight.includes("#room_info_bar"));
+  assert.ok(onlyTopRight.includes('[data-e2e="hour-rank-entrance"]'));
+  assert.ok(onlyTopRight.includes('[data-e2e="game-rank-entrance"]'));
+  assert.ok(onlyTopRight.includes('[data-e2e="exhibition-banner"]'));
+  assert.ok(onlyTopRight.includes('iframe[src*="live_pc_indicator_container"]'));
+  assert.ok(onlyTopRight.includes(`[${PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR}="1"]`));
+  assert.ok(onlyTopRight.includes('[data-e2e="rooom-info-bar-anchor"]'), "CSS 必须通过 :not(:has(...)) 保护左侧主播信息区");
+  // 独立开启时绝不误伤底栏、礼物特效、小黄车与短触区
+  assert.equal(onlyTopRight.includes("#BottomLayout"), false);
+  assert.equal(onlyTopRight.includes("#GiftEffectLayout"), false);
+  assert.equal(onlyTopRight.includes("#EcmoCardLayout"), false);
+  assert.equal(onlyTopRight.includes("#ShortTouchLayout"), false);
+
+  // 绝不包含真实直播间抓包中出现的随机 Webpack 哈希类名
+  for (const hashCls of ["okqvVSXQ", "Le05kxO_", "u0CSdkDJ", "fEQMf59B", "F4gIvJUc", "WDEuOF0B"]) {
+    assert.equal(onlyTopRight.includes(hashCls), false, `不得硬编码随机哈希类名 ${hashCls}`);
+  }
+
+  // 收窄校验：绝不使用宽泛父级 `> :has([data-e2e...])` 整槽隐藏规则，且 iframe 包装槽规则必须排除含 button/a/svg/分享/举报/观众/聊天的混合槽位
+  assert.equal(
+    onlyTopRight.includes('> :has([data-e2e$="-rank-entrance"'),
+    false,
+    "不得用宽泛父级 :has([data-e2e...]) 误杀同槽常规控件"
+  );
+  assert.ok(
+    onlyTopRight.includes(":not(:has(button, a, [role=\"button\"], svg,"),
+    "iframe 包装槽规则必须排除含按钮/链接/SVG/受保护控件的混合槽位"
+  );
+
+  // 与 hidePkAndActivity / simpleMode 协同生效
+  assert.ok(buildCleanPurifyCss({ hidePkAndActivity: true }).includes('[data-e2e="game-rank-entrance"]'));
+  assert.ok(buildCleanPurifyCss({ simpleMode: true }).includes('iframe[src*="live_pc_indicator_container"]'));
+});
+
+test("Issue #6: syncPlayerTopRightBadges 精准隐藏右上角榜单/展馆/活动 iframe/PK 标识并严格保护主播信息与常规控件，支持即时恢复与动态更新", () => {
+  const backBtn = createEl("div", { "data-e2e": "fullscreen-back" });
+  const anchorInfo = createEl("div", { class: "__leftContainer" }, [
+    createEl("div", { "data-e2e": "rooom-info-bar-anchor", text: "看海老师 175.3万本场点赞" }),
+    createEl("button", { "data-e2e": "live-followbutton", text: "关注 G" }),
+  ]);
+  const leftGroup = createEl("div", { class: "left-slot" }, [backBtn, anchorInfo]);
+
+  const hourRank = createEl("div", { "data-e2e": "hour-rank-entrance", text: "小时榜 100+ 人气榜 100+" });
+  const gameRank = createEl("div", { "data-e2e": "game-rank-entrance", text: "英雄联盟主播 第13名" });
+  const exhibition = createEl("div", { "data-e2e": "exhibition-banner" }, [
+    createEl("div", {}, [
+      createEl("iframe", {
+        src: "https://lf-normal-gr-sourcecdn.bytegecko.com/obj/byte-gurd-source-gr/webcast/mono/h5/live_pc_indicator_container_douyin/index.html",
+      }),
+    ]),
+  ]);
+  // 无 data-e2e 的跨年/活动 iframe 卡片（真实房 141601416352 实测形态）
+  const activityIframeCard = createEl("div", {}, [
+    createEl("div", {}, [
+      createEl("iframe", {
+        src: "https://lf-normal-gr-sourcecdn.bytegecko.com/obj/byte-gurd-source-gr/webcast/mono/h5/live_pc_indicator_container_douyin/activity.html",
+      }),
+    ]),
+  ]);
+  // 无 data-e2e 且无 iframe 的动态 PK / 活动文案卡片
+  const dynamicPkBadge = createEl("div", { text: "PK连胜 3连胜" });
+  // 假设右侧并存的常规用户操作控件（分享/举报/在线观众）——绝不可误伤
+  const shareBtn = createEl("button", { "aria-label": "分享", text: "分享" });
+  const audienceBadge = createEl("div", { text: "在线观众" });
+
+  const rightGroup = createEl("div", { class: "right-slot" }, [
+    hourRank,
+    gameRank,
+    exhibition,
+    activityIframeCard,
+    dynamicPkBadge,
+    shareBtn,
+    audienceBadge,
+  ]);
+  const roomInfoBar = createEl("div", { id: "room_info_bar" }, [leftGroup, rightGroup]);
+
+  assert.equal(isProtectedRoomInfoBarSlot(leftGroup), true);
+  assert.equal(isProtectedRoomInfoBarSlot(shareBtn), true);
+  assert.equal(isProtectedRoomInfoBarSlot(audienceBadge), true);
+  assert.equal(isPlayerTopRightActivityBadge(hourRank).matched, true);
+  assert.equal(isPlayerTopRightActivityBadge(gameRank).matched, true);
+  assert.equal(isPlayerTopRightActivityBadge(exhibition).matched, true);
+  assert.equal(isPlayerTopRightActivityBadge(activityIframeCard).matched, true);
+  assert.equal(isPlayerTopRightActivityBadge(dynamicPkBadge).matched, true);
+  assert.equal(isPlayerTopRightActivityBadge(leftGroup).matched, false);
+  assert.equal(isPlayerTopRightActivityBadge(shareBtn).matched, false);
+  assert.equal(isPlayerTopRightActivityBadge(audienceBadge).matched, false);
+
+  const hiddenSet = new Set();
+
+  // 1. 开启：精准标记 5 个活动/榜单/PK 徽章，不动行内 style.display，不误伤左侧与常规按钮
+  syncPlayerTopRightBadges(roomInfoBar, { enabled: true, hiddenSet });
+  for (const badge of [hourRank, gameRank, exhibition, activityIframeCard, dynamicPkBadge]) {
+    assert.equal(badge.getAttribute(PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR), "1");
+    assert.equal(badge.style.display, undefined, "不得覆写行内 style.display");
+  }
+  assert.equal(leftGroup.getAttribute(PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR), null);
+  assert.equal(shareBtn.getAttribute(PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR), null);
+  assert.equal(audienceBadge.getAttribute(PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR), null);
+
+  // 2. 动态插入新闪动标识（如「解锁七彩祥云 1.4/20」）并复用旧槽位为普通控件
+  const dynamicUnlock = createEl("div", { text: "解锁七彩祥云 1.4/20" });
+  dynamicUnlock.parentElement = rightGroup;
+  rightGroup.children.push(dynamicUnlock);
+  dynamicPkBadge._text = "分享"; // 模拟槽位复用到受保护按钮
+  syncPlayerTopRightBadges(roomInfoBar, { enabled: true, hiddenSet });
+  assert.equal(dynamicUnlock.getAttribute(PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR), "1");
+  assert.equal(
+    dynamicPkBadge.getAttribute(PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR),
+    null,
+    "槽位复用为常规按钮后必须解除隐藏属性"
+  );
+
+  // 3. 关闭：即时清除所有隐藏属性，完整恢复原生显示
+  syncPlayerTopRightBadges(roomInfoBar, { enabled: false, hiddenSet });
+  for (const node of [hourRank, gameRank, exhibition, activityIframeCard, dynamicUnlock]) {
+    assert.equal(node.getAttribute(PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR), null);
+  }
+  assert.equal(hiddenSet.size, 0);
+});
+
+test("Issue #6: CleanPurify 模块声明 hidePlayerTopRightBadges 且开关切换即时同步 CSS 与 DOM 属性", () => {
+  assert.equal(cleanPurifyModule.settings.hidePlayerTopRightBadges?.type, "boolean");
+  assert.equal(cleanPurifyModule.settings.hidePlayerTopRightBadges?.default, false);
+
+  const leftGroup = createEl("div", {}, [
+    createEl("div", { "data-e2e": "rooom-info-bar-anchor", text: "测试主播" }),
+  ]);
+  const rankBadge = createEl("div", { "data-e2e": "game-rank-entrance", text: "游戏主播热度 第2名" });
+  const rightGroup = createEl("div", {}, [rankBadge]);
+  const roomInfoBar = createEl("div", { id: "room_info_bar" }, [leftGroup, rightGroup]);
+
+  const appliedStyles = new Map();
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    head: {},
+    body: null,
+    getElementById: (id) => (id === "room_info_bar" ? roomInfoBar : null),
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+  };
+
+  const storage = createStorage({
+    backend: createMemoryBackend(),
+    schema: cleanPurifyModule.settings,
+  });
+  const ac = new AbortController();
+  const cleanups = [];
+
+  try {
+    mountCleanPurify({
+      signal: ac.signal,
+      getSettings: () => storage.getSettings(),
+      setSetting: (k, v) => storage.setSetting(k, v),
+      onSettingChange: (fn) => storage.onSettingChange(fn),
+      onCleanup: (fn) => cleanups.push(fn),
+      setInterval: () => 0,
+      waitFor: async () => null,
+      styles: {
+        applyStyle: (_head, id, css) => appliedStyles.set(id, css),
+        removeStyle: (_head, id) => appliedStyles.delete(id),
+      },
+    });
+
+    // 默认关闭：无样式注入、无隐藏属性
+    assert.equal(appliedStyles.has("dyex-clean-purify"), false);
+    assert.equal(rankBadge.getAttribute(PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR), null);
+
+    // 实时开启：立即注入样式并标记目标节点，保留左侧主播区
+    storage.setSetting("hidePlayerTopRightBadges", true);
+    assert.ok(appliedStyles.get("dyex-clean-purify")?.includes("#room_info_bar"));
+    assert.equal(rankBadge.getAttribute(PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR), "1");
+    assert.equal(leftGroup.getAttribute(PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR), null);
+
+    // 实时关闭：立即撤销样式与隐藏属性
+    storage.setSetting("hidePlayerTopRightBadges", false);
+    assert.equal(appliedStyles.has("dyex-clean-purify"), false);
+    assert.equal(rankBadge.getAttribute(PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR), null);
+  } finally {
+    ac.abort();
+    while (cleanups.length) cleanups.pop()();
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  }
+});
+
+test("Issue #6 同槽混合边界回归：活动徽章与分享/举报/在线人数/展开聊天/未知按钮嵌在同一槽位时绝不误藏整槽，仅精准隐藏徽章子项", () => {
+  const leftGroup = createEl("div", {}, [
+    createEl("div", { "data-e2e": "rooom-info-bar-anchor", text: "主播A" }),
+  ]);
+
+  // 混合槽 1：小时榜 + 分享按钮同槽
+  const nestedHourRank = createEl("div", { "data-e2e": "hour-rank-entrance", text: "小时榜 100+" });
+  const nestedShareBtn = createEl("button", { "aria-label": "分享直播间", text: "分享" });
+  const mixedSlotShare = createEl("div", { class: "mixed-share-slot" }, [nestedHourRank, nestedShareBtn]);
+
+  // 混合槽 2：动效活动 iframe 包装 + 展开聊天/6万观众胶囊同槽
+  const nestedIframeWrap = createEl("div", { class: "iframe-wrap" }, [
+    createEl("iframe", {
+      src: "https://lf-normal-gr-sourcecdn.bytegecko.com/obj/byte-gurd-source-gr/webcast/mono/h5/live_pc_indicator_container_douyin/index.html",
+    }),
+  ]);
+  const nestedChatExpand = createEl("div", { class: "chat-expand-pill" }, [
+    createEl("svg"),
+    createEl("span", { text: "展开聊天" }),
+  ]);
+  const nestedViewerCount = createEl("div", { class: "viewer-pill" }, [
+    createEl("svg"),
+    createEl("span", { text: "6万" }),
+  ]);
+  const mixedSlotChatAndViewers = createEl("div", { class: "mixed-chat-slot" }, [
+    nestedIframeWrap,
+    nestedChatExpand,
+    nestedViewerCount,
+  ]);
+
+  // 混合槽 2b：无文本 indicator iframe 包装 + 单个「展开聊天」控件同槽（外槽 getText() 恰好等于「展开聊天」）
+  const nestedIframeWrapSolo = createEl("div", { class: "iframe-wrap-solo" }, [
+    createEl("iframe", {
+      src: "https://lf-normal-gr-sourcecdn.bytegecko.com/obj/byte-gurd-source-gr/webcast/mono/h5/live_pc_indicator_container_douyin/solo.html",
+    }),
+  ]);
+  const nestedChatExpandSolo = createEl("div", { class: "chat-expand-solo" }, [
+    createEl("svg"),
+    createEl("span", { text: "展开聊天" }),
+  ]);
+  const mixedSlotIframeAndChatOnly = createEl("div", { class: "mixed-iframe-chat-only" }, [
+    nestedIframeWrapSolo,
+    nestedChatExpandSolo,
+  ]);
+
+  // 混合槽 3：无 data-e2e 的 PK 徽章 + 举报控件 + 未知自定义按钮同槽
+  const nestedPkBadge = createEl("div", { text: "PK连胜 3连胜" });
+  const nestedReportBtn = createEl("div", { "data-e2e": "live-report-btn", text: "举报" });
+  const nestedCustomBtn = createEl("button", { text: "房间工具" });
+  const mixedSlotPkReport = createEl("div", { class: "mixed-pk-slot" }, [
+    nestedPkBadge,
+    nestedReportBtn,
+    nestedCustomBtn,
+  ]);
+
+  // 对比纯榜单卡内含类似「6万」数字子 span（非独立观众胶囊），仍应正常整卡隐藏
+  const rankCardWithWan = createEl("div", { class: "pure-rank-card" }, [
+    createEl("span", { text: "人气榜" }),
+    createEl("span", { text: "6万" }),
+  ]);
+
+  const rightGroup = createEl("div", { class: "right-group" }, [
+    mixedSlotShare,
+    mixedSlotChatAndViewers,
+    mixedSlotIframeAndChatOnly,
+    mixedSlotPkReport,
+    rankCardWithWan,
+  ]);
+  const roomInfoBar = createEl("div", { id: "room_info_bar" }, [leftGroup, rightGroup]);
+
+  // 混合父槽自身绝不可被判为可隐藏徽章
+  assert.equal(isProtectedRoomInfoBarSlot(mixedSlotShare), true);
+  assert.equal(isPlayerTopRightActivityBadge(mixedSlotShare).matched, false);
+  assert.equal(isProtectedRoomInfoBarSlot(mixedSlotChatAndViewers), true);
+  assert.equal(isPlayerTopRightActivityBadge(mixedSlotChatAndViewers).matched, false);
+  assert.equal(isProtectedRoomInfoBarSlot(mixedSlotIframeAndChatOnly), true);
+  assert.equal(isPlayerTopRightActivityBadge(mixedSlotIframeAndChatOnly).matched, false);
+  assert.equal(isProtectedRoomInfoBarSlot(mixedSlotPkReport), true);
+  assert.equal(isPlayerTopRightActivityBadge(mixedSlotPkReport).matched, false);
+  assert.equal(isPlayerTopRightActivityBadge(rankCardWithWan).matched, true);
+
+  const hiddenSet = new Set();
+  syncPlayerTopRightBadges(roomInfoBar, { enabled: true, hiddenSet });
+
+  // 混合外槽全部保留（未标隐藏）
+  for (const outer of [mixedSlotShare, mixedSlotChatAndViewers, mixedSlotIframeAndChatOnly, mixedSlotPkReport]) {
+    assert.equal(outer.getAttribute(PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR), null, `${outer.className} 绝不可整槽隐藏`);
+  }
+  // 混合槽内的受保护/常规交互子控件全部保留
+  for (const kept of [nestedShareBtn, nestedChatExpand, nestedViewerCount, nestedChatExpandSolo, nestedReportBtn, nestedCustomBtn, leftGroup]) {
+    assert.equal(kept.getAttribute(PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR), null);
+  }
+  // 混合槽内的纯活动/榜单/PK 子节点 + 纯榜单卡均精准隐藏
+  for (const hidden of [nestedHourRank, nestedIframeWrap, nestedIframeWrapSolo, nestedPkBadge, rankCardWithWan]) {
+    assert.equal(hidden.getAttribute(PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR), "1");
+  }
+
+  // 关闭开关后全部瞬间还原
+  syncPlayerTopRightBadges(roomInfoBar, { enabled: false, hiddenSet });
+  for (const hidden of [nestedHourRank, nestedIframeWrap, nestedIframeWrapSolo, nestedPkBadge, rankCardWithWan]) {
+    assert.equal(hidden.getAttribute(PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR), null);
+  }
+  assert.equal(hiddenSet.size, 0);
 });

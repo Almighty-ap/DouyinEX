@@ -532,6 +532,7 @@ test("回归测试(#56): Keepalive Layer 4 <video> pause 与 Layer 2 脉冲不�
   };
 
   let playCalls = 0;
+  const dispatchedPlayerEvents = [];
   const fakeVideo = makeEventTarget({
     nodeType: 1,
     tagName: "VIDEO",
@@ -541,6 +542,10 @@ test("回归测试(#56): Keepalive Layer 4 <video> pause 与 Layer 2 脉冲不�
     readyState: 4,
     matches: (sel) => sel.includes("video"),
     closest: (sel) => (sel.includes(".douyin-player") ? fakePlayer : null),
+    dispatchEvent(evt) {
+      dispatchedPlayerEvents.push({ target: "video", type: evt?.type });
+      return true;
+    },
     play() {
       playCalls += 1;
       this.paused = false;
@@ -555,13 +560,20 @@ test("回归测试(#56): Keepalive Layer 4 <video> pause 与 Layer 2 脉冲不�
     matches: (sel) => sel.includes("douyin-player"),
     closest: () => null,
     querySelectorAll: () => [],
-    dispatchEvent: () => true,
+    dispatchEvent(evt) {
+      dispatchedPlayerEvents.push({ target: "player", type: evt?.type });
+      return true;
+    },
   });
 
   const fakeDoc = makeEventTarget({
     hasFocus: () => false,
     querySelector: (sel) => (sel.includes("douyin-player") ? fakePlayer : null),
     querySelectorAll: () => [],
+    dispatchEvent(evt) {
+      dispatchedPlayerEvents.push({ target: "document", type: evt?.type });
+      return true;
+    },
   });
 
   const fakeWin = {
@@ -625,23 +637,30 @@ test("回归测试(#56): Keepalive Layer 4 <video> pause 与 Layer 2 脉冲不�
     await new Promise((r) => setTimeout(r, 40));
     assert.equal(playCalls, 1);
 
-    // 3. Layer 2 脉冲周期回调：用户主动暂停态下仍尊重不抢播；播放后再次非人工暂停（模拟超时）可正常触发且不抛错
+    // 3. Layer 2 周期巡检回调：用户主动暂停态下仍尊重不抢播，且绝不向播放器/video/document 派发合成鼠标或点击事件（Issue #5）
     const pulseEntry = intervals.find((x) => x.ms === 25000);
-    assert.ok(pulseEntry, "应注册 Layer 2 周期保活脉冲");
+    assert.ok(pulseEntry, "应注册 Layer 2 周期保活巡检");
     assert.doesNotThrow(() => pulseEntry.fn());
     await new Promise((r) => setTimeout(r, 40));
     assert.equal(playCalls, 1);
+    assert.deepEqual(dispatchedPlayerEvents, [], "保活巡检不得向播放器派发任何合成 mousemove/click 事件");
 
-    // 恢复播放后，模拟 2 秒后无人工交互的意外暂停，由 Layer 2 脉冲兜底唤醒且无 ReferenceError
+    // 恢复播放后，模拟 25 秒无人工交互的前台/后台空闲与意外暂停，由 Layer 2 巡检兜底唤醒且全程零合成鼠标事件
     fakeVideo.paused = false;
     fakeVideo.dispatch("playing");
     const realDateNow = Date.now;
     try {
       Date.now = () => realDateNow() + 25_000;
+      // 正常播放空闲期间执行多次巡检：不派发任何合成事件、不打扰控制栏
+      assert.doesNotThrow(() => pulseEntry.fn());
+      assert.doesNotThrow(() => pulseEntry.fn());
+      assert.deepEqual(dispatchedPlayerEvents, []);
+
       fakeVideo.paused = true;
       assert.doesNotThrow(() => pulseEntry.fn());
       await new Promise((r) => setTimeout(r, 40));
       assert.equal(playCalls, 2);
+      assert.deepEqual(dispatchedPlayerEvents, []);
     } finally {
       Date.now = realDateNow;
     }
@@ -649,6 +668,181 @@ test("回归测试(#56): Keepalive Layer 4 <video> pause 与 Layer 2 脉冲不�
     controller.abort();
     while (cleanups.length) cleanups.pop()();
     for (const id of timeouts) clearTimeout(id);
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  }
+});
+
+test("回归测试(Issue #5): Layer 3 挂机弹窗扫描严格排除播放器控制栏，仅点击真实挂机弹窗且保留控制栏人工暂停识别", async () => {
+  const makeTarget = (extra = {}) => {
+    const map = new Map();
+    return {
+      ...extra,
+      addEventListener(type, fn, opts) {
+        if (opts?.signal?.aborted) return;
+        if (!map.has(type)) map.set(type, new Set());
+        map.get(type).add(fn);
+        opts?.signal?.addEventListener?.("abort", () => map.get(type)?.delete(fn), { once: true });
+      },
+      removeEventListener(type, fn) {
+        map.get(type)?.delete(fn);
+      },
+      dispatch(type, evt = {}) {
+        for (const fn of Array.from(map.get(type) || [])) fn(evt);
+      },
+    };
+  };
+
+  let ctrlBtnClicks = 0;
+  let modalBtnClicks = 0;
+  let playCalls = 0;
+
+  const ctrlContinueBtn = {
+    nodeType: 1,
+    tagName: "BUTTON",
+    textContent: "继续播放",
+    children: [],
+    parentElement: null,
+    matches: () => false,
+    getBoundingClientRect: () => ({ width: 40, height: 32 }),
+    closest: (sel) => (sel.includes(".douyin-player-controls") || sel.includes(".douyin-player") ? fakeControls : null),
+    click() {
+      ctrlBtnClicks += 1;
+    },
+  };
+  const fakeControls = {
+    nodeType: 1,
+    tagName: "DIV",
+    textContent: "已为您暂停 继续播放",
+    children: [ctrlContinueBtn],
+    parentElement: null,
+    matches: () => false,
+    getBoundingClientRect: () => ({ width: 800, height: 48 }),
+    closest: (sel) => (sel.includes(".douyin-player-controls") || sel.includes(".douyin-player") ? fakeControls : null),
+    querySelectorAll: () => [ctrlContinueBtn],
+  };
+  ctrlContinueBtn.parentElement = fakeControls;
+
+  const modalContinueBtn = {
+    nodeType: 1,
+    tagName: "BUTTON",
+    textContent: "继续观看",
+    children: [],
+    parentElement: null,
+    matches: () => false,
+    getBoundingClientRect: () => ({ width: 96, height: 36 }),
+    closest: () => null,
+    click() {
+      modalBtnClicks += 1;
+    },
+  };
+  const fakeModal = {
+    nodeType: 1,
+    tagName: "DIV",
+    textContent: "您已长时间未操作，仍在观看吗？ 继续观看",
+    children: [modalContinueBtn],
+    parentElement: null,
+    matches: () => false,
+    getBoundingClientRect: () => ({ width: 320, height: 180 }),
+    closest: () => null,
+    querySelectorAll: () => [modalContinueBtn],
+  };
+  modalContinueBtn.parentElement = fakeModal;
+
+  const fakeVideo = makeTarget({
+    nodeType: 1,
+    tagName: "VIDEO",
+    isConnected: true,
+    paused: false,
+    ended: false,
+    readyState: 4,
+    matches: (sel) => sel.includes("video"),
+    closest: (sel) => (sel.includes(".douyin-player") ? fakePlayer : null),
+    play() {
+      playCalls += 1;
+      this.paused = false;
+      return Promise.resolve();
+    },
+  });
+  const fakePlayer = makeTarget({
+    nodeType: 1,
+    tagName: "DIV",
+    isConnected: true,
+    matches: (sel) => sel.includes("douyin-player"),
+    closest: () => null,
+    querySelectorAll: () => [ctrlContinueBtn],
+  });
+
+  let showIdleModal = false;
+  const fakeDoc = makeTarget({
+    hasFocus: () => true,
+    querySelector: (sel) => (sel.includes("douyin-player") ? fakePlayer : null),
+    querySelectorAll: (sel) => {
+      if (sel.includes('[role="dialog"]')) {
+        return showIdleModal ? [fakeControls, fakeModal] : [fakeControls];
+      }
+      return [];
+    },
+  });
+  const fakeWin = {
+    document: fakeDoc,
+    Document: { prototype: { hasFocus: () => true } },
+    addEventListener: () => {},
+  };
+
+  const prevDoc = globalThis.document;
+  globalThis.document = fakeDoc;
+  const hooks = createEarlyHooks(fakeWin);
+  const storage = createStorage({
+    backend: createMemoryBackend(),
+    schema: keepaliveModule.settings,
+  });
+  storage.setSetting("keepalive", true);
+  storage.setSetting("keepaliveAutoResume", true);
+  storage.setSetting("keepaliveClickContinue", true);
+
+  const ac = new AbortController();
+  const intervals = [];
+  const cleanups = [];
+  try {
+    keepaliveModule.mount({
+      signal: ac.signal,
+      earlyHooks: hooks,
+      storage,
+      player: { getVideo: () => fakeVideo, getPlayerContainer: () => fakePlayer },
+      getSettings: () => storage.getSettings(),
+      setSetting: (k, v) => storage.setSetting(k, v),
+      onSettingChange: (fn) => storage.onSettingChange(fn),
+      onCleanup: (fn) => cleanups.push(fn),
+      setInterval: (fn, ms) => {
+        intervals.push({ fn, ms });
+        return intervals.length;
+      },
+      setTimeout: (fn, ms) => setTimeout(fn, Math.min(ms, 20)),
+    });
+
+    const scanEntry = intervals.find((x) => x.ms === 2000);
+    assert.ok(scanEntry);
+
+    // 1. 仅存在位于 .douyin-player-controls 内的按钮：严禁误点
+    scanEntry.fn();
+    assert.equal(ctrlBtnClicks, 0, "Layer 3 不得点击播放器控制栏内按钮");
+
+    // 2. 用户在控制栏内主动点击暂停按钮：Layer 4 仍必须准确识别为人工暂停、绝不抢播
+    fakeDoc.dispatch("click", { isTrusted: true, target: ctrlContinueBtn });
+    fakeVideo.paused = true;
+    fakeVideo.dispatch("pause");
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(playCalls, 0, "点击播放器控制栏触发的暂停必须被视作人工暂停");
+
+    // 3. 出现真实挂机弹窗后：Layer 3 精准点击弹窗按钮，仍不触碰控制栏按钮
+    showIdleModal = true;
+    scanEntry.fn();
+    assert.equal(modalBtnClicks, 1, "应精准点击真实挂机继续观看弹窗");
+    assert.equal(ctrlBtnClicks, 0, "仍不得误点控制栏按钮");
+  } finally {
+    ac.abort();
+    while (cleanups.length) cleanups.pop()();
     if (prevDoc === undefined) delete globalThis.document;
     else globalThis.document = prevDoc;
   }

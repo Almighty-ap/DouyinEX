@@ -7,7 +7,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Tampermonkey-✔-499C3B?style=for-the-badge&logo=tampermonkey&logoColor=white" />
-  <img src="https://img.shields.io/badge/version-0.2.5-fe2c55?style=for-the-badge" />
+  <img src="https://img.shields.io/badge/version-0.2.6-fe2c55?style=for-the-badge" />
   <img src="https://img.shields.io/badge/UserScript-ES2020-fe2c55?style=for-the-badge" />
   <img src="https://img.shields.io/badge/抖音直播-live.douyin.com_%7C_www.douyin.com-000000?style=for-the-badge&logo=tiktok&logoColor=white" />
   <img src="https://img.shields.io/badge/License-MIT-2ea44f?style=for-the-badge" />
@@ -73,8 +73,8 @@ v0.2.0 重构了底层架构：使用 `src/core/` 模块注册表（支持 `repl
 - **同步时间与延迟监控**：控制栏刷新按钮旁增加同步按钮；在 MSE 缓冲流下，延迟 > 3.0s 可自动以 1.25× 追帧，降至 < 1.0s 恢复 1.0×。
 - **音量增强与均衡器**：基于 Web Audio API，音量增益 100%–400%（最高 +12.0 dB），带防削波压限器和 EQ 预设。
 - **截图与短视频录制**：按直播源原画分辨率截图（可选写入剪贴板或下载）、原生 `MediaRecorder` 录制 WebM 短视频（按分辨率自适应码率与 200 MB 单次录制内存上限自动保存，直播流未暴露独立音频轨时自动提示无声并标注角标）；默认启用 `preserveDrawingBuffer` 以兼容 H.265 WASM 画布，暗场画面不再误弹标签页共享窗（必要时可在面板手动触发）。
-- **简洁模式与净化**：隐藏礼物特效、送礼栏与充值入口、氛围动效、PK 进度条、小黄车、小时榜、未读红点等；可选关闭被动登录引导浮窗；开启自动抢福袋时保留福袋入口。
-- **防卡顿后台保活**：防止切标签后台降帧或自动暂停；识别挂机暂停提示并自动续播，跳过登录/充值按钮。
+- **简洁模式与净化**：隐藏礼物特效、送礼栏与充值入口、氛围动效、PK 进度条、小黄车、小时榜、未读红点等；支持独立开关隐藏播放器右上角排行榜、礼物展馆、PK 与闪动活动标识（保留主播信息、播放器控件与全屏展开聊天按钮，开关可即时还原）；可选关闭被动登录引导浮窗；开启自动抢福袋时保留福袋入口。
+- **防卡顿后台保活**：防止切标签后台降帧或自动暂停，无合成鼠标/点击事件干扰播放器操作栏与正常交互；识别挂机暂停提示并自动续播，跳过登录/充值及播放器控制栏按钮。
 - **禁止下播自动跳房**：检测到下播跳房倒计时浮层时自动点击取消。
 
 ### 2. 流与画质（`stream`）
@@ -211,6 +211,21 @@ node --test tests/core-registry.test.js
 ---
 
 ## 更新日志
+
+### v0.2.6（2027-01-01）
+
+- **修复**：
+  - **播放器操作栏不定期自行弹出又隐藏（[#5](https://github.com/Almighty-ap/DouyinEX/issues/5)）**：
+    - 移除后台保活模块（`Keepalive`）Layer 2 每 25 秒向 `.douyin-player` 容器派发冒泡 `mousemove` 合成事件的逻辑，改为零合成 UI 事件的周期性健康巡检，避免正常观播期间反复唤醒播放器控制栏。
+    - 保留 Layer 1 可见性防暂停、Layer 3 挂机弹窗识别（加固排除 `.douyin-player-controls` / 顶底栏，防误点控制栏按钮）与 Layer 4 非人工暂停退避续播；正常鼠标移入唤出、移出隐藏与主动暂停不抢播均完整保留。
+- **新增**：
+  - **独立隐藏播放器右上角榜单与活动标识（[#6](https://github.com/Almighty-ap/DouyinEX/issues/6)）**：
+    - 在「播放与画面 → 简洁模式与净化」新增独立开关「隐藏播放器右上角榜单与活动标识」（默认关闭，`hidePlayerTopRightBadges`），并与简洁模式、`hidePkAndActivity` 协同补齐 `game-rank-entrance` 及无 `data-e2e` 的 `live_pc_indicator_container` 动效活动 `iframe` 包装层。
+    - 直接锚定 `#room_info_bar` 与 `#HeaderRightLayout`（零随机哈希类名），兼容横竖屏布局及普通、剧场/网页全屏与原生全屏（全屏下 `#room_info_bar` 移出 `#HeaderLayout` 仍生效）；采用可逆属性门控 + 收窄 `:has()` 规则与混合槽位下钻，严格保留左侧主播信息/返回/关注、全屏右上角「展开聊天/观众数」以及同槽分享/举报等常规控件；关闭开关即时无损恢复原生显示。
+- **验证情况**：
+  - 单元测试：`node --test tests/*.test.js`（27 个文件）296/296 通过，`node --check dist/douyinex.user.js` 通过。
+  - 隔离浏览器与独立 Tampermonkey 回归：同房前后对照验证 #5 静置 32s/55s 零误弹、人工暂停持续 28s 跨 25s 巡检不抢播、切标签后台保活与自动续播；验证 #6 在横竖屏、普通/剧场/原生全屏、真 PK 同局开关前后恢复、同槽混合防误伤及独立 Tampermonkey 安装/刷新持久化恢复。
+  - 暂未覆盖边界：30–60 分钟长时间挂机触发的原生「仍在观看吗」弹窗、真 PK 期间右上角独立 PK 专属闪动图标自然样本、`www.douyin.com` 主站内嵌直播浮层（未登录无头环境触发验证码中间页）。
 
 ### v0.2.5（2027-01-01）
 

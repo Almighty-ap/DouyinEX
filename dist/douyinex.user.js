@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DouyinEX-抖音直播间增强插件
 // @namespace    https://github.com/Almighty-ap/DouyinEX
-// @version      0.2.5
+// @version      0.2.6
 // @description  抖音直播间增强：直播流解析与PotPlayer/FFmpeg外置播放、自动偏好画质、网页/完全全屏与分级净化、画面比例滤镜/镜像旋转缩放、倍速回看与同步追帧、音量增强与EQ、截图录屏、纯音频线路、滚轮调音量、悬浮弹幕接管/样式/聚合/小尾巴/屏蔽、公屏净化与黑名单、收藏/历史/多预设循环发送、自动抢免费福袋、后台保活、禁下播跳房、自定义快捷键与配置备份
 // @author       DouyinEX
 // @license      MIT
@@ -16954,6 +16954,32 @@ iframe[data-container-id^="@annie/"],
   display: none !important;
 }
 `.trim();
+  var CLEAN_PLAYER_TOP_RIGHT_BADGES_CSS = `
+#room_info_bar [data-e2e="hour-rank-entrance"],
+#room_info_bar [data-e2e="game-rank-entrance"],
+#room_info_bar [data-e2e="exhibition-banner"],
+#room_info_bar [data-e2e$="-rank-entrance" i],
+#room_info_bar [data-e2e*="rank-entrance" i],
+#room_info_bar [data-e2e*="rank-banner" i],
+#room_info_bar [data-e2e*="activity-banner" i],
+#room_info_bar [data-e2e*="pk-entrance" i],
+#room_info_bar [data-e2e*="pk-icon" i],
+#room_info_bar [data-e2e*="pk-banner" i],
+#room_info_bar [data-e2e*="pk-activity" i],
+#room_info_bar [data-e2e*="exhibition" i],
+#room_info_bar iframe[src*="live_pc_indicator_container"],
+#room_info_bar iframe[data-container-id^="@annie/"],
+#room_info_bar > :not(:has([data-e2e="rooom-info-bar-anchor"], [data-e2e="live-avatar"], [data-e2e="live-room-nickname"], [data-e2e="live-followbutton"], [data-e2e="fullscreen-back"], .__leftContainer)) > div:has(> iframe[src*="live_pc_indicator_container"], > div > iframe[src*="live_pc_indicator_container"], > iframe[data-container-id^="@annie/"], > div > iframe[data-container-id^="@annie/"]):not(:has(button, a, [role="button"], svg, [data-e2e*="share" i], [data-e2e*="report" i], [data-e2e*="feedback" i], [data-e2e*="setting" i], [data-e2e*="audience" i], [data-e2e*="online" i], [data-e2e*="viewer" i], [data-e2e*="chat" i], [data-e2e*="fullscreen" i], [data-e2e*="follow" i], [data-e2e*="anchor" i], [data-e2e*="back" i], [aria-label*="\u5206\u4EAB"], [aria-label*="\u4E3E\u62A5"], [aria-label*="\u5728\u7EBF"], [aria-label*="\u89C2\u4F17"], [aria-label*="\u804A\u5929"], [aria-label*="\u8BC4\u8BBA"], [aria-label*="\u5C55\u5F00"], [aria-label*="\u6536\u8D77"], [title*="\u5206\u4EAB"], [title*="\u4E3E\u62A5"], [title*="\u804A\u5929"], [title*="\u89C2\u4F17"])),
+#HeaderRightLayout [data-e2e$="-rank-entrance" i],
+#HeaderRightLayout [data-e2e="exhibition-banner"],
+#HeaderRightLayout [data-e2e*="activity" i],
+#HeaderRightLayout [data-e2e*="pk-" i],
+#HeaderRightLayout iframe[src*="live_pc_indicator_container"],
+#HeaderRightLayout iframe[data-container-id^="@annie/"],
+[data-dyex-top-right-badge-hidden="1"] {
+  display: none !important;
+}
+`.trim();
   var CLEAN_SHORT_TOUCH_CSS = `
 #ShortTouchLayout {
   display: none !important;
@@ -16985,6 +17011,7 @@ header [data-e2e*="unread" i],
       hideGiftEffects = false,
       hideDynamicBg = false,
       hidePkAndActivity = false,
+      hidePlayerTopRightBadges = false,
       hideTopNavNotice = false
     } = settings || {};
     const chunks = [];
@@ -16999,6 +17026,9 @@ header [data-e2e*="unread" i],
     }
     if (simpleMode || hidePkAndActivity) {
       chunks.push(CLEAN_PK_AND_ACTIVITY_CSS);
+    }
+    if (simpleMode || hidePkAndActivity || hidePlayerTopRightBadges) {
+      chunks.push(CLEAN_PLAYER_TOP_RIGHT_BADGES_CSS);
     }
     if (simpleMode && !autoLottery) {
       chunks.push(CLEAN_SHORT_TOUCH_CSS);
@@ -17149,6 +17179,261 @@ header [data-e2e*="unread" i],
       }
     };
     filterContainer(root);
+    return hiddenSet;
+  }
+  var PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR = "data-dyex-top-right-badge-hidden";
+  var ROOM_INFO_ANCHOR_E2E_SET = /* @__PURE__ */ new Set([
+    "rooom-info-bar-anchor",
+    "room-info-bar-anchor",
+    "live-avatar",
+    "live-room-nickname",
+    "live-followbutton",
+    "fullscreen-back"
+  ]);
+  var TOP_RIGHT_PROTECTED_CONTROL_TEXT_RE = /^(?:关注(?:\s*G)?|已关注|取消关注|粉丝团|加入粉丝团|返回|退出直播间|退出全屏|退出网页全屏|网页全屏|全屏|分享|分享直播间|举报|举报直播间|反馈|设置|房间设置|更多|登录|立即登录|手机看|客户端|下载客户端|在线观众|在线人数|本场点赞|直播中|连麦中|静音|取消静音|清晰度|原画|蓝光|超清|高清|标清|流畅|展开聊天|收起聊天|展开评论|收起评论|打开聊天|关闭聊天|聊天室|展开公屏|收起公屏|展开弹幕|收起弹幕)$/;
+  var TOP_RIGHT_VIEWER_COUNT_PILL_RE = /^(?:在线观众\s*[·:：]?\s*)?\d+(?:\.\d+)?\s*[万wW]\+?$/;
+  var TOP_RIGHT_PROTECTED_E2E_RE = /(?:^|[-_])(?:share|report|feedback|setting|audience|online|viewer|chat|comment|fullscreen|close|exit|login|more|follow|anchor|back)(?:$|[-_])/i;
+  var TOP_RIGHT_PROTECTED_ARIA_RE = /分享|举报|反馈|设置|更多|展开|收起|聊天|评论|公屏|在线|观众|全屏|退出|返回|登录|关注|静音|清晰度/;
+  var TOP_RIGHT_BADGE_E2E_RE = /(?:^|[-_])(?:hour-rank-entrance|game-rank-entrance|rank-entrance|rank-banner|exhibition-banner|exhibition|activity-banner|pk-entrance|pk-icon|pk-banner|pk-activity)(?:$|[-_])/i;
+  var TOP_RIGHT_BADGE_IFRAME_SRC_RE = /live_pc_indicator_container|(?:webcast|live)[^?#]*(?:indicator|exhibition|activity|rank|pk[-_]?banner|pk[-_]?icon)/i;
+  var TOP_RIGHT_BADGE_TEXT_RE = /小时榜|人气榜|热度榜|品类榜|分区榜|周星榜|百强榜|总榜|主播榜|新星榜|巅峰榜|荣耀榜|地区榜|同城榜|直播榜|段位榜|活动榜|游戏主播|第\s*\d+\s*名|礼物展馆|展馆|点亮进行中|解锁[^\s]{1,8}|小心心\s*\d|争分夺秒|花火大会|嘉年华|盛典|冲榜|PK\s*(?:赛|榜|排位|排行|活动|连胜|季|值|冲刺|热身|荣耀|挑战|进行中|倒计时)/i;
+  var TOP_RIGHT_BADGE_ATTR_LABEL_RE = /小时榜|人气榜|热度榜|排行榜|榜单|礼物展馆|活动入口|活动横幅|PK\s*(?:赛|榜|排位|排行|活动|连胜|挑战)/i;
+  function setElementAttr(el2, name, val) {
+    if (!el2 || typeof el2 !== "object") return;
+    if (typeof el2.setAttribute === "function") {
+      el2.setAttribute(name, val);
+    } else {
+      if (!el2.attributes || typeof el2.attributes !== "object") el2.attributes = {};
+      el2.attributes[name] = val;
+    }
+  }
+  function removeElementAttr(el2, name) {
+    if (!el2 || typeof el2 !== "object") return;
+    if (typeof el2.removeAttribute === "function") {
+      el2.removeAttribute(name);
+    } else if (el2.attributes && typeof el2.attributes === "object") {
+      delete el2.attributes[name];
+    }
+  }
+  function isHardProtectedAnchorOrShell(el2) {
+    if (!el2 || typeof el2 !== "object") return true;
+    let hit = false;
+    walkSubtree(el2, (n) => {
+      const tag = getTagUpper(n);
+      if (tag === "VIDEO" || tag === "AUDIO") {
+        hit = true;
+        return true;
+      }
+      const id = n.id || getAttr(n, "id");
+      if (id === "PlayerControlLayout" || id === "chatroom" || id === "RightBackgroundLayout" || id === "dyex-panel-host" || id === "dyex-dm-layer") {
+        hit = true;
+        return true;
+      }
+      const e2e = getAttr(n, "data-e2e");
+      if (e2e && ROOM_INFO_ANCHOR_E2E_SET.has(e2e)) {
+        hit = true;
+        return true;
+      }
+      const cls = getClassString(n);
+      if (/\b(?:__leftContainer|douyin-player-controls|xgplayer-controls|webcast-chatroom)\b/i.test(cls)) {
+        hit = true;
+        return true;
+      }
+      return false;
+    });
+    return hit;
+  }
+  function isInteractiveControlNode(n) {
+    const tag = getTagUpper(n);
+    if (tag === "BUTTON" || tag === "A") return true;
+    return getAttr(n, "role").toLowerCase() === "button";
+  }
+  function isSingleProtectedControlNode(n) {
+    if (!n || typeof n !== "object") return false;
+    const e2e = getAttr(n, "data-e2e");
+    if (e2e && !TOP_RIGHT_BADGE_E2E_RE.test(e2e) && TOP_RIGHT_PROTECTED_E2E_RE.test(e2e)) {
+      return true;
+    }
+    const aria = `${getAttr(n, "aria-label")} ${getAttr(n, "title")}`.trim();
+    if (aria && !TOP_RIGHT_BADGE_ATTR_LABEL_RE.test(aria) && TOP_RIGHT_PROTECTED_ARIA_RE.test(aria)) {
+      return true;
+    }
+    const kids = getChildren(n);
+    const text = getText(n);
+    if (!text) return false;
+    if ((kids.length === 0 || isInteractiveControlNode(n) || text.length <= 16) && TOP_RIGHT_PROTECTED_CONTROL_TEXT_RE.test(text)) {
+      return true;
+    }
+    if (TOP_RIGHT_VIEWER_COUNT_PILL_RE.test(text)) {
+      const parent = n.parentElement;
+      const parentText = parent ? getText(parent) : "";
+      const parentE2e = parent ? getAttr(parent, "data-e2e") : "";
+      const insideBadge = parentE2e && TOP_RIGHT_BADGE_E2E_RE.test(parentE2e) || parentText && parentText !== text && TOP_RIGHT_BADGE_TEXT_RE.test(parentText);
+      if (!insideBadge) {
+        return true;
+      }
+    }
+    return false;
+  }
+  function isProtectedRoomInfoBarSlot(el2) {
+    if (!el2 || typeof el2 !== "object") return true;
+    if (isHardProtectedAnchorOrShell(el2)) return true;
+    let protectedHit = false;
+    walkSubtree(el2, (n) => {
+      if (isSingleProtectedControlNode(n)) {
+        protectedHit = true;
+        return true;
+      }
+      return false;
+    });
+    return protectedHit;
+  }
+  function hasDirectBadgeSignal(el2) {
+    const e2e = getAttr(el2, "data-e2e");
+    if (e2e && TOP_RIGHT_BADGE_E2E_RE.test(e2e)) return `e2e:${e2e}`;
+    if (getTagUpper(el2) === "IFRAME") {
+      const src = getAttr(el2, "src");
+      const cid = getAttr(el2, "data-container-id");
+      if (cid.startsWith("@annie/") || TOP_RIGHT_BADGE_IFRAME_SRC_RE.test(src)) {
+        return cid.startsWith("@annie/") ? "iframe:annie" : "iframe:indicator";
+      }
+    }
+    const labelMeta = [getAttr(el2, "aria-label"), getAttr(el2, "title"), getAttr(el2, "alt")].join(" ").trim();
+    if (labelMeta && TOP_RIGHT_BADGE_ATTR_LABEL_RE.test(labelMeta)) {
+      return "attr:badge-label";
+    }
+    return "";
+  }
+  function subtreeHasBadgeSignal(el2) {
+    let matchedReason = "";
+    walkSubtree(el2, (n) => {
+      const direct = hasDirectBadgeSignal(n);
+      if (direct) {
+        matchedReason = direct;
+        return true;
+      }
+      return false;
+    });
+    if (matchedReason) return matchedReason;
+    const text = getText(el2);
+    if (text && text.length <= 80 && TOP_RIGHT_BADGE_TEXT_RE.test(text)) {
+      return "text:badge";
+    }
+    return "";
+  }
+  function isPlayerTopRightActivityBadge(el2) {
+    if (!el2 || typeof el2 !== "object") {
+      return { matched: false, reason: "invalid-node" };
+    }
+    if (isProtectedRoomInfoBarSlot(el2)) {
+      return { matched: false, reason: "protected-slot" };
+    }
+    const directE2e = getAttr(el2, "data-e2e");
+    const isDirectBadgeContainer = !!(directE2e && TOP_RIGHT_BADGE_E2E_RE.test(directE2e));
+    const kids = getChildren(el2);
+    if (!isDirectBadgeContainer && kids.length > 1) {
+      const hasUnrelatedInteractive = kids.some((child) => {
+        let hasInteractive = false;
+        walkSubtree(child, (n) => {
+          if (isInteractiveControlNode(n)) {
+            hasInteractive = true;
+            return true;
+          }
+          return false;
+        });
+        return hasInteractive && !subtreeHasBadgeSignal(child);
+      });
+      if (hasUnrelatedInteractive) {
+        return { matched: false, reason: "mixed-container" };
+      }
+    }
+    const reason = subtreeHasBadgeSignal(el2);
+    if (reason) {
+      return { matched: true, reason };
+    }
+    return { matched: false, reason: "unmatched" };
+  }
+  function syncPlayerTopRightBadges(roomInfoBar, { enabled = false, hiddenSet = /* @__PURE__ */ new Set(), headerRightLayout = null } = {}) {
+    const unmarkNode = (el2) => {
+      removeElementAttr(el2, PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR);
+      hiddenSet.delete(el2);
+    };
+    if (!enabled) {
+      for (const el2 of Array.from(hiddenSet)) {
+        unmarkNode(el2);
+      }
+      for (const container of [roomInfoBar, headerRightLayout]) {
+        if (!container) continue;
+        walkSubtree(container, (n) => {
+          if (getAttr(n, PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR) === "1") {
+            removeElementAttr(n, PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR);
+          }
+          return false;
+        });
+      }
+      hiddenSet.clear();
+      return hiddenSet;
+    }
+    const nextHidden = /* @__PURE__ */ new Set();
+    const collectBadgeTargets = (node, depth = 0) => {
+      if (!node || depth > 4) return;
+      if (isHardProtectedAnchorOrShell(node)) return;
+      const kids = getChildren(node);
+      if (isSingleProtectedControlNode(node) && !subtreeHasBadgeSignal(node)) return;
+      if (isProtectedRoomInfoBarSlot(node)) {
+        if (kids.length > 0 && depth < 4) {
+          for (const child of kids) {
+            collectBadgeTargets(child, depth + 1);
+          }
+        }
+        return;
+      }
+      if (isPlayerTopRightActivityBadge(node).matched) {
+        nextHidden.add(node);
+        return;
+      }
+      if (kids.length > 0 && depth < 4) {
+        for (const child of kids) {
+          collectBadgeTargets(child, depth + 1);
+        }
+      }
+    };
+    if (roomInfoBar) {
+      const topChildren = getChildren(roomInfoBar);
+      for (const group of topChildren) {
+        if (isHardProtectedAnchorOrShell(group)) continue;
+        const kids = getChildren(group);
+        const groupDirectE2e = getAttr(group, "data-e2e");
+        if (groupDirectE2e && TOP_RIGHT_BADGE_E2E_RE.test(groupDirectE2e) && !isProtectedRoomInfoBarSlot(group)) {
+          nextHidden.add(group);
+        } else if (kids.length > 0) {
+          for (const slot of kids) {
+            collectBadgeTargets(slot, 1);
+          }
+        } else {
+          collectBadgeTargets(group, 1);
+        }
+      }
+    }
+    if (headerRightLayout && !isHardProtectedAnchorOrShell(headerRightLayout)) {
+      const kids = getChildren(headerRightLayout);
+      if (kids.length > 0) {
+        for (const slot of kids) {
+          collectBadgeTargets(slot, 1);
+        }
+      } else {
+        collectBadgeTargets(headerRightLayout, 1);
+      }
+    }
+    for (const prev of Array.from(hiddenSet)) {
+      if (!nextHidden.has(prev)) {
+        unmarkNode(prev);
+      }
+    }
+    for (const el2 of nextHidden) {
+      setElementAttr(el2, PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR, "1");
+      hiddenSet.add(el2);
+    }
     return hiddenSet;
   }
   var PROTECTED_IDS = /* @__PURE__ */ new Set([
@@ -17529,6 +17814,7 @@ header [data-e2e*="unread" i],
     "hideGiftEffects",
     "hideDynamicBg",
     "hidePkAndActivity",
+    "hidePlayerTopRightBadges",
     "hideTopNavNotice"
   ]);
   function abortableSleep(ms, signal = null) {
@@ -17687,11 +17973,14 @@ header [data-e2e*="unread" i],
     const { signal } = ctx;
     const hiddenCart = /* @__PURE__ */ new Set();
     const hiddenShortTouch = /* @__PURE__ */ new Set();
+    const hiddenTopRightBadges = /* @__PURE__ */ new Set();
     const hiddenLoginBanners = /* @__PURE__ */ new Set();
     const dismissedCooldown = /* @__PURE__ */ new WeakMap();
     let simpleBusy = false;
     let shortTouchObserver = null;
     let observedShortTouchEl = null;
+    let topRightObserver = null;
+    let observedRoomInfoBarEl = null;
     let loginObserver = null;
     let loginScanTimer = null;
     let lastLoginClickAt = 0;
@@ -17754,6 +18043,43 @@ header [data-e2e*="unread" i],
         }
       } else {
         disconnectShortTouchObserver();
+      }
+    };
+    const disconnectTopRightObserver = () => {
+      topRightObserver?.disconnect();
+      topRightObserver = null;
+      observedRoomInfoBarEl = null;
+    };
+    const shouldHideTopRightBadges = (s) => !!(s.simpleMode || s.hidePkAndActivity || s.hidePlayerTopRightBadges);
+    const refreshPlayerTopRightBadges = () => {
+      const s = ctx.getSettings();
+      const enabled = shouldHideTopRightBadges(s);
+      const roomInfoBar = typeof document !== "undefined" ? document.getElementById("room_info_bar") : null;
+      const headerRightLayout = typeof document !== "undefined" ? document.getElementById("HeaderRightLayout") : null;
+      syncPlayerTopRightBadges(roomInfoBar, {
+        enabled,
+        hiddenSet: hiddenTopRightBadges,
+        headerRightLayout
+      });
+      if (enabled && isElement(roomInfoBar) && typeof MutationObserver === "function") {
+        if (observedRoomInfoBarEl !== roomInfoBar) {
+          disconnectTopRightObserver();
+          observedRoomInfoBarEl = roomInfoBar;
+          topRightObserver = new MutationObserver(() => {
+            if (signal.aborted) return;
+            const cur = ctx.getSettings();
+            const curBar = document.getElementById("room_info_bar");
+            const curHeaderRight = document.getElementById("HeaderRightLayout");
+            syncPlayerTopRightBadges(curBar, {
+              enabled: shouldHideTopRightBadges(cur),
+              hiddenSet: hiddenTopRightBadges,
+              headerRightLayout: curHeaderRight
+            });
+          });
+          topRightObserver.observe(roomInfoBar, { childList: true, subtree: true });
+        }
+      } else {
+        disconnectTopRightObserver();
       }
     };
     const syncSimpleSwitches = async () => {
@@ -17886,6 +18212,7 @@ header [data-e2e*="unread" i],
         unhideCartNodes();
       }
       refreshShortTouch();
+      refreshPlayerTopRightBadges();
       syncLoginPromptWatcher();
       if (syncNative) {
         if (s.simpleMode) syncSimpleSwitches();
@@ -17893,10 +18220,21 @@ header [data-e2e*="unread" i],
       }
     };
     syncAll({ syncNative: true });
+    const unsubFs = ctx.player?.onFullscreenChange?.(
+      () => {
+        if (signal.aborted) return;
+        if (shouldHideTopRightBadges(ctx.getSettings())) {
+          refreshPlayerTopRightBadges();
+        }
+      },
+      { signal }
+    ) || (() => {
+    });
     ctx.setInterval(() => {
       const s = ctx.getSettings();
       if (s.simpleMode || s.hidePkAndActivity) hideCartNodes();
       if (s.simpleMode && s.autoLottery) refreshShortTouch();
+      if (shouldHideTopRightBadges(s)) refreshPlayerTopRightBadges();
     }, 1200);
     ctx.onSettingChange((key) => {
       if (signal.aborted) return;
@@ -17909,10 +18247,20 @@ header [data-e2e*="unread" i],
       }
     });
     ctx.onCleanup(() => {
+      unsubFs();
       disconnectShortTouchObserver();
+      disconnectTopRightObserver();
       stopLoginObserver();
       unhideCartNodes();
       restoreHiddenLoginBanners();
+      syncPlayerTopRightBadges(
+        typeof document !== "undefined" ? document.getElementById("room_info_bar") : null,
+        {
+          enabled: false,
+          hiddenSet: hiddenTopRightBadges,
+          headerRightLayout: typeof document !== "undefined" ? document.getElementById("HeaderRightLayout") : null
+        }
+      );
       syncShortTouchVisibility(null, {
         simpleMode: false,
         autoLottery: false,
@@ -17937,6 +18285,7 @@ header [data-e2e*="unread" i],
       hideGiftEffects: { type: "boolean", default: false },
       hideDynamicBg: { type: "boolean", default: false },
       hidePkAndActivity: { type: "boolean", default: false },
+      hidePlayerTopRightBadges: { type: "boolean", default: false },
       hideTopNavNotice: { type: "boolean", default: false },
       dismissPassiveLoginPrompt: { type: "boolean", default: false }
     },
@@ -17983,6 +18332,11 @@ header [data-e2e*="unread" i],
             key: "hidePkAndActivity",
             label: "\u9690\u85CF PK \u6761\u3001\u5C0F\u9EC4\u8F66\u4E0E\u6D3B\u52A8\u63A8\u5E7F",
             desc: "\u5C4F\u853D PK \u8FDB\u5EA6\u6761\u3001\u5C0F\u9EC4\u8F66\u5546\u54C1\u5361\u7247\u3001\u5C0F\u65F6\u699C\u4E0E\u975E\u798F\u888B\u6D3B\u52A8\u6A2A\u5E45"
+          }),
+          ui.createSwitchRow({
+            key: "hidePlayerTopRightBadges",
+            label: "\u9690\u85CF\u64AD\u653E\u5668\u53F3\u4E0A\u89D2\u699C\u5355\u4E0E\u6D3B\u52A8\u6807\u8BC6",
+            desc: "\u9690\u85CF\u64AD\u653E\u5668\u53F3\u4E0A\u89D2\u5C0F\u65F6\u699C\u3001\u54C1\u7C7B\u699C\u3001\u793C\u7269\u5C55\u9986\u3001PK \u4E0E\u95EA\u52A8\u6D3B\u52A8\u56FE\u6807\uFF0C\u4FDD\u7559\u4E3B\u64AD\u4FE1\u606F\u4E0E\u64AD\u653E\u5668\u63A7\u4EF6"
           }),
           ui.createSwitchRow({
             key: "hideTopNavNotice",
@@ -19001,7 +19355,7 @@ header [data-e2e*="unread" i],
   }
   function renderAboutSection(container, ctx) {
     const ui = ctx.ui;
-    const version = ctx.version || "0.2.5";
+    const version = ctx.version || "0.2.6";
     const activeModules = ctx.registry?.getActiveModules?.() || [];
     const preemptedModules = ctx.registry?.getPreemptedModules?.() || [];
     const currentRoute = ctx.router?.getCurrentRoute?.() || ctx.route || null;
@@ -23730,7 +24084,6 @@ header [data-e2e*="unread" i],
 
   // src/packages/Keepalive/module.js
   var ACTIVITY_INTERVAL_MS = 25e3;
-  var IDLE_PULSE_THRESHOLD_MS = 2e4;
   var SCAN_INTERVAL_MS = 2e3;
   var CONTINUE_CLICK_COOLDOWN_MS = 3e3;
   var RESUME_DEBOUNCE_MS = 250;
@@ -23781,6 +24134,18 @@ header [data-e2e*="unread" i],
     }
     return false;
   }
+  function isInsideContinueExcludedArea(node) {
+    if (isInsideExcludedArea(node)) return true;
+    try {
+      if (node.closest(
+        ".douyin-player-controls, .xgplayer-controls, .douyin-player-controls-inner, #PlayerControlLayout, #HeaderLayout, #room_info_bar, #BottomLayout"
+      )) {
+        return true;
+      }
+    } catch {
+    }
+    return false;
+  }
   function isVisibleElement(node) {
     if (!isElement(node)) return false;
     try {
@@ -23815,7 +24180,7 @@ header [data-e2e*="unread" i],
     let bestNode = null;
     let bestScore = 0;
     const inspectContainer = (container, inOverlay) => {
-      if (!isElement(container) || isInsideExcludedArea(container) || !isVisibleElement(container)) {
+      if (!isElement(container) || isInsideContinueExcludedArea(container) || !isVisibleElement(container)) {
         return;
       }
       const contextText = (container.textContent || "").replace(/\s+/g, " ").trim();
@@ -23823,7 +24188,7 @@ header [data-e2e*="unread" i],
       if (!inOverlay && !matchesContinuePromptText(contextText)) return;
       const clickables = container.querySelectorAll('button, [role="button"], a, div, span');
       for (const el2 of clickables) {
-        if (!isElement(el2) || !isVisibleElement(el2)) continue;
+        if (!isElement(el2) || isInsideContinueExcludedArea(el2) || !isVisibleElement(el2)) continue;
         if (el2.children.length > 2) continue;
         const label = (el2.textContent || "").replace(/\s+/g, " ").trim();
         if (!label || label.length > 24) continue;
@@ -23847,7 +24212,7 @@ header [data-e2e*="unread" i],
       try {
         const buttons = playerRoot.querySelectorAll('button, [role="button"]');
         for (const btn of buttons) {
-          if (!isElement(btn) || isInsideExcludedArea(btn) || !isVisibleElement(btn)) continue;
+          if (!isElement(btn) || isInsideContinueExcludedArea(btn) || !isVisibleElement(btn)) continue;
           const label = (btn.textContent || "").replace(/\s+/g, " ").trim();
           if (!label || label.length > 24) continue;
           let ancestor = btn.parentElement;
@@ -23908,7 +24273,7 @@ header [data-e2e*="unread" i],
         const ui = ctx.ui;
         const mainRow = ui.createSwitchRow({
           label: "\u542F\u7528 4 \u5C42\u540E\u53F0\u4FDD\u6D3B",
-          desc: "\u9632\u5207\u6807\u7B7E\u540E\u53F0\u964D\u5E27\u6216\u81EA\u52A8\u6682\u505C\uFF0C\u4FDD\u7559\u771F\u5B9E\u7126\u70B9\u72B6\u6001\u4F9B\u5F39\u5E55\u4E0E\u5FEB\u6377\u952E\u5224\u5B9A",
+          desc: "\u9632\u5207\u6807\u7B7E\u540E\u53F0\u964D\u5E27\u6216\u81EA\u52A8\u6682\u505C\uFF0C\u65E0\u5408\u6210\u9F20\u6807/\u70B9\u51FB\u5E72\u6270\u64AD\u653E\u5668\u63A7\u5236\u680F\uFF0C\u4FDD\u7559\u771F\u5B9E\u7126\u70B9\u5224\u5B9A",
           key: "keepalive",
           onChange(enabled) {
             syncEarlyHook(ctx, enabled);
@@ -24094,22 +24459,8 @@ header [data-e2e*="unread" i],
         if (signal.aborted || !s.keepalive) return;
         const now = Date.now();
         const focused = getRealFocused(ctx);
-        const idleLongEnough = !lastRealUserActionAt || now - lastRealUserActionAt >= IDLE_PULSE_THRESHOLD_MS;
-        if (!focused || idleLongEnough) {
-          const container = ctx.player?.getPlayerContainer?.() || document.querySelector(".douyin-player");
-          if (isElement(container)) {
-            try {
-              container.dispatchEvent(
-                new MouseEvent("mousemove", {
-                  bubbles: true,
-                  cancelable: false,
-                  clientX: 0,
-                  clientY: 0
-                })
-              );
-            } catch {
-            }
-          }
+        if (typeof ctx.earlyHooks?.isKeepaliveEnabled === "function" && !ctx.earlyHooks.isKeepaliveEnabled()) {
+          syncEarlyHook(ctx, true);
         }
         if (s.keepaliveClickContinue) {
           scanAndClickContinue();
@@ -32898,7 +33249,7 @@ header [data-e2e*="unread" i],
   }
 
   // src/main.js
-  var VERSION = true ? "0.2.5" : "0.2.5";
+  var VERSION = true ? "0.2.6" : "0.2.6";
   try {
     const initialHref = win?.location?.href || (typeof location !== "undefined" ? location.href : "");
     const earlyRoute = parseLiveRoute(initialHref);

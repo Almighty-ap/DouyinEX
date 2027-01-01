@@ -3,6 +3,7 @@ import { isElement } from "../../core/player.js";
 import {
   buildCleanPurifyCss,
   syncShortTouchVisibility,
+  syncPlayerTopRightBadges,
   classifyPassiveLoginPrompt,
 } from "../../lib/hotkeyConfig.js";
 
@@ -35,6 +36,7 @@ const CSS_RELEVANT_KEYS = new Set([
   "hideGiftEffects",
   "hideDynamicBg",
   "hidePkAndActivity",
+  "hidePlayerTopRightBadges",
   "hideTopNavNotice",
 ]);
 
@@ -213,12 +215,15 @@ export function mountCleanPurify(ctx) {
   const { signal } = ctx;
   const hiddenCart = new Set();
   const hiddenShortTouch = new Set();
+  const hiddenTopRightBadges = new Set();
   const hiddenLoginBanners = new Set();
   const dismissedCooldown = new WeakMap(); // el -> timestamp
 
   let simpleBusy = false;
   let shortTouchObserver = null;
   let observedShortTouchEl = null;
+  let topRightObserver = null;
+  let observedRoomInfoBarEl = null;
   let loginObserver = null;
   let loginScanTimer = null;
   let lastLoginClickAt = 0;
@@ -290,6 +295,52 @@ export function mountCleanPurify(ctx) {
       }
     } else {
       disconnectShortTouchObserver();
+    }
+  };
+
+  /* ---------- 3b. Issue #6 播放器右上角榜单/PK/活动标识动态同步与可逆还原 ---------- */
+  const disconnectTopRightObserver = () => {
+    topRightObserver?.disconnect();
+    topRightObserver = null;
+    observedRoomInfoBarEl = null;
+  };
+
+  const shouldHideTopRightBadges = (s) =>
+    !!(s.simpleMode || s.hidePkAndActivity || s.hidePlayerTopRightBadges);
+
+  const refreshPlayerTopRightBadges = () => {
+    const s = ctx.getSettings();
+    const enabled = shouldHideTopRightBadges(s);
+    const roomInfoBar =
+      typeof document !== "undefined" ? document.getElementById("room_info_bar") : null;
+    const headerRightLayout =
+      typeof document !== "undefined" ? document.getElementById("HeaderRightLayout") : null;
+
+    syncPlayerTopRightBadges(roomInfoBar, {
+      enabled,
+      hiddenSet: hiddenTopRightBadges,
+      headerRightLayout,
+    });
+
+    if (enabled && isElement(roomInfoBar) && typeof MutationObserver === "function") {
+      if (observedRoomInfoBarEl !== roomInfoBar) {
+        disconnectTopRightObserver();
+        observedRoomInfoBarEl = roomInfoBar;
+        topRightObserver = new MutationObserver(() => {
+          if (signal.aborted) return;
+          const cur = ctx.getSettings();
+          const curBar = document.getElementById("room_info_bar");
+          const curHeaderRight = document.getElementById("HeaderRightLayout");
+          syncPlayerTopRightBadges(curBar, {
+            enabled: shouldHideTopRightBadges(cur),
+            hiddenSet: hiddenTopRightBadges,
+            headerRightLayout: curHeaderRight,
+          });
+        });
+        topRightObserver.observe(roomInfoBar, { childList: true, subtree: true });
+      }
+    } else {
+      disconnectTopRightObserver();
     }
   };
 
@@ -453,6 +504,7 @@ export function mountCleanPurify(ctx) {
     }
 
     refreshShortTouch();
+    refreshPlayerTopRightBadges();
     syncLoginPromptWatcher();
 
     if (syncNative) {
@@ -463,10 +515,22 @@ export function mountCleanPurify(ctx) {
 
   syncAll({ syncNative: true });
 
+  const unsubFs =
+    ctx.player?.onFullscreenChange?.(
+      () => {
+        if (signal.aborted) return;
+        if (shouldHideTopRightBadges(ctx.getSettings())) {
+          refreshPlayerTopRightBadges();
+        }
+      },
+      { signal }
+    ) || (() => {});
+
   ctx.setInterval(() => {
     const s = ctx.getSettings();
     if (s.simpleMode || s.hidePkAndActivity) hideCartNodes();
     if (s.simpleMode && s.autoLottery) refreshShortTouch();
+    if (shouldHideTopRightBadges(s)) refreshPlayerTopRightBadges();
   }, 1200);
 
   ctx.onSettingChange((key) => {
@@ -481,10 +545,21 @@ export function mountCleanPurify(ctx) {
   });
 
   ctx.onCleanup(() => {
+    unsubFs();
     disconnectShortTouchObserver();
+    disconnectTopRightObserver();
     stopLoginObserver();
     unhideCartNodes();
     restoreHiddenLoginBanners();
+    syncPlayerTopRightBadges(
+      typeof document !== "undefined" ? document.getElementById("room_info_bar") : null,
+      {
+        enabled: false,
+        hiddenSet: hiddenTopRightBadges,
+        headerRightLayout:
+          typeof document !== "undefined" ? document.getElementById("HeaderRightLayout") : null,
+      }
+    );
     syncShortTouchVisibility(null, {
       simpleMode: false,
       autoLottery: false,

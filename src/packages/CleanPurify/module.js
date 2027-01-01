@@ -21,6 +21,7 @@ export default defineModule({
     hideGiftEffects: { type: "boolean", default: false },
     hideDynamicBg: { type: "boolean", default: false },
     hidePkAndActivity: { type: "boolean", default: false },
+    hidePlayerTopRightBadges: { type: "boolean", default: false },
     hideTopNavNotice: { type: "boolean", default: false },
     dismissPassiveLoginPrompt: { type: "boolean", default: false },
   },
@@ -67,6 +68,11 @@ export default defineModule({
           key: "hidePkAndActivity",
           label: "隐藏 PK 条、小黄车与活动推广",
           desc: "屏蔽 PK 进度条、小黄车商品卡片、小时榜与非福袋活动横幅",
+        }),
+        ui.createSwitchRow({
+          key: "hidePlayerTopRightBadges",
+          label: "隐藏播放器右上角榜单与活动标识",
+          desc: "隐藏播放器右上角小时榜、品类榜、礼物展馆、PK 与闪动活动图标，保留主播信息与播放器控件",
         }),
         ui.createSwitchRow({
           key: "hideTopNavNotice",

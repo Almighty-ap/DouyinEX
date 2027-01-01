@@ -513,7 +513,7 @@ function renderBackupAndResetSection(container, ctx) {
 
 function renderAboutSection(container, ctx) {
   const ui = ctx.ui;
-  const version = ctx.version || "0.2.5";
+  const version = ctx.version || "0.2.6";
   const activeModules = ctx.registry?.getActiveModules?.() || [];
   const preemptedModules = ctx.registry?.getPreemptedModules?.() || [];
   const currentRoute = ctx.router?.getCurrentRoute?.() || ctx.route || null;

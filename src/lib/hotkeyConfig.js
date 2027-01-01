@@ -385,6 +385,39 @@ iframe[data-container-id^="@annie/"],
 }
 `.trim();
 
+/**
+ * 播放器右上角排行榜、礼物展馆、PK 与闪动活动标识隐藏样式（Issue #6）：
+ * - 直接锚定 `#room_info_bar` 与 `#HeaderRightLayout`，兼容普通、剧场/网页全屏及原生全屏（全屏时 `#room_info_bar` 会移出 `#HeaderLayout`）
+ * - 严禁对含分享/举报/在线人数/展开聊天/按钮/SVG 等常规控件的混合槽位使用父级 `:has()` 整槽隐藏；仅对纯 indicator `<iframe>` 包装槽收窄匹配
+ * - 零随机 Webpack 哈希类名，开关关闭即时撤销恢复原生显示
+ */
+const CLEAN_PLAYER_TOP_RIGHT_BADGES_CSS = `
+#room_info_bar [data-e2e="hour-rank-entrance"],
+#room_info_bar [data-e2e="game-rank-entrance"],
+#room_info_bar [data-e2e="exhibition-banner"],
+#room_info_bar [data-e2e$="-rank-entrance" i],
+#room_info_bar [data-e2e*="rank-entrance" i],
+#room_info_bar [data-e2e*="rank-banner" i],
+#room_info_bar [data-e2e*="activity-banner" i],
+#room_info_bar [data-e2e*="pk-entrance" i],
+#room_info_bar [data-e2e*="pk-icon" i],
+#room_info_bar [data-e2e*="pk-banner" i],
+#room_info_bar [data-e2e*="pk-activity" i],
+#room_info_bar [data-e2e*="exhibition" i],
+#room_info_bar iframe[src*="live_pc_indicator_container"],
+#room_info_bar iframe[data-container-id^="@annie/"],
+#room_info_bar > :not(:has([data-e2e="rooom-info-bar-anchor"], [data-e2e="live-avatar"], [data-e2e="live-room-nickname"], [data-e2e="live-followbutton"], [data-e2e="fullscreen-back"], .__leftContainer)) > div:has(> iframe[src*="live_pc_indicator_container"], > div > iframe[src*="live_pc_indicator_container"], > iframe[data-container-id^="@annie/"], > div > iframe[data-container-id^="@annie/"]):not(:has(button, a, [role="button"], svg, [data-e2e*="share" i], [data-e2e*="report" i], [data-e2e*="feedback" i], [data-e2e*="setting" i], [data-e2e*="audience" i], [data-e2e*="online" i], [data-e2e*="viewer" i], [data-e2e*="chat" i], [data-e2e*="fullscreen" i], [data-e2e*="follow" i], [data-e2e*="anchor" i], [data-e2e*="back" i], [aria-label*="分享"], [aria-label*="举报"], [aria-label*="在线"], [aria-label*="观众"], [aria-label*="聊天"], [aria-label*="评论"], [aria-label*="展开"], [aria-label*="收起"], [title*="分享"], [title*="举报"], [title*="聊天"], [title*="观众"])),
+#HeaderRightLayout [data-e2e$="-rank-entrance" i],
+#HeaderRightLayout [data-e2e="exhibition-banner"],
+#HeaderRightLayout [data-e2e*="activity" i],
+#HeaderRightLayout [data-e2e*="pk-" i],
+#HeaderRightLayout iframe[src*="live_pc_indicator_container"],
+#HeaderRightLayout iframe[data-container-id^="@annie/"],
+[data-dyex-top-right-badge-hidden="1"] {
+  display: none !important;
+}
+`.trim();
+
 const CLEAN_SHORT_TOUCH_CSS = `
 #ShortTouchLayout {
   display: none !important;
@@ -425,6 +458,7 @@ export function buildCleanPurifyCss(settings = {}) {
     hideGiftEffects = false,
     hideDynamicBg = false,
     hidePkAndActivity = false,
+    hidePlayerTopRightBadges = false,
     hideTopNavNotice = false,
   } = settings || {};
 
@@ -441,6 +475,9 @@ export function buildCleanPurifyCss(settings = {}) {
   }
   if (simpleMode || hidePkAndActivity) {
     chunks.push(CLEAN_PK_AND_ACTIVITY_CSS);
+  }
+  if (simpleMode || hidePkAndActivity || hidePlayerTopRightBadges) {
+    chunks.push(CLEAN_PLAYER_TOP_RIGHT_BADGES_CSS);
   }
   // BUG-1 修复：开启 autoLottery 时绝不整块隐藏 #ShortTouchLayout，保留福袋入口可见可点击
   if (simpleMode && !autoLottery) {
@@ -628,6 +665,360 @@ export function syncShortTouchVisibility(
   };
 
   filterContainer(root);
+  return hiddenSet;
+}
+
+// ==================== Issue #6 播放器右上角榜单/PK/活动标识精准分类与可逆标记 ====================
+
+export const PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR = "data-dyex-top-right-badge-hidden";
+
+const ROOM_INFO_ANCHOR_E2E_SET = new Set([
+  "rooom-info-bar-anchor",
+  "room-info-bar-anchor",
+  "live-avatar",
+  "live-room-nickname",
+  "live-followbutton",
+  "fullscreen-back",
+]);
+
+const TOP_RIGHT_PROTECTED_CONTROL_TEXT_RE =
+  /^(?:关注(?:\s*G)?|已关注|取消关注|粉丝团|加入粉丝团|返回|退出直播间|退出全屏|退出网页全屏|网页全屏|全屏|分享|分享直播间|举报|举报直播间|反馈|设置|房间设置|更多|登录|立即登录|手机看|客户端|下载客户端|在线观众|在线人数|本场点赞|直播中|连麦中|静音|取消静音|清晰度|原画|蓝光|超清|高清|标清|流畅|展开聊天|收起聊天|展开评论|收起评论|打开聊天|关闭聊天|聊天室|展开公屏|收起公屏|展开弹幕|收起弹幕)$/;
+
+const TOP_RIGHT_VIEWER_COUNT_PILL_RE = /^(?:在线观众\s*[·:：]?\s*)?\d+(?:\.\d+)?\s*[万wW]\+?$/;
+
+const TOP_RIGHT_PROTECTED_E2E_RE =
+  /(?:^|[-_])(?:share|report|feedback|setting|audience|online|viewer|chat|comment|fullscreen|close|exit|login|more|follow|anchor|back)(?:$|[-_])/i;
+
+const TOP_RIGHT_PROTECTED_ARIA_RE =
+  /分享|举报|反馈|设置|更多|展开|收起|聊天|评论|公屏|在线|观众|全屏|退出|返回|登录|关注|静音|清晰度/;
+
+const TOP_RIGHT_BADGE_E2E_RE =
+  /(?:^|[-_])(?:hour-rank-entrance|game-rank-entrance|rank-entrance|rank-banner|exhibition-banner|exhibition|activity-banner|pk-entrance|pk-icon|pk-banner|pk-activity)(?:$|[-_])/i;
+
+const TOP_RIGHT_BADGE_IFRAME_SRC_RE =
+  /live_pc_indicator_container|(?:webcast|live)[^?#]*(?:indicator|exhibition|activity|rank|pk[-_]?banner|pk[-_]?icon)/i;
+
+const TOP_RIGHT_BADGE_TEXT_RE =
+  /小时榜|人气榜|热度榜|品类榜|分区榜|周星榜|百强榜|总榜|主播榜|新星榜|巅峰榜|荣耀榜|地区榜|同城榜|直播榜|段位榜|活动榜|游戏主播|第\s*\d+\s*名|礼物展馆|展馆|点亮进行中|解锁[^\s]{1,8}|小心心\s*\d|争分夺秒|花火大会|嘉年华|盛典|冲榜|PK\s*(?:赛|榜|排位|排行|活动|连胜|季|值|冲刺|热身|荣耀|挑战|进行中|倒计时)/i;
+
+const TOP_RIGHT_BADGE_ATTR_LABEL_RE =
+  /小时榜|人气榜|热度榜|排行榜|榜单|礼物展馆|活动入口|活动横幅|PK\s*(?:赛|榜|排位|排行|活动|连胜|挑战)/i;
+
+function setElementAttr(el, name, val) {
+  if (!el || typeof el !== "object") return;
+  if (typeof el.setAttribute === "function") {
+    el.setAttribute(name, val);
+  } else {
+    if (!el.attributes || typeof el.attributes !== "object") el.attributes = {};
+    el.attributes[name] = val;
+  }
+}
+
+function removeElementAttr(el, name) {
+  if (!el || typeof el !== "object") return;
+  if (typeof el.removeAttribute === "function") {
+    el.removeAttribute(name);
+  } else if (el.attributes && typeof el.attributes === "object") {
+    delete el.attributes[name];
+  }
+}
+
+function isHardProtectedAnchorOrShell(el) {
+  if (!el || typeof el !== "object") return true;
+  let hit = false;
+  walkSubtree(el, (n) => {
+    const tag = getTagUpper(n);
+    if (tag === "VIDEO" || tag === "AUDIO") {
+      hit = true;
+      return true;
+    }
+    const id = n.id || getAttr(n, "id");
+    if (
+      id === "PlayerControlLayout" ||
+      id === "chatroom" ||
+      id === "RightBackgroundLayout" ||
+      id === "dyex-panel-host" ||
+      id === "dyex-dm-layer"
+    ) {
+      hit = true;
+      return true;
+    }
+    const e2e = getAttr(n, "data-e2e");
+    if (e2e && ROOM_INFO_ANCHOR_E2E_SET.has(e2e)) {
+      hit = true;
+      return true;
+    }
+    const cls = getClassString(n);
+    if (/\b(?:__leftContainer|douyin-player-controls|xgplayer-controls|webcast-chatroom)\b/i.test(cls)) {
+      hit = true;
+      return true;
+    }
+    return false;
+  });
+  return hit;
+}
+
+function isExplicitBadgeSignalNode(n) {
+  const e2e = getAttr(n, "data-e2e");
+  if (e2e && TOP_RIGHT_BADGE_E2E_RE.test(e2e)) return true;
+  if (getTagUpper(n) === "IFRAME") {
+    const src = getAttr(n, "src");
+    const cid = getAttr(n, "data-container-id");
+    if (cid.startsWith("@annie/") || TOP_RIGHT_BADGE_IFRAME_SRC_RE.test(src)) return true;
+  }
+  return false;
+}
+
+function isInteractiveControlNode(n) {
+  const tag = getTagUpper(n);
+  if (tag === "BUTTON" || tag === "A") return true;
+  return getAttr(n, "role").toLowerCase() === "button";
+}
+
+function isSingleProtectedControlNode(n) {
+  if (!n || typeof n !== "object") return false;
+  const e2e = getAttr(n, "data-e2e");
+  if (e2e && !TOP_RIGHT_BADGE_E2E_RE.test(e2e) && TOP_RIGHT_PROTECTED_E2E_RE.test(e2e)) {
+    return true;
+  }
+  const aria = `${getAttr(n, "aria-label")} ${getAttr(n, "title")}`.trim();
+  if (aria && !TOP_RIGHT_BADGE_ATTR_LABEL_RE.test(aria) && TOP_RIGHT_PROTECTED_ARIA_RE.test(aria)) {
+    return true;
+  }
+
+  const kids = getChildren(n);
+  const text = getText(n);
+  if (!text) return false;
+
+  // 紧凑按钮/叶子文案直接命中受保护常规控件（如 分享 / 举报 / 展开聊天 / 在线观众）
+  if ((kids.length === 0 || isInteractiveControlNode(n) || text.length <= 16) && TOP_RIGHT_PROTECTED_CONTROL_TEXT_RE.test(text)) {
+    return true;
+  }
+
+  // 全屏模式右上角独立观众数/展开聊天胶囊（如「6万」「在线观众 · 7万」），需排除榜单卡片内的纯数字子 span
+  if (TOP_RIGHT_VIEWER_COUNT_PILL_RE.test(text)) {
+    const parent = n.parentElement;
+    const parentText = parent ? getText(parent) : "";
+    const parentE2e = parent ? getAttr(parent, "data-e2e") : "";
+    const insideBadge =
+      (parentE2e && TOP_RIGHT_BADGE_E2E_RE.test(parentE2e)) ||
+      (parentText && parentText !== text && TOP_RIGHT_BADGE_TEXT_RE.test(parentText));
+    if (!insideBadge) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * 判定节点或其子树是否属于/包含 `#room_info_bar` 主播信息、核心播放器容器或常规交互控件
+ * （分享/举报/在线观众/展开聊天等）；含受保护子控件的混合父槽同样返回 true，绝不整槽隐藏。
+ */
+export function isProtectedRoomInfoBarSlot(el) {
+  if (!el || typeof el !== "object") return true;
+  if (isHardProtectedAnchorOrShell(el)) return true;
+
+  let protectedHit = false;
+  walkSubtree(el, (n) => {
+    if (isSingleProtectedControlNode(n)) {
+      protectedHit = true;
+      return true;
+    }
+    return false;
+  });
+  return protectedHit;
+}
+
+function hasDirectBadgeSignal(el) {
+  const e2e = getAttr(el, "data-e2e");
+  if (e2e && TOP_RIGHT_BADGE_E2E_RE.test(e2e)) return `e2e:${e2e}`;
+  if (getTagUpper(el) === "IFRAME") {
+    const src = getAttr(el, "src");
+    const cid = getAttr(el, "data-container-id");
+    if (cid.startsWith("@annie/") || TOP_RIGHT_BADGE_IFRAME_SRC_RE.test(src)) {
+      return cid.startsWith("@annie/") ? "iframe:annie" : "iframe:indicator";
+    }
+  }
+  const labelMeta = [getAttr(el, "aria-label"), getAttr(el, "title"), getAttr(el, "alt")].join(" ").trim();
+  if (labelMeta && TOP_RIGHT_BADGE_ATTR_LABEL_RE.test(labelMeta)) {
+    return "attr:badge-label";
+  }
+  return "";
+}
+
+function subtreeHasBadgeSignal(el) {
+  let matchedReason = "";
+  walkSubtree(el, (n) => {
+    const direct = hasDirectBadgeSignal(n);
+    if (direct) {
+      matchedReason = direct;
+      return true;
+    }
+    return false;
+  });
+  if (matchedReason) return matchedReason;
+
+  const text = getText(el);
+  if (text && text.length <= 80 && TOP_RIGHT_BADGE_TEXT_RE.test(text)) {
+    return "text:badge";
+  }
+  return "";
+}
+
+/**
+ * 精准识别 `#room_info_bar` 右侧或 `#HeaderRightLayout` 内的纯排行榜/PK/活动闪动标识节点：
+ * - 绝不命中主播信息、关注、返回、分享/举报/在线人数/展开聊天等常规控件，也绝不命中包含它们的混合父槽
+ * - 若多子节点容器无直接徽章 `data-e2e` 且混有非徽章交互控件（如未知 `<button>`/`<a>`），返回未命中交由同步器下钻处理
+ * - 零随机 Webpack 哈希类名依赖，仅依赖语义 `data-e2e`、活动 indicator iframe 与紧凑文案特征
+ */
+export function isPlayerTopRightActivityBadge(el) {
+  if (!el || typeof el !== "object") {
+    return { matched: false, reason: "invalid-node" };
+  }
+  if (isProtectedRoomInfoBarSlot(el)) {
+    return { matched: false, reason: "protected-slot" };
+  }
+
+  const directE2e = getAttr(el, "data-e2e");
+  const isDirectBadgeContainer = !!(directE2e && TOP_RIGHT_BADGE_E2E_RE.test(directE2e));
+  const kids = getChildren(el);
+
+  // 多子项包装器（无直接徽章 data-e2e）：若混有非徽章交互控件，视为混合容器，绝不整槽隐藏
+  if (!isDirectBadgeContainer && kids.length > 1) {
+    const hasUnrelatedInteractive = kids.some((child) => {
+      let hasInteractive = false;
+      walkSubtree(child, (n) => {
+        if (isInteractiveControlNode(n)) {
+          hasInteractive = true;
+          return true;
+        }
+        return false;
+      });
+      return hasInteractive && !subtreeHasBadgeSignal(child);
+    });
+    if (hasUnrelatedInteractive) {
+      return { matched: false, reason: "mixed-container" };
+    }
+  }
+
+  const reason = subtreeHasBadgeSignal(el);
+  if (reason) {
+    return { matched: true, reason };
+  }
+
+  return { matched: false, reason: "unmatched" };
+}
+
+/**
+ * 同步 `#room_info_bar`（及可选 `#HeaderRightLayout`）内播放器右上角活动/榜单/PK 标识的隐藏属性：
+ * - 使用 `data-dyex-top-right-badge-hidden="1"` 属性门控，绝不覆写节点行内 `style.display`；
+ * - 遇包含受保护/常规控件的混合槽位时递归下钻（最大深度 4），仅隐藏内部纯活动徽章子节点，不误伤同槽控件；
+ * - 关闭或清理时即时移除属性并恢复原生显示；支持 React 动态增删/复用节点时增量更新。
+ */
+export function syncPlayerTopRightBadges(
+  roomInfoBar,
+  { enabled = false, hiddenSet = new Set(), headerRightLayout = null } = {}
+) {
+  const unmarkNode = (el) => {
+    removeElementAttr(el, PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR);
+    hiddenSet.delete(el);
+  };
+
+  if (!enabled) {
+    for (const el of Array.from(hiddenSet)) {
+      unmarkNode(el);
+    }
+    for (const container of [roomInfoBar, headerRightLayout]) {
+      if (!container) continue;
+      walkSubtree(container, (n) => {
+        if (getAttr(n, PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR) === "1") {
+          removeElementAttr(n, PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR);
+        }
+        return false;
+      });
+    }
+    hiddenSet.clear();
+    return hiddenSet;
+  }
+
+  const nextHidden = new Set();
+
+  const collectBadgeTargets = (node, depth = 0) => {
+    if (!node || depth > 4) return;
+    // 主播头像/昵称/关注/返回及播放器/聊天/媒体核心外壳绝对豁免，不进入子树
+    if (isHardProtectedAnchorOrShell(node)) return;
+
+    const kids = getChildren(node);
+
+    // 若节点自身是纯受保护常规控件（且子树不含任何活动/榜单/PK 徽章信号），直接跳过；
+    // 若含无文本 iframe 等徽章信号与受保护文案并存（如 iframe + 「展开聊天」），不得早退，必须下钻处理内部徽章
+    if (isSingleProtectedControlNode(node) && !subtreeHasBadgeSignal(node)) return;
+
+    // 若节点子树含受保护控件（混合槽位），绝不标记外层，继续向子节点精确下钻
+    if (isProtectedRoomInfoBarSlot(node)) {
+      if (kids.length > 0 && depth < 4) {
+        for (const child of kids) {
+          collectBadgeTargets(child, depth + 1);
+        }
+      }
+      return;
+    }
+
+    // 纯活动/榜单/PK 徽章：直接标记整张徽章卡（非混合父槽）
+    if (isPlayerTopRightActivityBadge(node).matched) {
+      nextHidden.add(node);
+      return;
+    }
+
+    // 非徽章普通容器或混合交互容器：向下探测内部徽章子节点
+    if (kids.length > 0 && depth < 4) {
+      for (const child of kids) {
+        collectBadgeTargets(child, depth + 1);
+      }
+    }
+  };
+
+  if (roomInfoBar) {
+    const topChildren = getChildren(roomInfoBar);
+    for (const group of topChildren) {
+      if (isHardProtectedAnchorOrShell(group)) continue;
+      const kids = getChildren(group);
+      const groupDirectE2e = getAttr(group, "data-e2e");
+      if (groupDirectE2e && TOP_RIGHT_BADGE_E2E_RE.test(groupDirectE2e) && !isProtectedRoomInfoBarSlot(group)) {
+        nextHidden.add(group);
+      } else if (kids.length > 0) {
+        for (const slot of kids) {
+          collectBadgeTargets(slot, 1);
+        }
+      } else {
+        collectBadgeTargets(group, 1);
+      }
+    }
+  }
+
+  if (headerRightLayout && !isHardProtectedAnchorOrShell(headerRightLayout)) {
+    const kids = getChildren(headerRightLayout);
+    if (kids.length > 0) {
+      for (const slot of kids) {
+        collectBadgeTargets(slot, 1);
+      }
+    } else {
+      collectBadgeTargets(headerRightLayout, 1);
+    }
+  }
+
+  // 移除不再匹配的旧标记（处理 React 节点复用）
+  for (const prev of Array.from(hiddenSet)) {
+    if (!nextHidden.has(prev)) {
+      unmarkNode(prev);
+    }
+  }
+  for (const el of nextHidden) {
+    setElementAttr(el, PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR, "1");
+    hiddenSet.add(el);
+  }
+
   return hiddenSet;
 }
 
