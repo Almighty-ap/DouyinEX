@@ -128,6 +128,19 @@ function renderPanel(container, ctx) {
   fallbackRow.append(fallbackHint, displayCaptureBtn);
   container.appendChild(fallbackRow);
 
+  const audioRow = ui.el("div", { className: "dyex-row" });
+  const tabRecBtn = ui.createButton({
+    label: "标签页声音录制",
+    size: "sm",
+    title: "录制直播原画和所选标签页的全部声音",
+    onClick: () => activeController?.startTabRecording(ctx),
+  });
+  audioRow.append(ui.el("span", {
+    className: "dyex-desc",
+    text: "普通录制无声时，请先停止录制，再选当前直播标签页并勾选共享音频。会录入该标签页的全部声音。",
+  }), tabRecBtn);
+  container.appendChild(audioRow);
+
   // 2. 实时媒体表面与录制状态行
   const statusRow = ui.el("div", { className: "dyex-row" });
   const surfaceText = ui.el("span", { className: "dyex-desc", text: "检测直播画面中..." });
@@ -143,6 +156,8 @@ function renderPanel(container, ctx) {
       warnNoAudio: false,
     };
 
+    tabRecBtn.disabled = !inRoom || !activeController || recState.recording || !!recState.pendingTab;
+    recBtn.disabled = !inRoom || !!recState.pendingTab;
     if (recState.recording) {
       recBtn.textContent = `⏹ 停止 (${formatDuration(recState.elapsedSeconds)}/${formatDuration(recState.maxSeconds)})`;
       recBtn.className = "dyex-btn dyex-btn-danger";
@@ -152,7 +167,7 @@ function renderPanel(container, ctx) {
     } else {
       recBtn.textContent = "⏺ 开始录制";
       recBtn.className = "dyex-btn";
-      statusBadge.textContent = inRoom ? "就绪" : "非房间页";
+      statusBadge.textContent = recState.pendingTab ? "等待共享" : inRoom ? "就绪" : "非房间页";
     }
 
     if (recState.lastCaptureRestriction) {
@@ -175,11 +190,13 @@ function renderPanel(container, ctx) {
     }
 
     const modeLabel = diag.surfaceLabel || formatSurfaceModeLabel(diag);
-    const audioHint = diag.hasEnhancedAudio
-      ? " · 音频增强已联动"
-      : diag.isCanvas
-        ? " · 录制默认无声"
-        : "";
+    let audioHint = "";
+    if (recState.audioSource === "tab") audioHint = " · 标签页声音";
+    else if (recState.audioSource === "player") audioHint = " · 独立音频元素";
+    else if (diag.hasEnhancedAudio) audioHint = " · 音频增强可用";
+    else if (diag.hasPlayerOutput) {
+      audioHint = diag.outputSilent ? " · 请开启直播声音" : " · 播放器声音";
+    }
     surfaceText.textContent = `${modeLabel} ${diag.width}×${diag.height}${audioHint}`;
   };
 

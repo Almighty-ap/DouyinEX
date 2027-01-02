@@ -7493,11 +7493,12 @@
     parts.push(ts);
     return `${parts.join("_")}.${safeExt}`;
   }
-  function selectRecordingMimeType(isTypeSupported, { hasAudio = true, candidates = null } = {}) {
+  function selectRecordingMimeType(isTypeSupported, { hasAudio = true, candidates = null, preferVp8 = false } = {}) {
     if (typeof isTypeSupported !== "function") return "";
     const list = Array.isArray(candidates) && candidates.length > 0 ? candidates : hasAudio ? PREFERRED_RECORD_MIME_TYPES : [...VIDEO_ONLY_RECORD_MIME_TYPES, ...PREFERRED_RECORD_MIME_TYPES];
     const seen = /* @__PURE__ */ new Set();
-    for (const mime of list) {
+    const preferred = hasAudio ? "video/webm;codecs=vp8,opus" : "video/webm;codecs=vp8";
+    for (const mime of preferVp8 && !candidates ? [preferred, ...list] : list) {
       if (typeof mime !== "string" || !mime || seen.has(mime)) continue;
       seen.add(mime);
       try {
@@ -7868,12 +7869,90 @@
     }
     return candidate;
   }
+  function estimateTabLagMs(source, shared) {
+    const scores = [];
+    for (let lag = 0; lag <= 40; lag++) {
+      let n = 0, x = 0, y = 0, xx = 0, yy = 0, xy = 0;
+      for (const [t, a] of source) {
+        const b = shared.get(t + lag);
+        if (b === void 0) continue;
+        n++;
+        x += a;
+        y += b;
+        xx += a * a;
+        yy += b * b;
+        xy += a * b;
+      }
+      const vx = n * xx - x * x, vy = n * yy - y * y;
+      if (n >= 120 && vx > 0.01 * x * x && vy > 0.01 * y * y) {
+        scores.push({ lag, r: (n * xy - x * y) / Math.sqrt(vx * vy) });
+      }
+    }
+    scores.sort((a, b) => b.r - a.r);
+    const best = scores[0];
+    if (!best || best.r < 0.8 || best.lag === 40 || scores.some((s) => Math.abs(s.lag - best.lag) > 6 && s.r > best.r - 0.08)) return 0;
+    return best.lag * 5;
+  }
+  async function measureTabLagMs(original, shared, signal) {
+    if (signal.aborted || typeof MediaStreamTrackProcessor !== "function") return 0;
+    const readers = [], clones = [];
+    let timer, cancel;
+    const collect = async (track, levels) => {
+      const copy = trySafeCloneTrack(track, [original, shared]);
+      if (!copy) throw new Error("Cannot isolate audio");
+      clones.push(copy);
+      const reader = new MediaStreamTrackProcessor({ track: copy }).readable.getReader();
+      readers.push(reader);
+      while (!signal.aborted) {
+        const { value: block, done } = await reader.read();
+        if (done) return;
+        try {
+          const samples = new Float32Array(block.numberOfFrames);
+          block.copyTo(samples, { planeIndex: 0, format: "f32-planar" });
+          const count = Math.round(block.sampleRate / 200);
+          if (count < 1 || !Number.isFinite(block.timestamp)) return;
+          for (let i = 0; i + count <= samples.length; i += count) {
+            let power = 0;
+            for (let j = i; j < i + count; j++) power += samples[j] ** 2;
+            const t = Math.round(block.timestamp / 5e3 + i / count);
+            levels.set(t, Math.sqrt(power / count));
+          }
+        } finally {
+          block.close();
+        }
+      }
+    };
+    try {
+      const a = /* @__PURE__ */ new Map(), b = /* @__PURE__ */ new Map();
+      const until = new Promise((resolve) => {
+        cancel = resolve;
+        timer = setTimeout(resolve, 1600);
+        signal.addEventListener("abort", cancel, { once: true });
+      });
+      await Promise.race([until, collect(original, a), collect(shared, b)]);
+      return signal.aborted ? 0 : estimateTabLagMs(a, b);
+    } catch {
+      return 0;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", cancel);
+      for (const reader of readers) {
+        try {
+          reader.cancel().catch(() => {
+          });
+        } catch {
+        }
+      }
+      stopOwnedTracksSafely(clones, [original, shared]);
+    }
+  }
   function createOffscreenVideoCanvasCapture(videoEl, {
     fps = RECORD_FPS_DEFAULT,
     createCanvas = null,
     setIntervalFn = setInterval,
     clearIntervalFn = clearInterval,
-    preferPushMode = null
+    preferPushMode = null,
+    videoDelayMs = 0
   } = {}) {
     if (!videoEl || typeof videoEl !== "object") return null;
     const width = Math.max(0, Math.round(Number(videoEl.videoWidth) || Number(videoEl.width) || 0));
@@ -7906,7 +7985,7 @@
     }
     const safeFps = Number.isFinite(Number(fps)) && Number(fps) > 0 ? Math.min(RECORD_FPS_MAX, Math.max(RECORD_FPS_MIN, Math.round(Number(fps)))) : RECORD_FPS_DEFAULT;
     const intervalMs = Math.max(16, Math.round(1e3 / safeFps));
-    const minFrameIntervalMs = Math.max(12, Math.floor(1e3 / safeFps) - 1);
+    const framePeriodMs = 1e3 / safeFps;
     const hasRvfc = typeof videoEl.requestVideoFrameCallback === "function";
     const envHasRequestFrame = typeof CanvasCaptureMediaStreamTrack === "function" && typeof CanvasCaptureMediaStreamTrack.prototype?.requestFrame === "function";
     const wantPushMode = hasRvfc && typeof canvas.captureStream === "function" && (preferPushMode === true || preferPushMode === null && envHasRequestFrame);
@@ -7950,7 +8029,27 @@
     let stopped = false;
     let rvfcId = null;
     let intervalId = null;
-    let lastRvfcTs = null;
+    let nextFrameTs = null;
+    const pending = /* @__PURE__ */ new Map();
+    let staging = null;
+    if (videoDelayMs > 0 && videoDelayMs <= 200 && typeof VideoFrame === "function") {
+      try {
+        const buffer = factory();
+        if (buffer && buffer !== canvas) staging = buffer.getContext("2d");
+      } catch {
+      }
+    }
+    const present = (image) => {
+      ctx2d.drawImage(image, 0, 0, canvas.width, canvas.height);
+      pushTrack?.requestFrame();
+    };
+    const flush = () => {
+      for (const [timer, frame] of pending) {
+        clearTimeout(timer);
+        frame.close();
+      }
+      pending.clear();
+    };
     const drawFrame = () => {
       if (stopped) return;
       try {
@@ -7960,10 +8059,40 @@
           canvas.width = nextW;
           canvas.height = nextH;
         }
-        ctx2d.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
-        if (pushTrack && typeof pushTrack.requestFrame === "function") {
-          pushTrack.requestFrame();
+        if (!nextW || !nextH) return;
+        if (staging) {
+          const buffer = staging.canvas;
+          const maxFrames = Math.ceil(videoDelayMs / framePeriodMs) + 2;
+          try {
+            if (buffer.width !== nextW || buffer.height !== nextH) {
+              flush();
+              buffer.width = nextW;
+              buffer.height = nextH;
+            }
+            if (maxFrames * nextW * nextH * 4 <= 64 * 1024 * 1024) {
+              if (pending.size >= maxFrames) return;
+              staging.drawImage(videoEl, 0, 0);
+              const copy = new VideoFrame(buffer, { timestamp: Math.round(performance.now() * 1e3) });
+              const timer = setTimeout(() => {
+                pending.delete(timer);
+                try {
+                  if (!stopped) present(copy);
+                } catch {
+                  staging = null;
+                  flush();
+                } finally {
+                  copy.close();
+                }
+              }, videoDelayMs);
+              pending.set(timer, copy);
+              return;
+            }
+          } catch {
+            flush();
+            staging = null;
+          }
         }
+        present(videoEl);
       } catch {
       }
     };
@@ -7975,11 +8104,13 @@
           if (stopped) return;
           const ts = Number(now);
           if (Number.isFinite(ts)) {
-            if (lastRvfcTs !== null && ts - lastRvfcTs < minFrameIntervalMs) {
+            const deadline = nextFrameTs ?? ts;
+            const delta = ts + framePeriodMs / 3 - deadline;
+            if (delta < 0) {
               scheduleRvfc();
               return;
             }
-            lastRvfcTs = ts;
+            nextFrameTs = (delta >= 2 * framePeriodMs ? ts : deadline) + framePeriodMs;
           }
           drawFrame();
           scheduleRvfc();
@@ -7999,6 +8130,8 @@
     const cleanup = () => {
       if (stopped) return;
       stopped = true;
+      flush();
+      staging = null;
       if (rvfcId !== null && typeof videoEl.cancelVideoFrameCallback === "function") {
         try {
           videoEl.cancelVideoFrameCallback(rvfcId);
@@ -8033,7 +8166,8 @@
     createCanvas = null,
     setIntervalFn = setInterval,
     clearIntervalFn = clearInterval,
-    preferPushMode = null
+    preferPushMode = null,
+    videoDelayMs = 0
   } = {}) {
     const noop = () => {
     };
@@ -8054,7 +8188,7 @@
     if (!isCanvas && isMediaStreamLike(element.srcObject)) {
       const liveSrcTracks = extractStreamTracks(element.srcObject).filter(isLiveTrack);
       const liveSrcVideo = liveSrcTracks.filter((t) => t.kind === "video");
-      const liveSrcAudio = liveSrcTracks.filter((t) => t.kind === "audio");
+      const liveSrcAudio = liveSrcTracks.filter(isRecordingAudioTrack);
       if (liveSrcVideo.length === 0) {
         return {
           ok: false,
@@ -8071,9 +8205,23 @@
       const clonedVideoTracks = [];
       const clonedAudioTracks = [];
       const unclonedAudioTracks = [];
-      for (const orig of liveSrcVideo) {
-        const cloned = trySafeCloneTrack(orig, protectedTracks);
-        if (cloned) clonedVideoTracks.push(cloned);
+      const generated = liveSrcVideo[0].constructor?.name === "MediaStreamTrackGenerator";
+      const effectiveFps = resolveTargetRecordingFps(liveSrcVideo[0], fps);
+      const captureFrames = () => createOffscreenVideoCanvasCapture(element, {
+        // 生成轨的 frameRate 可能只是浏览器估计值，以呈现回调为准，最多推送 30fps。
+        fps: generated ? 30 : effectiveFps,
+        videoDelayMs: generated ? videoDelayMs : 0,
+        createCanvas,
+        setIntervalFn,
+        clearIntervalFn,
+        preferPushMode
+      });
+      const isolated = generated ? captureFrames() : null;
+      if (!isolated) {
+        for (const orig of liveSrcVideo) {
+          const cloned = trySafeCloneTrack(orig, protectedTracks);
+          if (cloned) clonedVideoTracks.push(cloned);
+        }
       }
       for (const orig of liveSrcAudio) {
         const cloned = trySafeCloneTrack(orig, protectedTracks);
@@ -8098,14 +8246,7 @@
           cleanup: noop
         };
       }
-      const effectiveFps = resolveTargetRecordingFps(liveSrcVideo[0], fps);
-      const fallback = createOffscreenVideoCanvasCapture(element, {
-        fps: effectiveFps,
-        createCanvas,
-        setIntervalFn,
-        clearIntervalFn,
-        preferPushMode
-      });
+      const fallback = generated ? isolated : captureFrames();
       if (fallback && fallback.videoTracks.length > 0) {
         const surfaceTracks = [...fallback.videoTracks, ...clonedAudioTracks, ...unclonedAudioTracks];
         const ownedTracks2 = selectOwnedStoppableTracks(
@@ -8116,7 +8257,7 @@
           ok: true,
           reason: null,
           error: null,
-          strategy: "canvas-fallback",
+          strategy: isolated ? "canvas-sampled" : "canvas-fallback",
           surfaceTracks,
           ownedTracks: ownedTracks2,
           sourceVideoTrack: liveSrcVideo[0],
@@ -8199,6 +8340,78 @@
       cleanup: noop
     };
   }
+  function isRecordingAudioTrack(track) {
+    return isLiveTrack(track) && track.kind === "audio" && track.enabled !== false;
+  }
+  function getPlayerAudioOutput(player2, video) {
+    try {
+      if (!video?.srcObject?.getVideoTracks || video.mediaKeys) return null;
+      const core = player2?.getPlayerProxy?.()?._core;
+      if (core?._media !== video || core._mediaStream !== video.srcObject || core._cfg?.audioOutputMode !== "audioContext") return null;
+      const audio = core._audioTrack;
+      const node = audio?.gainNode;
+      if (!node || !audio.ctx || node.context !== audio.ctx || audio.ctx.state === "closed" || typeof node.connect !== "function" || typeof node.disconnect !== "function" || typeof audio.ctx.createMediaStreamDestination !== "function") return null;
+      const silent = video.muted || video.volume === 0 || node.gain?.value === 0 || audio.ctx.state !== "running";
+      return { node, silent };
+    } catch {
+      return null;
+    }
+  }
+  function acquirePlayerOutputTrack(node, acquired) {
+    let destination;
+    try {
+      destination = node.context.createMediaStreamDestination();
+      const tracks = destination.stream.getAudioTracks();
+      const owned = selectOwnedStoppableTracks(tracks, acquired.protectedTracks);
+      acquired.ownedTracks.push(...owned);
+      const track = owned.find(isRecordingAudioTrack);
+      if (!track) return null;
+      node.connect(destination);
+      const cleanup = acquired.cleanup;
+      acquired.cleanup = () => {
+        try {
+          node.disconnect(destination);
+        } catch {
+        }
+        cleanup();
+      };
+      return track;
+    } catch {
+      if (destination) {
+        try {
+          node.disconnect(destination);
+        } catch {
+        }
+      }
+      return null;
+    }
+  }
+  function acquirePlayerAudio(container, acquired) {
+    if (!container?.querySelectorAll) return null;
+    try {
+      const candidates = Array.from(container.querySelectorAll("audio")).filter(
+        (el3) => !el3.paused && !el3.ended && !el3.muted && el3.volume > 0 && el3.readyState >= 2
+      );
+      if (candidates.length !== 1) return null;
+      const el2 = candidates[0];
+      const guard = acquired.protectedTracks;
+      if (isMediaStreamLike(el2.srcObject)) {
+        const source = extractStreamTracks(el2.srcObject);
+        addTracksToProtected(source, guard.trackSet, guard.trackIds);
+        const audio = source.filter((t) => isRecordingAudioTrack(t) && !t.muted);
+        if (audio.length !== 1) return null;
+        const clone = trySafeCloneTrack(audio[0], guard);
+        if (clone) acquired.ownedTracks.push(clone);
+        return clone || audio[0];
+      }
+      const stream = (el2.captureStream || el2.mozCaptureStream)?.call(el2);
+      const tracks = extractStreamTracks(stream);
+      acquired.ownedTracks.push(...selectOwnedStoppableTracks(tracks, guard));
+      return tracks.find(isRecordingAudioTrack) || null;
+    } catch {
+      return null;
+    }
+  }
   function planRecordingTracks({
     surfaceMode = "video",
     surfaceTracks = [],
@@ -8207,8 +8420,8 @@
     const isCanvas = surfaceMode === "canvas" || surfaceMode === "wasm-canvas";
     const liveSurface = Array.isArray(surfaceTracks) ? surfaceTracks.filter(isLiveTrack) : [];
     const videoTracks = liveSurface.filter((t) => t.kind === "video");
-    const surfaceAudioTracks = liveSurface.filter((t) => t.kind === "audio");
-    const liveEnhancedAudio = Array.isArray(enhancedAudioTracks) ? enhancedAudioTracks.filter((t) => isLiveTrack(t) && (t.kind === void 0 || t.kind === "audio")) : [];
+    const surfaceAudioTracks = liveSurface.filter(isRecordingAudioTrack);
+    const liveEnhancedAudio = Array.isArray(enhancedAudioTracks) ? enhancedAudioTracks.filter(isRecordingAudioTrack) : [];
     if (videoTracks.length === 0) {
       return {
         ok: false,
@@ -8222,15 +8435,10 @@
         isCanvas
       };
     }
-    let audioTracks = [];
-    let audioSource = "none";
-    if (liveEnhancedAudio.length > 0) {
-      audioTracks = liveEnhancedAudio;
-      audioSource = "enhanced";
-    } else if (surfaceAudioTracks.length > 0) {
-      audioTracks = surfaceAudioTracks;
-      audioSource = "surface";
-    }
+    const candidates = [...liveEnhancedAudio, ...surfaceAudioTracks];
+    const audio = candidates.find((t) => !t.muted) || candidates[0];
+    const audioTracks = audio ? [audio] : [];
+    const audioSource = !audio ? "none" : liveEnhancedAudio.includes(audio) ? "enhanced" : "surface";
     const hasAudio = audioTracks.length > 0;
     const warnNoAudio = !hasAudio;
     return {
@@ -8332,6 +8540,7 @@
   function stopMediaStream(stream) {
     if (!stream || typeof stream.getTracks !== "function") return;
     for (const track of stream.getTracks()) {
+      if (track.readyState === "ended") continue;
       try {
         track.stop();
       } catch {
@@ -8537,6 +8746,7 @@
     let disposed = false;
     let capturing = false;
     let recSession = null;
+    let pendingTab = null;
     let lastCaptureRestriction = null;
     let badgeEl = null;
     let badgeTimeEl = null;
@@ -8548,6 +8758,7 @@
       if (!recSession) {
         return {
           recording: false,
+          pendingTab: !!pendingTab,
           elapsedSeconds: 0,
           maxSeconds: clampRecordMaxSeconds(getSettingsFromCtx(ctx).recordMaxSeconds),
           totalBytes: 0,
@@ -8594,7 +8805,8 @@
       const videoEl = info.video || ctx?.player?.getVideo?.() || null;
       const enhancedStream = videoEl ? ctx?.player?.getEnhancedAudioStream?.(videoEl) : null;
       const hasEnhancedAudio = !!(enhancedStream && typeof enhancedStream.getAudioTracks === "function" && enhancedStream.getAudioTracks().some((t) => t.readyState !== "ended"));
-      return { ...info, hasEnhancedAudio };
+      const output = !info.isCanvas && getPlayerAudioOutput(ctx.player, videoEl);
+      return { ...info, hasEnhancedAudio, hasPlayerOutput: !!output, outputSilent: !!output?.silent };
     }
     async function captureScreenshot(callerCtx = null) {
       const activeCtx = callerCtx || ctx;
@@ -8795,8 +9007,52 @@
         badgeTagEl.style.display = recSession.warnNoAudio ? "inline-flex" : "none";
       }
     }
+    function checkAudioSignal(session, stream, outputNode) {
+      if (!outputNode && typeof AudioContext !== "function") return;
+      let audioCtx, analyser, timer;
+      const close = () => {
+        clearInterval(timer);
+        session.stopAudioCheck = null;
+        if (outputNode) {
+          if (analyser) {
+            try {
+              outputNode.disconnect(analyser);
+            } catch {
+            }
+          }
+        } else {
+          try {
+            audioCtx?.close().catch(() => {
+            });
+          } catch {
+          }
+        }
+      };
+      try {
+        audioCtx = outputNode ? outputNode.context : new AudioContext();
+        const source = outputNode || audioCtx.createMediaStreamSource(stream);
+        analyser = audioCtx.createAnalyser();
+        source.connect(analyser);
+        const samples = new Float32Array(analyser.fftSize);
+        session.stopAudioCheck = close;
+        let checks = 0;
+        timer = setInterval(() => {
+          if (audioCtx.state !== "running" || session.stopping) return close();
+          analyser.getFloatTimeDomainData(samples);
+          if (samples.some((x) => Math.abs(x) > 1e-4)) return close();
+          if (++checks >= 30) {
+            close();
+            const hint = session.audioSource === "tab" ? "\u8BF7\u68C0\u67E5\u6240\u9009\u6807\u7B7E\u9875\u53CA\u64AD\u653E\u5668\u662F\u5426\u9759\u97F3" : "\u82E5\u80FD\u542C\u5230\u76F4\u64AD\uFF0C\u8BF7\u505C\u6B62\u540E\u6539\u7528\u300C\u6807\u7B7E\u9875\u58F0\u97F3\u5F55\u5236\u300D";
+            notify(session.ctx, `\u5F55\u5236\u5F00\u5934\u7EA6 3 \u79D2\u672A\u68C0\u6D4B\u5230\u58F0\u97F3\uFF0C\u53EF\u80FD\u662F\u76F4\u64AD\u6682\u65F6\u5B89\u9759\u3002${hint}`, "warn", 5500);
+          }
+        }, 100);
+      } catch {
+        close();
+      }
+    }
     function cleanupSessionResources(session) {
       if (!session) return;
+      session.stopAudioCheck?.();
       if (session.tickTimer) {
         clearInterval(session.tickTimer);
         session.tickTimer = null;
@@ -8895,6 +9151,10 @@
           "info",
           3200
         );
+      } else if (reason === "audio-ended") {
+        notify(activeCtx, "\u5F55\u5236\u97F3\u8F68\u5DF2\u7ED3\u675F\uFF0C\u5DF2\u505C\u6B62\u5E76\u4FDD\u5B58\u5DF2\u5F55\u7247\u6BB5", "warn", 3200);
+      } else if (reason === "error") {
+        notify(activeCtx, "\u5DF2\u5C1D\u8BD5\u4FDD\u5B58\u51FA\u9519\u524D\u7684\u7247\u6BB5\uFF0C\u6587\u4EF6\u53EF\u80FD\u4E0D\u5B8C\u6574", "warn", 3200);
       } else if (reason === "track-ended") {
         notify(
           activeCtx,
@@ -8912,6 +9172,8 @@
       }
     }
     function abortRecordingForUnload() {
+      pendingTab?.sync?.abort();
+      pendingTab = null;
       const session = recSession;
       if (!session) return;
       recSession = null;
@@ -8938,9 +9200,111 @@
       cleanupSessionResources(session);
       removeBadge();
     }
-    function startRecording(callerCtx = null) {
+    async function startTabRecording(callerCtx = null) {
+      const activeCtx = callerCtx || ctx;
+      if (disposed || ctx?.signal?.aborted || recSession || pendingTab) return false;
+      const devices = typeof navigator !== "undefined" && navigator.mediaDevices;
+      if (!devices?.getDisplayMedia) {
+        notify(activeCtx, "\u6D4F\u89C8\u5668\u4E0D\u652F\u6301\u6807\u7B7E\u9875\u5171\u4EAB\uFF0C\u8BF7\u4F7F\u7528\u652F\u6301\u5171\u4EAB\u6807\u7B7E\u9875\u97F3\u9891\u7684\u684C\u9762\u6D4F\u89C8\u5668", "warn");
+        return false;
+      }
+      const surface = resolveSurfaceInfo(ctx.player?.getMediaSurface?.());
+      if (!surface.ready) {
+        notify(activeCtx, "\u8BF7\u7B49\u5F85\u76F4\u64AD\u753B\u9762\u52A0\u8F7D\u540E\u518D\u5F55\u5236", "warn");
+        return false;
+      }
+      if (!surface.isCanvas && getPlayerAudioOutput(ctx.player, surface.video)?.silent) {
+        notify(activeCtx, "\u64AD\u653E\u5668\u5DF2\u9759\u97F3\u6216\u97F3\u9891\u5C1A\u672A\u542F\u52A8\uFF0C\u8BF7\u5148\u6253\u5F00\u76F4\u64AD\u58F0\u97F3\u518D\u5F55\u5236", "warn", 4e3);
+        return false;
+      }
+      const request = { webRid: getCurrentWebRid(ctx) };
+      pendingTab = request;
+      emitState();
+      let stream;
+      try {
+        stream = await devices.getDisplayMedia({
+          video: { displaySurface: "browser" },
+          // 标签页是已经混好的节目声。禁用语音通话处理，避免额外缓冲和增益变化。
+          // 仅给出偏好，不强制采样率或缓冲长度，也不改变本地播放。
+          audio: {
+            suppressLocalAudioPlayback: false,
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false
+          },
+          preferCurrentTab: true,
+          selfBrowserSurface: "include",
+          systemAudio: "exclude",
+          surfaceSwitching: "exclude"
+        });
+        if (pendingTab !== request || disposed || ctx?.signal?.aborted) return false;
+        if (request.webRid !== getCurrentWebRid(ctx) || ctx.player?.getMediaSurface?.()?.element !== surface.element) {
+          notify(activeCtx, "\u76F4\u64AD\u753B\u9762\u5DF2\u5207\u6362\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9\u6807\u7B7E\u9875\u5F55\u5236", "warn");
+          return false;
+        }
+        const screen = stream.getVideoTracks()[0];
+        if (screen?.getSettings?.()?.displaySurface !== "browser") {
+          notify(activeCtx, "\u672A\u786E\u8BA4\u5171\u4EAB\u7684\u662F\u6D4F\u89C8\u5668\u6807\u7B7E\u9875\uFF0C\u5DF2\u53D6\u6D88\u5F55\u5236\u3002\u8BF7\u9009\u62E9\u5F53\u524D\u76F4\u64AD\u6807\u7B7E\u9875", "warn", 4e3);
+          return false;
+        }
+        const audio = stream.getAudioTracks().find((t) => isRecordingAudioTrack(t) && !t.muted);
+        if (!audio) {
+          notify(activeCtx, "\u672A\u83B7\u53D6\u5230\u6807\u7B7E\u9875\u58F0\u97F3\uFF0C\u672A\u5F00\u59CB\u5F55\u5236\u3002\u8BF7\u52FE\u9009\u300C\u5171\u4EAB\u6807\u7B7E\u9875\u97F3\u9891\u300D\u5E76\u53D6\u6D88\u9759\u97F3", "warn", 4500);
+          return false;
+        }
+        for (const track of stream.getTracks()) if (track !== audio) track.stop();
+        if (!isRecordingAudioTrack(audio)) {
+          notify(activeCtx, "\u6D4F\u89C8\u5668\u5DF2\u7ED3\u675F\u6807\u7B7E\u9875\u58F0\u97F3\u5171\u4EAB\uFF0C\u672A\u5F00\u59CB\u5F55\u5236", "warn");
+          return false;
+        }
+        let delay = 0;
+        const source = surface.video?.srcObject;
+        if (!surface.isCanvas && !surface.video?.mediaKeys && !surface.video?.muted && source?.getVideoTracks?.()[0]?.constructor?.name === "MediaStreamTrackGenerator" && typeof MediaStreamTrackProcessor === "function" && typeof VideoFrame === "function") {
+          const probe = {
+            protectedTracks: collectProtectedTracks({ video: surface.video, enhancedAudioTracks: [audio] }),
+            ownedTracks: [],
+            cleanup() {
+            }
+          };
+          try {
+            const output = getPlayerAudioOutput(ctx.player, surface.video);
+            const reference = source.getAudioTracks?.().find((t) => isRecordingAudioTrack(t) && !t.muted) || output && !output.silent && acquirePlayerOutputTrack(output.node, probe);
+            if (reference) {
+              request.sync = new AbortController();
+              notify(activeCtx, "\u6B63\u5728\u6D4B\u91CF\u6807\u7B7E\u9875\u58F0\u97F3\u5EF6\u8FDF\uFF0C\u8BF7\u4FDD\u6301\u76F4\u64AD\u64AD\u653E", "info", 1600);
+              delay = await measureTabLagMs(reference, audio, request.sync.signal);
+            }
+          } finally {
+            probe.cleanup();
+            stopOwnedTracksSafely(probe.ownedTracks, probe.protectedTracks);
+          }
+          if (pendingTab !== request || disposed || ctx?.signal?.aborted) return false;
+          if (request.webRid !== getCurrentWebRid(ctx) || surface.video.srcObject !== source || ctx.player?.getMediaSurface?.()?.element !== surface.element || !isRecordingAudioTrack(audio)) {
+            notify(activeCtx, "\u76F4\u64AD\u753B\u9762\u6216\u5171\u4EAB\u97F3\u8F68\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9\u6807\u7B7E\u9875\u5F55\u5236", "warn");
+            return false;
+          }
+        }
+        if (!startRecording(activeCtx, audio, delay)) return false;
+        stream = null;
+        return true;
+      } catch (err) {
+        if (pendingTab === request) {
+          notify(activeCtx, err?.name === "NotAllowedError" ? "\u5DF2\u53D6\u6D88\u5171\u4EAB\u6216\u6D4F\u89C8\u5668\u672A\u6388\u6743\uFF0C\u672A\u5F00\u59CB\u5F55\u5236" : "\u65E0\u6CD5\u83B7\u53D6\u6807\u7B7E\u9875\u58F0\u97F3\uFF0C\u672A\u5F00\u59CB\u5F55\u5236", "warn");
+        }
+        return false;
+      } finally {
+        if (stream) stopMediaStream(stream);
+        if (pendingTab === request) pendingTab = null;
+        if (!disposed) emitState();
+      }
+    }
+    function startRecording(callerCtx = null, tabAudio = null, videoDelayMs = 0) {
       const activeCtx = callerCtx || ctx;
       if (disposed || ctx?.signal?.aborted) return false;
+      if (pendingTab && !tabAudio) {
+        notify(activeCtx, "\u8BF7\u5148\u5B8C\u6210\u6216\u53D6\u6D88\u6807\u7B7E\u9875\u5171\u4EAB", "info");
+        return false;
+      }
       if (recSession) {
         notify(activeCtx, "\u5F53\u524D\u6B63\u5728\u5F55\u5236\u4E2D", "info");
         return true;
@@ -8967,7 +9331,8 @@
         enhancedAudioTracks,
         fps: targetFps,
         createCanvas: typeof activeCtx?.createCanvas === "function" ? activeCtx.createCanvas : null,
-        preferPushMode: activeCtx?.preferPushMode ?? null
+        preferPushMode: activeCtx?.preferPushMode ?? null,
+        videoDelayMs
       });
       if (!acquired.ok) {
         if (acquired.reason === "unsupported") {
@@ -8984,7 +9349,7 @@
         }
         return false;
       }
-      const plan = planRecordingTracks({
+      let plan = planRecordingTracks({
         surfaceMode: info.renderMode,
         surfaceTracks: acquired.surfaceTracks,
         enhancedAudioTracks
@@ -9002,6 +9367,42 @@
         notify(activeCtx, "\u65E0\u6CD5\u83B7\u53D6\u76F4\u64AD\u89C6\u9891\u8F68\u9053\uFF0C\u5F55\u5236\u542F\u52A8\u5931\u8D25", "error");
         return false;
       }
+      let alternate = tabAudio;
+      let outputNode = null;
+      if (!alternate && (!plan.hasAudio || plan.audioTracks[0].muted)) {
+        const output = !info.isCanvas && getPlayerAudioOutput(ctx.player, videoEl);
+        if (output?.silent) {
+          try {
+            acquired.cleanup();
+          } catch {
+          }
+          stopOwnedTracksSafely(acquired.ownedTracks, acquired.protectedTracks, {
+            element: info.element,
+            video: videoEl,
+            enhancedAudioTracks
+          });
+          notify(activeCtx, "\u64AD\u653E\u5668\u5DF2\u9759\u97F3\u6216\u97F3\u9891\u5C1A\u672A\u542F\u52A8\uFF0C\u8BF7\u5148\u6253\u5F00\u76F4\u64AD\u58F0\u97F3\u518D\u5F55\u5236", "warn", 4e3);
+          return false;
+        }
+        if (output) {
+          alternate = acquirePlayerOutputTrack(output.node, acquired);
+          if (alternate) outputNode = output.node;
+        } else {
+          const container = ctx.player?.getPlayerContainer?.();
+          if (container?.contains?.(info.element)) alternate = acquirePlayerAudio(container, acquired);
+        }
+      }
+      if (alternate) {
+        if (tabAudio) acquired.ownedTracks.push(tabAudio);
+        plan = {
+          ...plan,
+          audioSource: tabAudio ? "tab" : outputNode ? "web-audio" : "player",
+          audioTracks: [alternate],
+          tracks: [...plan.videoTracks, alternate],
+          hasAudio: true,
+          warnNoAudio: false
+        };
+      }
       const selectedTrackSet = new Set(plan.tracks);
       const sessionOwnedTracks = [];
       const unusedOwnedTracks = [];
@@ -9016,10 +9417,13 @@
           enhancedAudioTracks
         });
       }
-      const combinedStream = new MediaStream(plan.tracks);
       const preferredMime = selectRecordingMimeType(
         typeof MediaRecorder.isTypeSupported === "function" ? (m) => MediaRecorder.isTypeSupported(m) : null,
-        { hasAudio: plan.hasAudio }
+        {
+          hasAudio: plan.hasAudio,
+          // 实时 WebCodecs 录制优先较轻的 VP8，避免高分辨率 VP9 软件编码积压。
+          preferVp8: acquired.strategy === "canvas-sampled"
+        }
       );
       const recorderOpts = computeRecordingOptions({
         mimeType: preferredMime,
@@ -9028,29 +9432,30 @@
         fps: acquired.fps || targetFps,
         hasAudio: plan.hasAudio
       });
-      let recorder = null;
+      let recorder, combinedStream;
       try {
-        recorder = new MediaRecorder(combinedStream, recorderOpts);
-      } catch {
+        combinedStream = new MediaStream(plan.tracks);
         try {
-          recorder = preferredMime ? new MediaRecorder(combinedStream, { mimeType: preferredMime }) : new MediaRecorder(combinedStream);
+          recorder = new MediaRecorder(combinedStream, recorderOpts);
         } catch {
           try {
+            recorder = new MediaRecorder(combinedStream, { mimeType: preferredMime });
+          } catch {
             recorder = new MediaRecorder(combinedStream);
-          } catch (err) {
-            try {
-              acquired.cleanup();
-            } catch {
-            }
-            stopOwnedTracksSafely(sessionOwnedTracks, acquired.protectedTracks, {
-              element: info.element,
-              video: videoEl,
-              enhancedAudioTracks
-            });
-            notify(activeCtx, `\u521D\u59CB\u5316 MediaRecorder \u5931\u8D25\uFF1A${err?.message || String(err)}`, "error", 3200);
-            return false;
           }
         }
+      } catch (err) {
+        try {
+          acquired.cleanup();
+        } catch {
+        }
+        stopOwnedTracksSafely(sessionOwnedTracks, acquired.protectedTracks, {
+          element: info.element,
+          video: videoEl,
+          enhancedAudioTracks
+        });
+        notify(activeCtx, `\u521D\u59CB\u5316 MediaRecorder \u5931\u8D25\uFF1A${err?.message || String(err)}`, "error", 3200);
+        return false;
       }
       const settings = getSettingsFromCtx(activeCtx);
       const maxSeconds = clampRecordMaxSeconds(settings.recordMaxSeconds);
@@ -9086,6 +9491,7 @@
         endedWatchers: []
       };
       recorder.ondataavailable = (e) => {
+        if (session.finalized) return;
         if (e?.data && e.data.size > 0) {
           session.chunks.push(e.data);
           session.totalBytes += e.data.size;
@@ -9097,8 +9503,7 @@
       recorder.onerror = (e) => {
         const msg = e?.error?.message || e?.message || "\u7F16\u7801\u5668\u5F02\u5E38";
         notify(activeCtx, `\u5F55\u5236\u8FC7\u7A0B\u51FA\u9519\uFF1A${msg}`, "error", 3200);
-        session.stopReason = "error";
-        finalizeSession(session);
+        if (recSession === session && !session.stopping) stopRecording({ reason: "error" });
       };
       recorder.onstop = () => {
         finalizeSession(session);
@@ -9108,11 +9513,12 @@
       if (plan.videoTracks[0] && plan.videoTracks[0] !== acquired.sourceVideoTrack) {
         watchTargets.push(plan.videoTracks[0]);
       }
+      watchTargets.push(...plan.audioTracks);
       for (const track of watchTargets) {
         if (track && typeof track.addEventListener === "function") {
           const handler = () => {
             if (recSession === session && !session.stopping) {
-              stopRecording({ reason: "track-ended" });
+              stopRecording({ reason: track.kind === "audio" ? "audio-ended" : "track-ended" });
             }
           };
           try {
@@ -9122,6 +9528,7 @@
           }
         }
       }
+      pendingTab = null;
       recSession = session;
       try {
         recorder.start(1e3);
@@ -9131,8 +9538,13 @@
         notify(activeCtx, `\u542F\u52A8\u5F55\u5236\u5931\u8D25\uFF1A${err?.message || String(err)}`, "error", 3200);
         return false;
       }
+      if (plan.hasAudio) checkAudioSignal(session, combinedStream, outputNode);
       session.tickTimer = setInterval(() => {
         if (recSession !== session || session.stopping) return;
+        if (outputNode && getPlayerAudioOutput(ctx.player, videoEl)?.node !== outputNode) {
+          stopRecording({ reason: "audio-ended" });
+          return;
+        }
         session.elapsedSeconds = Math.min(
           session.maxSeconds,
           Math.floor((Date.now() - session.startedAt) / 1e3)
@@ -9152,12 +9564,13 @@
       mountOrUpdateBadge();
       emitState();
       if (plan.warnNoAudio) {
-        notify(
-          activeCtx,
-          info.isCanvas ? "\u5F53\u524D\u4E3A H.265 WASM \u753B\u5E03\u6E32\u67D3\uFF0C\u672A\u68C0\u6D4B\u5230\u97F3\u9891\u589E\u5F3A\u6D41\uFF0C\u672C\u6B21\u5F55\u5236\u5C06\u4EC5\u5305\u542B\u753B\u9762\uFF08\u65E0\u58F0\uFF09" : "\u5F53\u524D\u76F4\u64AD\u6D41\u672A\u66B4\u9732\u72EC\u7ACB\u97F3\u9891\u8F68\uFF0C\u672C\u6B21\u5F55\u5236\u5C06\u4EC5\u5305\u542B\u753B\u9762\uFF08\u65E0\u58F0\uFF09",
-          "warn",
-          3800
-        );
+        const source = info.isCanvas ? "\u753B\u5E03" : info.element.srcObject?.getTracks ? "\u64AD\u653E\u5668\u5A92\u4F53\u6D41" : "\u89C6\u9891\u6355\u83B7\u6D41";
+        const hint = typeof navigator !== "undefined" && navigator.mediaDevices?.getDisplayMedia ? "\u82E5\u80FD\u542C\u5230\u58F0\u97F3\uFF0C\u8BF7\u505C\u6B62\u540E\u5728\u300C\u622A\u56FE\u4E0E\u77ED\u89C6\u9891\u5F55\u5236\u300D\u4E2D\u9009\u62E9\u300C\u6807\u7B7E\u9875\u58F0\u97F3\u5F55\u5236\u300D" : "\u5F53\u524D\u6D4F\u89C8\u5668\u4E0D\u652F\u6301\u6807\u7B7E\u9875\u58F0\u97F3\u5F55\u5236\uFF0C\u8BF7\u6362\u7528\u652F\u6301\u5171\u4EAB\u6807\u7B7E\u9875\u97F3\u9891\u7684\u6D4F\u89C8\u5668";
+        notify(activeCtx, `${source}\u6CA1\u6709\u53EF\u7528\u97F3\u8F68\uFF0C\u672C\u6B21\u4EC5\u5F55\u753B\u9762\u3002${hint}`, "warn", 6e3);
+      } else if (plan.audioSource === "tab") {
+        notify(activeCtx, "\u5F00\u59CB\u5F55\u5236\u76F4\u64AD\u753B\u9762\u548C\u6240\u9009\u6807\u7B7E\u9875\u7684\u5168\u90E8\u58F0\u97F3", "info", 3200);
+      } else if (plan.audioSource === "web-audio") {
+        notify(activeCtx, "\u5DF2\u63A5\u5165\u64AD\u653E\u5668\u58F0\u97F3\uFF0C\u5F55\u5236\u671F\u95F4\u8BF7\u4FDD\u6301\u76F4\u64AD\u58F0\u97F3\u5F00\u542F", "info", 3500);
       } else if (plan.audioSource === "enhanced") {
         notify(
           activeCtx,
@@ -9171,6 +9584,12 @@
       return true;
     }
     function stopRecording({ reason = "manual" } = {}) {
+      if (pendingTab) {
+        pendingTab?.sync?.abort();
+        pendingTab = null;
+        emitState();
+        return true;
+      }
       const session = recSession;
       if (!session || session.stopping) return false;
       session.stopping = true;
@@ -9200,6 +9619,7 @@
           finalizeSession(session);
           return true;
         }
+        if (session.finalized) return true;
         session.stopFallbackTimer = setTimeout(() => {
           finalizeSession(session);
         }, 2e3);
@@ -9236,6 +9656,8 @@
     function dispose() {
       if (disposed) return;
       disposed = true;
+      pendingTab?.sync?.abort();
+      pendingTab = null;
       unsubFs();
       if (lifecycleTarget && typeof lifecycleTarget.removeEventListener === "function") {
         try {
@@ -9257,6 +9679,7 @@
       captureScreenshot,
       captureViaDisplayMediaManual,
       startRecording,
+      startTabRecording,
       stopRecording,
       toggleRecording,
       isRecording: () => !!(recSession && !recSession.stopping),
@@ -9365,6 +9788,18 @@
     });
     fallbackRow.append(fallbackHint, displayCaptureBtn);
     container.appendChild(fallbackRow);
+    const audioRow = ui.el("div", { className: "dyex-row" });
+    const tabRecBtn = ui.createButton({
+      label: "\u6807\u7B7E\u9875\u58F0\u97F3\u5F55\u5236",
+      size: "sm",
+      title: "\u5F55\u5236\u76F4\u64AD\u539F\u753B\u548C\u6240\u9009\u6807\u7B7E\u9875\u7684\u5168\u90E8\u58F0\u97F3",
+      onClick: () => activeController2?.startTabRecording(ctx)
+    });
+    audioRow.append(ui.el("span", {
+      className: "dyex-desc",
+      text: "\u666E\u901A\u5F55\u5236\u65E0\u58F0\u65F6\uFF0C\u8BF7\u5148\u505C\u6B62\u5F55\u5236\uFF0C\u518D\u9009\u5F53\u524D\u76F4\u64AD\u6807\u7B7E\u9875\u5E76\u52FE\u9009\u5171\u4EAB\u97F3\u9891\u3002\u4F1A\u5F55\u5165\u8BE5\u6807\u7B7E\u9875\u7684\u5168\u90E8\u58F0\u97F3\u3002"
+    }), tabRecBtn);
+    container.appendChild(audioRow);
     const statusRow = ui.el("div", { className: "dyex-row" });
     const surfaceText = ui.el("span", { className: "dyex-desc", text: "\u68C0\u6D4B\u76F4\u64AD\u753B\u9762\u4E2D..." });
     const statusBadge = ui.el("span", { className: "dyex-badge", text: inRoom ? "\u5C31\u7EEA" : "\u975E\u623F\u95F4\u9875" });
@@ -9377,6 +9812,8 @@
         maxSeconds: RECORD_DEFAULT_SECONDS,
         warnNoAudio: false
       };
+      tabRecBtn.disabled = !inRoom || !activeController2 || recState.recording || !!recState.pendingTab;
+      recBtn.disabled = !inRoom || !!recState.pendingTab;
       if (recState.recording) {
         recBtn.textContent = `\u23F9 \u505C\u6B62 (${formatDuration(recState.elapsedSeconds)}/${formatDuration(recState.maxSeconds)})`;
         recBtn.className = "dyex-btn dyex-btn-danger";
@@ -9384,7 +9821,7 @@
       } else {
         recBtn.textContent = "\u23FA \u5F00\u59CB\u5F55\u5236";
         recBtn.className = "dyex-btn";
-        statusBadge.textContent = inRoom ? "\u5C31\u7EEA" : "\u975E\u623F\u95F4\u9875";
+        statusBadge.textContent = recState.pendingTab ? "\u7B49\u5F85\u5171\u4EAB" : inRoom ? "\u5C31\u7EEA" : "\u975E\u623F\u95F4\u9875";
       }
       if (recState.lastCaptureRestriction) {
         fallbackHint.textContent = "\u4E0A\u6B21\u76F4\u63A5\u6293\u5E27\u53D7\u9650\uFF0C\u53EF\u70B9\u51FB\u53F3\u4FA7\u6309\u94AE\u624B\u52A8\u6807\u7B7E\u9875\u6355\u83B7";
@@ -9403,7 +9840,13 @@
         return;
       }
       const modeLabel = diag.surfaceLabel || formatSurfaceModeLabel(diag);
-      const audioHint = diag.hasEnhancedAudio ? " \xB7 \u97F3\u9891\u589E\u5F3A\u5DF2\u8054\u52A8" : diag.isCanvas ? " \xB7 \u5F55\u5236\u9ED8\u8BA4\u65E0\u58F0" : "";
+      let audioHint = "";
+      if (recState.audioSource === "tab") audioHint = " \xB7 \u6807\u7B7E\u9875\u58F0\u97F3";
+      else if (recState.audioSource === "player") audioHint = " \xB7 \u72EC\u7ACB\u97F3\u9891\u5143\u7D20";
+      else if (diag.hasEnhancedAudio) audioHint = " \xB7 \u97F3\u9891\u589E\u5F3A\u53EF\u7528";
+      else if (diag.hasPlayerOutput) {
+        audioHint = diag.outputSilent ? " \xB7 \u8BF7\u5F00\u542F\u76F4\u64AD\u58F0\u97F3" : " \xB7 \u64AD\u653E\u5668\u58F0\u97F3";
+      }
       surfaceText.textContent = `${modeLabel} ${diag.width}\xD7${diag.height}${audioHint}`;
     };
     updateLiveUi();

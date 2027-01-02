@@ -18,6 +18,7 @@ import {
   collectProtectedTracks,
   computeDisplayCaptureCropRect,
   computeRecordingOptions,
+  estimateTabLagMs,
   createOffscreenVideoCanvasCapture,
   formatByteSize,
   formatCaptureTimestamp,
@@ -1433,14 +1434,12 @@ test("captureEngine: 无音轨录制诚信告警区分 WebCodecs/video 与 H.265
       },
     });
     assert.equal(videoCtrl.startRecording(), true);
-    assert.deepEqual(videoToasts[0], {
-      msg: "当前直播流未暴露独立音频轨，本次录制将仅包含画面（无声）",
-      type: "warn",
-    });
+    assert.equal(videoToasts[0].type, "warn");
+    assert.match(videoToasts[0].msg, /播放器媒体流.*仅录画面.*标签页声音录制/);
     videoCtrl.stopRecording({ reason: "manual" });
     videoCtrl.dispose();
 
-    // 2. H.265 WASM 画布无增强音频流 -> 保持 H.265 WASM 文案
+    // 2. 画布无增强音频流 -> 提示画布无声，不推断编码格式
     const canvasTrack = makeMockTrack("wasm-no-audio-v", "video");
     const wasmCanvas = {
       tagName: "CANVAS",
@@ -1464,11 +1463,601 @@ test("captureEngine: 无音轨录制诚信告警区分 WebCodecs/video 与 H.265
       },
     });
     assert.equal(canvasCtrl.startRecording(), true);
-    assert.deepEqual(canvasToasts[0], {
-      msg: "当前为 H.265 WASM 画布渲染，未检测到音频增强流，本次录制将仅包含画面（无声）",
-      type: "warn",
-    });
+    assert.equal(canvasToasts[0].type, "warn");
+    assert.match(canvasToasts[0].msg, /画布.*仅录画面.*标签页声音录制/);
     canvasCtrl.stopRecording({ reason: "manual" });
     canvasCtrl.dispose();
+  });
+});
+
+function recordingFixture(audioElements = []) {
+  const original = makeMockTrack("host-video");
+  const video = { tagName: "VIDEO", videoWidth: 640, videoHeight: 360, srcObject: makeMockStream([original]) };
+  const container = {
+    contains: (el) => el === video,
+    querySelectorAll: (selector) => selector === "audio" ? audioElements : [],
+  };
+  const messages = [];
+  const ctx = {
+    window: createMockEventTarget(),
+    webRid: "123",
+    toast: (msg) => messages.push(msg),
+    player: {
+      getMediaSurface: () => ({ element: video, video }),
+      getPlayerContainer: () => container,
+    },
+  };
+  return { ctx, video, original, messages };
+}
+
+function sharedTab(surface = "browser") {
+  const video = makeMockTrack("shared-video");
+  video.getSettings = () => ({ displaySurface: surface });
+  const audio = makeMockTrack("shared-audio", "audio");
+  return { video, audio, stream: makeMockStream([video, audio]) };
+}
+
+async function withTabPicker(getDisplayMedia, run) {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { mediaDevices: { getDisplayMedia } } });
+  try {
+    await withMockBrowserGlobals(run);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "navigator", previous);
+    else delete globalThis.navigator;
+  }
+}
+
+test("录制仅选取一路音频，忽略禁用轨，增强轨暂时静音时优先使用原声", () => {
+  const video = makeMockTrack("video");
+  const disabled = { ...makeMockTrack("disabled", "audio"), enabled: false };
+  const muted = { ...makeMockTrack("muted", "audio"), muted: true };
+  const audio = makeMockTrack("native", "audio");
+  const plan = planRecordingTracks({
+    surfaceTracks: [video, disabled, audio, makeMockTrack("other", "audio")],
+    enhancedAudioTracks: [muted],
+  });
+  assert.deepEqual(plan.tracks, [video, audio]);
+  assert.equal(planRecordingTracks({ surfaceTracks: [video, disabled] }).warnNoAudio, true);
+});
+
+test("普通录制自动补同一播放器独立音频：安全克隆或 captureStream，拒绝歧义与跨域，不申请共享", async () => {
+  const { createCaptureController } = await loadCaptureEngine();
+  let requests = 0;
+  await withTabPicker(() => { requests++; }, ({ createdRecorders }) => {
+    const host = makeMockTrack("player", "audio");
+    const captured = makeMockTrack("captured", "audio");
+    const el = { volume: 1, readyState: 4, paused: false, srcObject: makeMockStream([host]),
+      captureStream: () => makeMockStream([captured]) };
+    const elements = [el];
+    const { ctx, original, video } = recordingFixture(elements);
+    video.muted = true;
+    const ctrl = createCaptureController(ctx);
+    try {
+      assert.equal(ctrl.toggleRecording(), true);
+      assert.equal(ctrl.getRecordingState().audioSource, "player");
+      const clone = createdRecorders[0].stream.getTracks()[1];
+      assert.notEqual(clone, host);
+      assert.equal(host.cloneCalls, 1);
+      ctrl.toggleRecording();
+      assert.equal(clone.stopCalls, 1);
+      assert.equal(captured.stopCalls, 0);
+      el.srcObject = null;
+      ctrl.startRecording();
+      assert.equal(createdRecorders[1].stream.getTracks()[1], captured);
+      ctrl.stopRecording({ reason: "route-change" });
+      assert.equal(captured.stopCalls, 1);
+      el.captureStream = () => { throw new DOMException("CORS", "SecurityError"); };
+      ctrl.startRecording();
+      assert.equal(ctrl.getRecordingState().warnNoAudio, true);
+      ctrl.stopRecording();
+      el.srcObject = makeMockStream([host]);
+      elements.push({ ...el });
+      ctrl.startRecording();
+      assert.equal(ctrl.getRecordingState().warnNoAudio, true);
+      ctrl.stopRecording();
+      assert.equal(host.cloneCalls, 1);
+      assert.equal(host.stopCalls + original.stopCalls + requests, 0);
+    } finally {
+      ctrl.dispose();
+    }
+  });
+});
+
+test("手动共享仅取标签页声音，释放共享画面，结束共享或切房时停录一次并释放录制轨道", async () => {
+  const { createCaptureController } = await loadCaptureEngine();
+  let shared, options;
+  await withTabPicker(async (opts) => { options = opts; return shared.stream; }, async ({ createdRecorders, downloads }) => {
+    const { ctx, original } = recordingFixture();
+    const ctrl = createCaptureController(ctx);
+    try {
+      for (const reason of ["ended", "route-change", "pagehide"]) {
+        shared = sharedTab();
+        assert.equal(await ctrl.startTabRecording(), true);
+        assert.equal(options.systemAudio, "exclude");
+        // 保留共享的原声，不让浏览器把直播混音送入语音通话处理链。
+        assert.equal(options.audio.echoCancellation, false);
+        assert.equal(options.audio.noiseSuppression, false);
+        assert.equal(options.audio.autoGainControl, false);
+        assert.equal(options.audio.suppressLocalAudioPlayback, false);
+        assert.equal(ctrl.getRecordingState().audioSource, "tab");
+        const [video, audio] = createdRecorders.at(-1).stream.getTracks();
+        assert.notEqual(video, shared.video);
+        assert.equal(shared.video.stopCalls, 1);
+        assert.equal(audio, shared.audio);
+        assert.equal(audio.stopCalls, 0);
+        if (reason === "ended") audio._emit("ended");
+        if (reason === "route-change") ctrl.stopRecording({ reason });
+        if (reason === "pagehide") ctx.window.dispatch("pagehide");
+        assert.equal(ctrl.isRecording(), false);
+        assert.equal(video.stopCalls, 1);
+        assert.equal(audio.stopCalls, 1);
+        assert.equal(audio._listenerCount("ended"), 0);
+      }
+      assert.equal(downloads.length, 2);
+      assert.equal(original.stopCalls, 0);
+    } finally {
+      ctrl.dispose();
+    }
+  });
+});
+
+test("共享取消、无声、非标签页及授权期间切房都不启动录制，迟到的轨道全部释放", async () => {
+  const { createCaptureController } = await loadCaptureEngine();
+  let choose;
+  await withTabPicker(() => choose(), async ({ createdRecorders }) => {
+    const { ctx, original } = recordingFixture();
+    const ctrl = createCaptureController(ctx);
+    choose = async () => { throw new DOMException("cancel", "NotAllowedError"); };
+    assert.equal(await ctrl.startTabRecording(), false);
+    const noAudio = sharedTab();
+    choose = () => makeMockStream([noAudio.video]);
+    assert.equal(await ctrl.startTabRecording(), false);
+    assert.equal(noAudio.video.stopCalls, 1);
+    for (const kind of ["window", "monitor", "browser"]) {
+      const shared = sharedTab(kind);
+      if (kind === "browser") shared.audio.enabled = false;
+      choose = () => shared.stream;
+      assert.equal(await ctrl.startTabRecording(), false);
+      assert.equal(shared.video.stopCalls, 1);
+      assert.equal(shared.audio.stopCalls, 1);
+    }
+    let resolve;
+    choose = () => new Promise((done) => { resolve = done; });
+    const pending = ctrl.startTabRecording();
+    assert.equal(ctrl.getRecordingState().pendingTab, true);
+    assert.equal(await ctrl.startTabRecording(), false);
+    assert.equal(ctrl.startRecording(), false);
+    ctrl.dispose();
+    const late = sharedTab();
+    resolve(late.stream);
+    assert.equal(await pending, false);
+    assert.equal(late.video.stopCalls + late.audio.stopCalls, 2);
+    assert.equal(createdRecorders.length + original.stopCalls, 0);
+  });
+});
+
+test("共享后的合流、编码器初始化、启动与运行中失败均清理共享与克隆轨道，保留宿主", async () => {
+  const { createCaptureController } = await loadCaptureEngine();
+  let shared;
+  await withTabPicker(() => shared.stream, async ({ createdRecorders }) => {
+    const { ctx, original } = recordingFixture();
+    const ctrl = createCaptureController(ctx);
+    const MS = globalThis.MediaStream;
+    const MR = globalThis.MediaRecorder;
+    let clone;
+    const cloneVideo = original.clone;
+    original.clone = () => (clone = cloneVideo.call(original));
+    for (const phase of ["combine", "constructor", "start", "error"]) {
+      shared = sharedTab();
+      globalThis.MediaStream = phase === "combine" ? class { constructor() { throw Error("combine"); } } : MS;
+      globalThis.MediaRecorder = class extends MR {
+        constructor(...args) {
+          if (phase === "constructor") throw Error("init");
+          super(...args);
+        }
+        start() {
+          if (phase === "start") throw Error("start");
+          super.start();
+        }
+      };
+      assert.equal(await ctrl.startTabRecording(), phase === "error");
+      if (phase === "error") createdRecorders.at(-1).onerror({ message: "encoder" });
+      assert.equal(ctrl.isRecording(), false);
+      assert.equal(clone.stopCalls, 1);
+      assert.equal(shared.audio.stopCalls, 1);
+      assert.equal(shared.video.stopCalls, 1);
+      assert.equal(original.stopCalls, 0);
+    }
+    ctrl.dispose();
+  });
+});
+
+test("开头全零时提示而不伪造音轨，检测到声音或停止时关闭旁路检测", async () => {
+  const { createCaptureController } = await loadCaptureEngine();
+  await withMockBrowserGlobals(() => {
+    const { ctx, video, original, messages } = recordingFixture();
+    const audio = makeMockTrack("native", "audio");
+    video.srcObject = makeMockStream([original, audio]);
+    const previous = globalThis.AudioContext;
+    const schedule = globalThis.setInterval;
+    const cancel = globalThis.clearInterval;
+    const ctrl = createCaptureController(ctx);
+    let sample, amplitude = 0, closed = 0;
+    globalThis.AudioContext = class {
+      state = "running";
+      createMediaStreamSource() { return { connect() {} }; }
+      createAnalyser() {
+        return { fftSize: 64, getFloatTimeDomainData: (data) => data.fill(amplitude) };
+      }
+      async close() { closed++; }
+    };
+    globalThis.setInterval = (cb, ms) => ms === 100 ? (sample = cb) : schedule(cb, ms);
+    globalThis.clearInterval = (id) => {
+      if (id === sample) sample = null;
+      else cancel(id);
+    };
+    try {
+      assert.equal(ctrl.startRecording(), true);
+      for (let i = 0; i < 30; i++) sample();
+      assert.equal(sample, null);
+      assert.match(messages.at(-1), /未检测到声音/);
+      assert.equal(ctrl.getRecordingState().audioSource, "surface");
+      ctrl.stopRecording();
+      amplitude = 0.03;
+      ctrl.startRecording();
+      sample();
+      assert.equal(sample, null);
+      ctrl.stopRecording();
+      ctrl.startRecording();
+      ctrl.stopRecording();
+      assert.equal(sample, null);
+      assert.equal(closed, 3);
+      assert.equal(messages.filter((msg) => msg.includes("未检测到声音")).length, 1);
+      assert.equal(audio.stopCalls + original.stopCalls, 0);
+    } finally {
+      ctrl.dispose();
+      globalThis.setInterval = schedule;
+      globalThis.clearInterval = cancel;
+      if (previous === undefined) delete globalThis.AudioContext;
+      else globalThis.AudioContext = previous;
+    }
+  });
+});
+
+function playerOutputFixture() {
+  const fixture = recordingFixture();
+  const { ctx, video } = fixture;
+  const unused = makeMockTrack("silent-but-live", "audio");
+  const connected = new Set(["speakers"]);
+  const created = [];
+  const audioCtx = {
+    state: "running",
+    createMediaStreamDestination() {
+      const track = makeMockTrack("destination-" + created.length, "audio");
+      created.push(track);
+      return { stream: makeMockStream([track]) };
+    },
+  };
+  const gainNode = {
+    gain: { value: 0.6 },
+    context: audioCtx,
+    connect(dest) { connected.add(dest); },
+    disconnect(dest) { connected.delete(dest); },
+  };
+  const core = {
+    _cfg: { audioOutputMode: "audioContext" },
+    _media: video,
+    _mediaStream: video.srcObject,
+    _audioTrack: { track: unused, ctx: audioCtx, gainNode },
+  };
+  ctx.player.getPlayerProxy = () => ({ _core: core });
+  return { ...fixture, created, connected, unused, audioCtx, gainNode, core };
+}
+
+test("WebCodecs 仅视频 + AudioWorklet：取当前播放器音量输出，绝不把空的内部 live 轨当成原声", async () => {
+  const { createCaptureController } = await loadCaptureEngine();
+  await withMockBrowserGlobals(({ createdRecorders, downloads }) => {
+    const { ctx, created, connected, unused, original, audioCtx } = playerOutputFixture();
+    const ctrl = createCaptureController(ctx);
+    try {
+      assert.equal(ctrl.getSurfaceDiagnostics().hasPlayerOutput, true);
+      assert.equal(created.length, 0);
+      for (const reason of ["manual", "route-change", "pagehide"]) {
+        assert.equal(ctrl.toggleRecording(), true);
+        assert.equal(ctrl.getRecordingState().audioSource, "web-audio");
+        assert.equal(connected.size, 2);
+        const tracks = createdRecorders.at(-1).stream.getTracks();
+        assert.equal(tracks.length, 2);
+        assert.equal(tracks[1], created.at(-1));
+        if (reason === "pagehide") ctx.window.dispatch("pagehide");
+        else ctrl.stopRecording({ reason });
+        assert.deepEqual([...connected], ["speakers"]);
+        assert.equal(created.at(-1).stopCalls, 1);
+        assert.equal(tracks[0].stopCalls, 1);
+      }
+      assert.equal(downloads.length, 2);
+      assert.equal(unused.stopCalls + unused.cloneCalls + original.stopCalls, 0);
+      assert.equal(audioCtx.state, "running");
+    } finally {
+      ctrl.dispose();
+    }
+  });
+});
+
+test("播放器静音或上下文暂停时提示开启声音，不擅自恢复、不触发共享、不开始无声录制", async () => {
+  const { createCaptureController } = await loadCaptureEngine();
+  let requests = 0;
+  await withTabPicker(() => { requests++; }, async ({ createdRecorders }) => {
+    const { ctx, created, video, audioCtx, gainNode, messages } = playerOutputFixture();
+    const ctrl = createCaptureController(ctx);
+    try {
+      for (const [obj, key, value] of [[audioCtx, "state", "suspended"], [gainNode.gain, "value", 0], [video, "muted", true]]) {
+        const previous = obj[key];
+        obj[key] = value;
+        assert.equal(ctrl.startRecording(), false);
+        assert.equal(await ctrl.startTabRecording(), false);
+        assert.equal(obj[key], value);
+        assert.match(messages.at(-1), /先打开直播声音/);
+        obj[key] = previous;
+      }
+      assert.equal(created.length + requests + createdRecorders.length, 0);
+    } finally {
+      ctrl.dispose();
+    }
+  });
+});
+
+test("播放器对象不匹配、加密或接口变化不接入旧声音，接线失败或启动异常都清理自建分支", async () => {
+  const { createCaptureController } = await loadCaptureEngine();
+  await withMockBrowserGlobals(() => {
+    const { ctx, core, created, connected, gainNode, video, original } = playerOutputFixture();
+    const ctrl = createCaptureController(ctx);
+    try {
+      for (const [obj, key, value] of [[core, "_media", {}], [core, "_mediaStream", {}],
+        [core._cfg, "audioOutputMode", "other"], [video, "mediaKeys", {}], [gainNode, "context", {}]]) {
+        const previous = obj[key];
+        obj[key] = value;
+        assert.equal(ctrl.getSurfaceDiagnostics().hasPlayerOutput, false);
+        obj[key] = previous;
+      }
+      const connect = gainNode.connect;
+      gainNode.connect = () => { throw Error("connection failed"); };
+      assert.equal(ctrl.startRecording(), true);
+      assert.equal(ctrl.getRecordingState().warnNoAudio, true);
+      assert.equal(created[0].stopCalls, 1);
+      ctrl.stopRecording();
+      gainNode.connect = connect;
+      globalThis.MediaRecorder = class extends globalThis.MediaRecorder {
+        start() { throw Error("start failed"); }
+      };
+      assert.equal(ctrl.startRecording(), false);
+      assert.equal(created[1].stopCalls, 1);
+      assert.deepEqual([...connected], ["speakers"]);
+      assert.equal(original.stopCalls, 0);
+    } finally {
+      ctrl.dispose();
+    }
+  });
+});
+
+test("独立采样生成轨，30fps 小幅抖动不半帧，长暂停后不追帧，停止释放音视频分支", async () => {
+  const { createCaptureController } = await loadCaptureEngine();
+  await withMockBrowserGlobals(({ createdRecorders, downloads }) => {
+    const { ctx, original, video, created, connected } = playerOutputFixture();
+    const canvas = makeMockCanvasFactory();
+    original.constructor = { name: "MediaStreamTrackGenerator" };
+    original.getSettings = () => ({ frameRate: 60 });
+    ctx.createCanvas = canvas.factory;
+    video.playbackRate = 1;
+    let callback = null;
+    let sequence = 0;
+    video.requestVideoFrameCallback = (cb) => {
+      callback = cb;
+      return ++sequence;
+    };
+    video.cancelVideoFrameCallback = (id) => {
+      assert.equal(id, sequence);
+      callback = null;
+    };
+    const ctrl = createCaptureController(ctx);
+    try {
+      assert.equal(ctrl.toggleRecording(), true);
+      const surface = canvas.created[0];
+      const recorder = createdRecorders[0];
+      assert.equal(surface.capturedFps, 30);
+      assert.equal(recorder.opts.mimeType, "video/webm;codecs=vp8,opus");
+      assert.deepEqual(recorder.stream.getTracks(), [surface.canvasTrack, created[0]]);
+      assert.equal(original.cloneCalls, 0);
+      for (let i = 0; i < 90; i++) {
+        const now = Math.round(i * 1000 / 30) - (i % 2 ? 3 : 0);
+        callback(now, { mediaTime: now / 500 });
+      }
+      assert.equal(surface.drawCalls.length, 91);
+      for (const ts of [6000, 6005, 6012, 6033]) callback(ts);
+      assert.equal(surface.drawCalls.length, 93);
+      ctrl.stopRecording({ reason: "route-change" });
+      assert.equal(callback, null);
+      assert.equal(video.playbackRate, 1);
+      assert.equal(original.stopCalls, 0);
+      assert.equal(surface.canvasTrack.stopCalls, 1);
+      assert.equal(created[0].stopCalls, 1);
+      assert.deepEqual([...connected], ["speakers"]);
+      assert.equal(downloads.length, 1);
+    } finally {
+      ctrl.dispose();
+    }
+  });
+});
+
+test("30fps 直播在 20.8–50ms 不均匀呈现下不因起录相位反复跳帧", () => {
+  // 直播的解码时钟匀速，浏览器会将相邻帧呈现在不同的刷新周期。
+  for (const phase of [0, 4.17, 8.33, 12.5, 16.67, 20.83, 25, 29.17]) {
+    let callback;
+    const canvas = makeMockCanvasFactory();
+    const cap = createOffscreenVideoCanvasCapture({
+      videoWidth: 1280, videoHeight: 720,
+      requestVideoFrameCallback(cb) { callback = cb; return 1; },
+    }, { fps: 30, createCanvas: canvas.factory });
+    callback(0);
+    for (let i = 0; i < 100; i++) {
+      const start = 300 + phase + i * 100;
+      for (const offset of [0, 20.833, 70.833]) callback(start + offset);
+    }
+    const pushed = canvas.created[0].drawCalls.length - 2;
+    assert.ok(pushed >= 299 && pushed <= 300, `phase=${phase}, drew=${pushed}`);
+    cap.cleanup();
+    stopOwnedTracksSafely(cap.tracks);
+  }
+});
+
+test("生成轨画布不可用时仍可安全克隆，普通视频轨不额外创建画布", () => {
+  const track = makeMockTrack("source");
+  const element = { videoWidth: 1280, videoHeight: 720, srcObject: makeMockStream([track]) };
+  const canvas = makeMockCanvasFactory({ withCapture: false });
+  const start = () => acquireSafeRecordingTracks({ element, createCanvas: canvas.factory });
+  const normal = start();
+  assert.equal(normal.strategy, "srcObject-clone");
+  assert.equal(canvas.created.length, 0);
+  track.constructor = { name: "MediaStreamTrackGenerator" };
+  const fallback = start();
+  assert.equal(canvas.created.length, 1);
+  assert.equal(fallback.strategy, "srcObject-clone");
+  for (const res of [normal, fallback]) {
+    res.cleanup();
+    stopOwnedTracksSafely(res.ownedTracks, res.protectedTracks);
+    assert.equal(res.surfaceTracks[0].stopCalls, 1);
+  }
+  assert.equal(track.stopCalls, 0);
+});
+
+test("标签页按音量包络匹配相对时延，静音、周期多解和无关信号都不补偿", () => {
+  const envelope = (f, offset = 0) =>
+    new Map(Array.from({ length: 310 }, (_, i) => [i + offset, f(i)]));
+  const pulse = (i) => (i > 30 && i < 61) || (i >= 237 && i < 251) ? 1 : 0.05;
+  for (const bins of [0, 9, 27, 36]) {
+    assert.equal(estimateTabLagMs(envelope(pulse), envelope(i => pulse(i) * 0.01, bins)), bins * 5);
+  }
+  const repeated = envelope(i => i % 8 === 0 ? 1 : 0);
+  assert.equal(estimateTabLagMs(repeated, repeated), 0);
+  assert.equal(estimateTabLagMs(envelope(pulse), repeated), 0);
+  assert.equal(estimateTabLagMs(envelope(pulse), envelope(() => 0)), 0);
+  assert.equal(estimateTabLagMs(envelope(pulse), envelope(pulse, 2000)), 0);
+});
+
+test("标签页测量中切房或卸载，取消读取，释放检测分支，不创建录制器", async () => {
+  const { createCaptureController } = await loadCaptureEngine();
+  const saved = [globalThis.MediaStreamTrackProcessor, globalThis.VideoFrame];
+  try {
+    for (const reason of ["route-change", "dispose", "pagehide"]) {
+      const copies = [];
+      let cancelled = 0;
+      globalThis.VideoFrame = class {};
+      globalThis.MediaStreamTrackProcessor = class {
+        constructor({ track }) {
+          copies.push(track);
+          this.readable = {
+            getReader: () => ({
+              read: () => new Promise(() => {}),
+              cancel: async () => { cancelled++; },
+            }),
+          };
+        }
+      };
+      const share = sharedTab();
+      await withTabPicker(async () => share.stream, async ({ createdRecorders }) => {
+        const { ctx, original, connected, created } = playerOutputFixture();
+        original.constructor = { name: "MediaStreamTrackGenerator" };
+        const ctrl = createCaptureController(ctx);
+        try {
+          const pending = ctrl.startTabRecording();
+          await Promise.resolve();
+          assert.equal(copies.length, 2);
+          if (reason === "route-change") ctrl.stopRecording({ reason });
+          if (reason === "pagehide") ctx.window.dispatch("pagehide");
+          if (reason === "dispose") ctrl.dispose();
+          assert.equal(await pending, false);
+          assert.equal(createdRecorders.length, 0);
+          assert.equal(cancelled, 2);
+          for (const copy of copies) assert.equal(copy.stopCalls, 1);
+          assert.equal(share.audio.stopCalls, 1);
+          assert.equal(share.video.stopCalls, 1);
+          assert.equal(created[0].stopCalls, 1);
+          assert.equal(original.stopCalls, 0);
+          assert.deepEqual([...connected], ["speakers"]);
+        } finally { ctrl.dispose(); }
+      });
+    }
+  } finally {
+    for (const [i, key] of ["MediaStreamTrackProcessor", "VideoFrame"].entries()) {
+      if (saved[i]) globalThis[key] = saved[i];
+      else delete globalThis[key];
+    }
+  }
+});
+
+test("延迟录像只缓存画布副本，清理取消待送帧，分辨率变化不混帧", () => {
+  const saved = globalThis.VideoFrame;
+  const frames = [];
+  globalThis.VideoFrame = class {
+    constructor(image) { this.image = image; this.closed = 0; frames.push(this); }
+    close() { this.closed++; }
+  };
+  let cb, cap;
+  const video = {
+    videoWidth: 1280, videoHeight: 720,
+    requestVideoFrameCallback(fn) { cb = fn; return 1; },
+  };
+  const factory = makeMockCanvasFactory();
+  try {
+    cap = createOffscreenVideoCanvasCapture(video, {
+      videoDelayMs: 125,
+      createCanvas() {
+        const canvas = factory.factory();
+        const ctx = canvas.getContext("2d");
+        ctx.canvas = canvas;
+        canvas.getContext = () => ctx;
+        return canvas;
+      },
+    });
+    cb(0);
+    cb(34);
+    assert.equal(frames.length, 2);
+    assert.equal(frames[0].image, factory.created[1]);
+    assert.equal(factory.created[0].drawCalls.length, 1);
+    video.videoWidth = 720;
+    video.videoHeight = 1280;
+    cb(67);
+    assert.deepEqual(frames.map(x => x.closed), [1, 1, 0]);
+    cap.cleanup();
+    cap.cleanup();
+    assert.deepEqual(frames.map(x => x.closed), [1, 1, 1]);
+  } finally {
+    cap?.cleanup();
+    if (saved) globalThis.VideoFrame = saved;
+    else delete globalThis.VideoFrame;
+  }
+});
+
+test("Web Audio 录制检测复用输出时钟，取消时只断开检测与录制分支", async () => {
+  const { createCaptureController } = await loadCaptureEngine();
+  await withMockBrowserGlobals(() => {
+    const { ctx, connected, audioCtx, gainNode } = playerOutputFixture();
+    const analyser = { fftSize: 32, getFloatTimeDomainData: () => {} };
+    let closeCalls = 0;
+    audioCtx.createAnalyser = () => analyser;
+    audioCtx.close = async () => { closeCalls++; };
+    const ctrl = createCaptureController(ctx);
+    try {
+      assert.equal(ctrl.startRecording(), true);
+      assert.equal(connected.has(analyser), true);
+      assert.equal(connected.size, 3);
+      ctrl.stopRecording();
+      assert.deepEqual([...connected], ["speakers"]);
+      assert.equal(closeCalls, 0);
+      assert.equal(gainNode.gain.value, 0.6);
+    } finally {
+      ctrl.dispose();
+    }
   });
 });

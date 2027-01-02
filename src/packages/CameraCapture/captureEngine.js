@@ -12,15 +12,21 @@ import { isElement } from "../../core/player.js";
 import { toast as fallbackToast } from "../../common/dom.js";
 import {
   RECORD_MAX_BYTES_DEFAULT,
+  acquirePlayerAudio,
+  acquirePlayerOutputTrack,
   acquireSafeRecordingTracks,
   buildCaptureFilename,
   clampRecordMaxSeconds,
   classifyPixelSample,
   computeDisplayCaptureCropRect,
   computeRecordingOptions,
+  collectProtectedTracks,
   formatByteSize,
   formatDuration,
   getCaptureFormatSpec,
+  getPlayerAudioOutput,
+  isRecordingAudioTrack,
+  measureTabLagMs,
   planRecordingTracks,
   resolveSurfaceInfo,
   resolveTargetRecordingFps,
@@ -127,6 +133,7 @@ async function copyPngBlobToClipboard(pngBlob) {
 function stopMediaStream(stream) {
   if (!stream || typeof stream.getTracks !== "function") return;
   for (const track of stream.getTracks()) {
+    if (track.readyState === "ended") continue;
     try {
       track.stop();
     } catch {}
@@ -375,6 +382,7 @@ export function createCaptureController(ctx) {
   let disposed = false;
   let capturing = false;
   let recSession = null;
+  let pendingTab = null;
   let lastCaptureRestriction = null;
   let badgeEl = null;
   let badgeTimeEl = null;
@@ -387,6 +395,7 @@ export function createCaptureController(ctx) {
     if (!recSession) {
       return {
         recording: false,
+        pendingTab: !!pendingTab,
         elapsedSeconds: 0,
         maxSeconds: clampRecordMaxSeconds(getSettingsFromCtx(ctx).recordMaxSeconds),
         totalBytes: 0,
@@ -438,7 +447,8 @@ export function createCaptureController(ctx) {
       typeof enhancedStream.getAudioTracks === "function" &&
       enhancedStream.getAudioTracks().some((t) => t.readyState !== "ended")
     );
-    return { ...info, hasEnhancedAudio };
+    const output = !info.isCanvas && getPlayerAudioOutput(ctx.player, videoEl);
+    return { ...info, hasEnhancedAudio, hasPlayerOutput: !!output, outputSilent: !!output?.silent };
   }
 
   // ==================== 原画截图 ====================
@@ -672,8 +682,51 @@ export function createCaptureController(ctx) {
   }
 
   // ==================== 原生 MediaRecorder 短视频录制 ====================
+  // 轨道 live 不代表有声音。短时旁路抽样，不连接扬声器，不改播放器音量或图节点。
+  function checkAudioSignal(session, stream, outputNode) {
+    if (!outputNode && typeof AudioContext !== "function") return;
+    let audioCtx, analyser, timer;
+    const close = () => {
+      clearInterval(timer);
+      session.stopAudioCheck = null;
+      // 只断开本次检测支路，绝不关闭播放器的时钟或断开到扬声器的连接。
+      if (outputNode) {
+        if (analyser) {
+          try { outputNode.disconnect(analyser); } catch {}
+        }
+      } else {
+        try { audioCtx?.close().catch(() => {}); } catch {}
+      }
+    };
+    try {
+      // 已有播放器输出时直接测量同一时钟的信号，避免再建音频设备和回读录制流。
+      audioCtx = outputNode ? outputNode.context : new AudioContext();
+      const source = outputNode || audioCtx.createMediaStreamSource(stream);
+      analyser = audioCtx.createAnalyser();
+      source.connect(analyser);
+      const samples = new Float32Array(analyser.fftSize);
+      session.stopAudioCheck = close;
+      let checks = 0;
+      timer = setInterval(() => {
+        if (audioCtx.state !== "running" || session.stopping) return close();
+        analyser.getFloatTimeDomainData(samples);
+        if (samples.some((x) => Math.abs(x) > 0.0001)) return close();
+        if (++checks >= 30) {
+          close();
+          const hint = session.audioSource === "tab"
+            ? "请检查所选标签页及播放器是否静音"
+            : "若能听到直播，请停止后改用「标签页声音录制」";
+          notify(session.ctx, `录制开头约 3 秒未检测到声音，可能是直播暂时安静。${hint}`, "warn", 5500);
+        }
+      }, 100);
+    } catch {
+      close();
+    }
+  }
+
   function cleanupSessionResources(session) {
     if (!session) return;
+    session.stopAudioCheck?.();
     if (session.tickTimer) {
       clearInterval(session.tickTimer);
       session.tickTimer = null;
@@ -779,6 +832,10 @@ export function createCaptureController(ctx) {
         "info",
         3200
       );
+    } else if (reason === "audio-ended") {
+      notify(activeCtx, "录制音轨已结束，已停止并保存已录片段", "warn", 3200);
+    } else if (reason === "error") {
+      notify(activeCtx, "已尝试保存出错前的片段，文件可能不完整", "warn", 3200);
     } else if (reason === "track-ended") {
       notify(
         activeCtx,
@@ -802,6 +859,8 @@ export function createCaptureController(ctx) {
    * 绝不触碰 video.srcObject 宿主直播轨，不阻断卸载，也不触发残余下载弹窗。
    */
   function abortRecordingForUnload() {
+    pendingTab?.sync?.abort();
+    pendingTab = null;
     const session = recSession;
     if (!session) return;
 
@@ -830,9 +889,120 @@ export function createCaptureController(ctx) {
     removeBadge();
   }
 
-  function startRecording(callerCtx = null) {
+  // 只允许用户显式点击发起共享。用户选择的标签页可能包含直播以外的声音。
+  async function startTabRecording(callerCtx = null) {
+    const activeCtx = callerCtx || ctx;
+    if (disposed || ctx?.signal?.aborted || recSession || pendingTab) return false;
+    const devices = typeof navigator !== "undefined" && navigator.mediaDevices;
+    if (!devices?.getDisplayMedia) {
+      notify(activeCtx, "浏览器不支持标签页共享，请使用支持共享标签页音频的桌面浏览器", "warn");
+      return false;
+    }
+    const surface = resolveSurfaceInfo(ctx.player?.getMediaSurface?.());
+    if (!surface.ready) {
+      notify(activeCtx, "请等待直播画面加载后再录制", "warn");
+      return false;
+    }
+    if (!surface.isCanvas && getPlayerAudioOutput(ctx.player, surface.video)?.silent) {
+      notify(activeCtx, "播放器已静音或音频尚未启动，请先打开直播声音再录制", "warn", 4000);
+      return false;
+    }
+    const request = { webRid: getCurrentWebRid(ctx) };
+    pendingTab = request;
+    emitState();
+    let stream;
+    try {
+      stream = await devices.getDisplayMedia({
+        video: { displaySurface: "browser" },
+        // 标签页是已经混好的节目声。禁用语音通话处理，避免额外缓冲和增益变化。
+        // 仅给出偏好，不强制采样率或缓冲长度，也不改变本地播放。
+        audio: {
+          suppressLocalAudioPlayback: false,
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        },
+        preferCurrentTab: true,
+        selfBrowserSurface: "include",
+        systemAudio: "exclude",
+        surfaceSwitching: "exclude",
+      });
+      if (pendingTab !== request || disposed || ctx?.signal?.aborted) return false;
+      if (request.webRid !== getCurrentWebRid(ctx) ||
+          ctx.player?.getMediaSurface?.()?.element !== surface.element) {
+        notify(activeCtx, "直播画面已切换，请重新选择标签页录制", "warn");
+        return false;
+      }
+      const screen = stream.getVideoTracks()[0];
+      if (screen?.getSettings?.()?.displaySurface !== "browser") {
+        notify(activeCtx, "未确认共享的是浏览器标签页，已取消录制。请选择当前直播标签页", "warn", 4000);
+        return false;
+      }
+      const audio = stream.getAudioTracks().find((t) => isRecordingAudioTrack(t) && !t.muted);
+      if (!audio) {
+        notify(activeCtx, "未获取到标签页声音，未开始录制。请勾选「共享标签页音频」并取消静音", "warn", 4500);
+        return false;
+      }
+      // 浏览器要求同时申请画面。立即释放共享画面，只将声音混入原画。
+      for (const track of stream.getTracks()) if (track !== audio) track.stop();
+      if (!isRecordingAudioTrack(audio)) {
+        notify(activeCtx, "浏览器已结束标签页声音共享，未开始录制", "warn");
+        return false;
+      }
+      let delay = 0;
+      const source = surface.video?.srcObject;
+      if (!surface.isCanvas && !surface.video?.mediaKeys && !surface.video?.muted &&
+          source?.getVideoTracks?.()[0]?.constructor?.name === "MediaStreamTrackGenerator" &&
+          typeof MediaStreamTrackProcessor === "function" && typeof VideoFrame === "function") {
+        // 只读预检。录制仍使用用户选中的标签页声音，绝不把参考轨混入文件。
+        const probe = {
+          protectedTracks: collectProtectedTracks({ video: surface.video, enhancedAudioTracks: [audio] }),
+          ownedTracks: [],
+          cleanup() {},
+        };
+        try {
+          const output = getPlayerAudioOutput(ctx.player, surface.video);
+          const reference = source.getAudioTracks?.().find(t => isRecordingAudioTrack(t) && !t.muted)
+            || (output && !output.silent && acquirePlayerOutputTrack(output.node, probe));
+          if (reference) {
+            request.sync = new AbortController();
+            notify(activeCtx, "正在测量标签页声音延迟，请保持直播播放", "info", 1600);
+            delay = await measureTabLagMs(reference, audio, request.sync.signal);
+          }
+        } finally {
+          probe.cleanup();
+          stopOwnedTracksSafely(probe.ownedTracks, probe.protectedTracks);
+        }
+        if (pendingTab !== request || disposed || ctx?.signal?.aborted) return false;
+        if (request.webRid !== getCurrentWebRid(ctx) || surface.video.srcObject !== source ||
+            ctx.player?.getMediaSurface?.()?.element !== surface.element || !isRecordingAudioTrack(audio)) {
+          notify(activeCtx, "直播画面或共享音轨已变化，请重新选择标签页录制", "warn");
+          return false;
+        }
+      }
+      if (!startRecording(activeCtx, audio, delay)) return false;
+      stream = null; // 音轨所有权转交录制会话
+      return true;
+    } catch (err) {
+      if (pendingTab === request) {
+        notify(activeCtx, err?.name === "NotAllowedError"
+          ? "已取消共享或浏览器未授权，未开始录制" : "无法获取标签页声音，未开始录制", "warn");
+      }
+      return false;
+    } finally {
+      if (stream) stopMediaStream(stream);
+      if (pendingTab === request) pendingTab = null;
+      if (!disposed) emitState();
+    }
+  }
+
+  function startRecording(callerCtx = null, tabAudio = null, videoDelayMs = 0) {
     const activeCtx = callerCtx || ctx;
     if (disposed || ctx?.signal?.aborted) return false;
+    if (pendingTab && !tabAudio) {
+      notify(activeCtx, "请先完成或取消标签页共享", "info");
+      return false;
+    }
     if (recSession) {
       notify(activeCtx, "当前正在录制中", "info");
       return true;
@@ -871,6 +1041,7 @@ export function createCaptureController(ctx) {
       fps: targetFps,
       createCanvas: typeof activeCtx?.createCanvas === "function" ? activeCtx.createCanvas : null,
       preferPushMode: activeCtx?.preferPushMode ?? null,
+      videoDelayMs,
     });
 
     if (!acquired.ok) {
@@ -889,7 +1060,7 @@ export function createCaptureController(ctx) {
       return false;
     }
 
-    const plan = planRecordingTracks({
+    let plan = planRecordingTracks({
       surfaceMode: info.renderMode,
       surfaceTracks: acquired.surfaceTracks,
       enhancedAudioTracks,
@@ -908,6 +1079,38 @@ export function createCaptureController(ctx) {
       return false;
     }
 
+    let alternate = tabAudio;
+    let outputNode = null;
+    if (!alternate && (!plan.hasAudio || plan.audioTracks[0].muted)) {
+      const output = !info.isCanvas && getPlayerAudioOutput(ctx.player, videoEl);
+      if (output?.silent) {
+        try { acquired.cleanup(); } catch {}
+        stopOwnedTracksSafely(acquired.ownedTracks, acquired.protectedTracks, {
+          element: info.element, video: videoEl, enhancedAudioTracks,
+        });
+        notify(activeCtx, "播放器已静音或音频尚未启动，请先打开直播声音再录制", "warn", 4000);
+        return false;
+      }
+      if (output) {
+        alternate = acquirePlayerOutputTrack(output.node, acquired);
+        if (alternate) outputNode = output.node;
+      } else {
+        const container = ctx.player?.getPlayerContainer?.();
+        if (container?.contains?.(info.element)) alternate = acquirePlayerAudio(container, acquired);
+      }
+    }
+    if (alternate) {
+      if (tabAudio) acquired.ownedTracks.push(tabAudio);
+      plan = {
+        ...plan,
+        audioSource: tabAudio ? "tab" : outputNode ? "web-audio" : "player",
+        audioTracks: [alternate],
+        tracks: [...plan.videoTracks, alternate],
+        hasAudio: true,
+        warnNoAudio: false,
+      };
+    }
+
     // 若 AudioBoost 替代了已克隆的原生音轨，立即安全释放多余克隆轨避免录制期间泄漏
     const selectedTrackSet = new Set(plan.tracks);
     const sessionOwnedTracks = [];
@@ -924,12 +1127,15 @@ export function createCaptureController(ctx) {
       });
     }
 
-    const combinedStream = new MediaStream(plan.tracks);
     const preferredMime = selectRecordingMimeType(
       typeof MediaRecorder.isTypeSupported === "function"
         ? (m) => MediaRecorder.isTypeSupported(m)
         : null,
-      { hasAudio: plan.hasAudio }
+      {
+        hasAudio: plan.hasAudio,
+        // 实时 WebCodecs 录制优先较轻的 VP8，避免高分辨率 VP9 软件编码积压。
+        preferVp8: acquired.strategy === "canvas-sampled",
+      }
     );
     const recorderOpts = computeRecordingOptions({
       mimeType: preferredMime,
@@ -939,30 +1145,25 @@ export function createCaptureController(ctx) {
       hasAudio: plan.hasAudio,
     });
 
-    let recorder = null;
+    let recorder, combinedStream;
     try {
-      recorder = new MediaRecorder(combinedStream, recorderOpts);
-    } catch {
+      combinedStream = new MediaStream(plan.tracks);
       try {
-        recorder = preferredMime
-          ? new MediaRecorder(combinedStream, { mimeType: preferredMime })
-          : new MediaRecorder(combinedStream);
+        recorder = new MediaRecorder(combinedStream, recorderOpts);
       } catch {
         try {
+          recorder = new MediaRecorder(combinedStream, { mimeType: preferredMime });
+        } catch {
           recorder = new MediaRecorder(combinedStream);
-        } catch (err) {
-          try {
-            acquired.cleanup();
-          } catch {}
-          stopOwnedTracksSafely(sessionOwnedTracks, acquired.protectedTracks, {
-            element: info.element,
-            video: videoEl,
-            enhancedAudioTracks,
-          });
-          notify(activeCtx, `初始化 MediaRecorder 失败：${err?.message || String(err)}`, "error", 3200);
-          return false;
         }
       }
+    } catch (err) {
+      try { acquired.cleanup(); } catch {}
+      stopOwnedTracksSafely(sessionOwnedTracks, acquired.protectedTracks, {
+        element: info.element, video: videoEl, enhancedAudioTracks,
+      });
+      notify(activeCtx, `初始化 MediaRecorder 失败：${err?.message || String(err)}`, "error", 3200);
+      return false;
     }
 
     const settings = getSettingsFromCtx(activeCtx);
@@ -1004,6 +1205,7 @@ export function createCaptureController(ctx) {
     };
 
     recorder.ondataavailable = (e) => {
+      if (session.finalized) return;
       if (e?.data && e.data.size > 0) {
         session.chunks.push(e.data);
         session.totalBytes += e.data.size;
@@ -1016,25 +1218,25 @@ export function createCaptureController(ctx) {
     recorder.onerror = (e) => {
       const msg = e?.error?.message || e?.message || "编码器异常";
       notify(activeCtx, `录制过程出错：${msg}`, "error", 3200);
-      session.stopReason = "error";
-      finalizeSession(session);
+      if (recSession === session && !session.stopping) stopRecording({ reason: "error" });
     };
 
     recorder.onstop = () => {
       finalizeSession(session);
     };
 
-    // 监听原始 srcObject 视频轨与录制视频轨的 ended 事件，流断时优雅收尾且绝不 stop 原始轨道
+    // 监听原始视频与录制轨道，结束共享、断流时保存已录片段。
     const watchTargets = [];
     if (acquired.sourceVideoTrack) watchTargets.push(acquired.sourceVideoTrack);
     if (plan.videoTracks[0] && plan.videoTracks[0] !== acquired.sourceVideoTrack) {
       watchTargets.push(plan.videoTracks[0]);
     }
+    watchTargets.push(...plan.audioTracks);
     for (const track of watchTargets) {
       if (track && typeof track.addEventListener === "function") {
         const handler = () => {
           if (recSession === session && !session.stopping) {
-            stopRecording({ reason: "track-ended" });
+            stopRecording({ reason: track.kind === "audio" ? "audio-ended" : "track-ended" });
           }
         };
         try {
@@ -1044,6 +1246,7 @@ export function createCaptureController(ctx) {
       }
     }
 
+    pendingTab = null;
     recSession = session;
 
     try {
@@ -1055,8 +1258,13 @@ export function createCaptureController(ctx) {
       return false;
     }
 
+    if (plan.hasAudio) checkAudioSignal(session, combinedStream, outputNode);
     session.tickTimer = setInterval(() => {
       if (recSession !== session || session.stopping) return;
+      if (outputNode && getPlayerAudioOutput(ctx.player, videoEl)?.node !== outputNode) {
+        stopRecording({ reason: "audio-ended" });
+        return;
+      }
       session.elapsedSeconds = Math.min(
         session.maxSeconds,
         Math.floor((Date.now() - session.startedAt) / 1000)
@@ -1079,14 +1287,15 @@ export function createCaptureController(ctx) {
     emitState();
 
     if (plan.warnNoAudio) {
-      notify(
-        activeCtx,
-        info.isCanvas
-          ? "当前为 H.265 WASM 画布渲染，未检测到音频增强流，本次录制将仅包含画面（无声）"
-          : "当前直播流未暴露独立音频轨，本次录制将仅包含画面（无声）",
-        "warn",
-        3800
-      );
+      const source = info.isCanvas ? "画布" : info.element.srcObject?.getTracks ? "播放器媒体流" : "视频捕获流";
+      const hint = typeof navigator !== "undefined" && navigator.mediaDevices?.getDisplayMedia
+        ? "若能听到声音，请停止后在「截图与短视频录制」中选择「标签页声音录制」"
+        : "当前浏览器不支持标签页声音录制，请换用支持共享标签页音频的浏览器";
+      notify(activeCtx, `${source}没有可用音轨，本次仅录画面。${hint}`, "warn", 6000);
+    } else if (plan.audioSource === "tab") {
+      notify(activeCtx, "开始录制直播画面和所选标签页的全部声音", "info", 3200);
+    } else if (plan.audioSource === "web-audio") {
+      notify(activeCtx, "已接入播放器声音，录制期间请保持直播声音开启", "info", 3500);
     } else if (plan.audioSource === "enhanced") {
       notify(
         activeCtx,
@@ -1102,6 +1311,12 @@ export function createCaptureController(ctx) {
   }
 
   function stopRecording({ reason = "manual" } = {}) {
+    if (pendingTab) {
+      pendingTab?.sync?.abort();
+      pendingTab = null;
+      emitState();
+      return true;
+    }
     const session = recSession;
     if (!session || session.stopping) return false;
 
@@ -1135,6 +1350,7 @@ export function createCaptureController(ctx) {
         return true;
       }
       // 兜底防 onstop 失联导致音视频轨泄漏
+      if (session.finalized) return true;
       session.stopFallbackTimer = setTimeout(() => {
         finalizeSession(session);
       }, 2000);
@@ -1182,6 +1398,8 @@ export function createCaptureController(ctx) {
   function dispose() {
     if (disposed) return;
     disposed = true;
+    pendingTab?.sync?.abort();
+    pendingTab = null;
     unsubFs();
     if (lifecycleTarget && typeof lifecycleTarget.removeEventListener === "function") {
       try {
@@ -1203,6 +1421,7 @@ export function createCaptureController(ctx) {
     captureScreenshot,
     captureViaDisplayMediaManual,
     startRecording,
+    startTabRecording,
     stopRecording,
     toggleRecording,
     isRecording: () => !!(recSession && !recSession.stopping),

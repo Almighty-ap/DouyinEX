@@ -215,7 +215,7 @@ export function buildCaptureFilename({
  */
 export function selectRecordingMimeType(
   isTypeSupported,
-  { hasAudio = true, candidates = null } = {}
+  { hasAudio = true, candidates = null, preferVp8 = false } = {}
 ) {
   if (typeof isTypeSupported !== "function") return "";
 
@@ -226,7 +226,8 @@ export function selectRecordingMimeType(
       : [...VIDEO_ONLY_RECORD_MIME_TYPES, ...PREFERRED_RECORD_MIME_TYPES];
 
   const seen = new Set();
-  for (const mime of list) {
+  const preferred = hasAudio ? "video/webm;codecs=vp8,opus" : "video/webm;codecs=vp8";
+  for (const mime of preferVp8 && !candidates ? [preferred, ...list] : list) {
     if (typeof mime !== "string" || !mime || seen.has(mime)) continue;
     seen.add(mime);
     try {
@@ -749,9 +750,82 @@ function trySafeCloneTrack(orig, protectedTracks) {
   return candidate;
 }
 
+// 用两条已授权音轨的短时音量包络，估计播放器回放到标签页混音的额外延迟。
+// 只保留每 5 ms 的电平，不保留 PCM。静音、不相干、周期性多峰均不猜测。
+export function estimateTabLagMs(source, shared) {
+  const scores = [];
+  for (let lag = 0; lag <= 40; lag++) {
+    let n = 0, x = 0, y = 0, xx = 0, yy = 0, xy = 0;
+    for (const [t, a] of source) {
+      const b = shared.get(t + lag);
+      if (b === undefined) continue;
+      n++;
+      x += a; y += b; xx += a * a; yy += b * b; xy += a * b;
+    }
+    // 要求至少 600 ms 重叠、两路均有明显起伏，排除恒定底噪。
+    const vx = n * xx - x * x, vy = n * yy - y * y;
+    if (n >= 120 && vx > 0.01 * x * x && vy > 0.01 * y * y) {
+      scores.push({ lag, r: (n * xy - x * y) / Math.sqrt(vx * vy) });
+    }
+  }
+  scores.sort((a, b) => b.r - a.r);
+  const best = scores[0];
+  if (!best || best.r < 0.8 || best.lag === 40 ||
+      scores.some(s => Math.abs(s.lag - best.lag) > 6 && s.r > best.r - 0.08)) return 0;
+  return best.lag * 5;
+}
+
+export async function measureTabLagMs(original, shared, signal) {
+  if (signal.aborted || typeof MediaStreamTrackProcessor !== "function") return 0;
+  const readers = [], clones = [];
+  let timer, cancel;
+  const collect = async (track, levels) => {
+    const copy = trySafeCloneTrack(track, [original, shared]);
+    if (!copy) throw new Error("Cannot isolate audio");
+    clones.push(copy);
+    const reader = new MediaStreamTrackProcessor({ track: copy }).readable.getReader();
+    readers.push(reader);
+    while (!signal.aborted) {
+      const { value: block, done } = await reader.read();
+      if (done) return;
+      try {
+        const samples = new Float32Array(block.numberOfFrames);
+        block.copyTo(samples, { planeIndex: 0, format: "f32-planar" });
+        const count = Math.round(block.sampleRate / 200);
+        if (count < 1 || !Number.isFinite(block.timestamp)) return;
+        for (let i = 0; i + count <= samples.length; i += count) {
+          let power = 0;
+          for (let j = i; j < i + count; j++) power += samples[j] ** 2;
+          const t = Math.round(block.timestamp / 5000 + i / count);
+          levels.set(t, Math.sqrt(power / count));
+        }
+      } finally { block.close(); }
+    }
+  };
+  try {
+    const a = new Map(), b = new Map();
+    const until = new Promise(resolve => {
+      cancel = resolve;
+      timer = setTimeout(resolve, 1600);
+      signal.addEventListener("abort", cancel, { once: true });
+    });
+    await Promise.race([until, collect(original, a), collect(shared, b)]);
+    return signal.aborted ? 0 : estimateTabLagMs(a, b);
+  } catch {
+    return 0;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", cancel);
+    for (const reader of readers) {
+      try { reader.cancel().catch(() => {}); } catch {}
+    }
+    stopOwnedTracksSafely(clones, [original, shared]);
+  }
+}
+
 /**
  * 离屏 2D `<canvas>` 逐帧绘制兜底捕获：
- * 当 `video.srcObject` 的轨道不支持 `.clone()`、抛出异常或返回同 ID 别名时，
+ * 对 WebCodecs 生成轨或无法安全克隆的轨道，
  * 通过 `requestVideoFrameCallback`（或 `setInterval`）将 `<video>` 帧绘制到离屏画布，
  * 优先在支持 `CanvasCaptureMediaStreamTrack.requestFrame()` 时走按帧推送模式 `captureStream(0)`
  * 以降低帧率拍频丢帧与音画漂移，并在视频分辨率变更时同步画布尺寸，完全不触碰原始 `video.srcObject`。
@@ -764,6 +838,7 @@ export function createOffscreenVideoCanvasCapture(
     setIntervalFn = setInterval,
     clearIntervalFn = clearInterval,
     preferPushMode = null,
+    videoDelayMs = 0,
   } = {}
 ) {
   if (!videoEl || typeof videoEl !== "object") return null;
@@ -815,7 +890,7 @@ export function createOffscreenVideoCanvasCapture(
       ? Math.min(RECORD_FPS_MAX, Math.max(RECORD_FPS_MIN, Math.round(Number(fps))))
       : RECORD_FPS_DEFAULT;
   const intervalMs = Math.max(16, Math.round(1000 / safeFps));
-  const minFrameIntervalMs = Math.max(12, Math.floor(1000 / safeFps) - 1);
+  const framePeriodMs = 1000 / safeFps;
 
   const hasRvfc = typeof videoEl.requestVideoFrameCallback === "function";
   const envHasRequestFrame =
@@ -870,7 +945,28 @@ export function createOffscreenVideoCanvasCapture(
   let stopped = false;
   let rvfcId = null;
   let intervalId = null;
-  let lastRvfcTs = null;
+  let nextFrameTs = null;
+
+  // 仅延后独立画布副本，绝不持有宿主解码帧。限制在 64 MiB 内，避免排队积压。
+  const pending = new Map();
+  let staging = null;
+  if (videoDelayMs > 0 && videoDelayMs <= 200 && typeof VideoFrame === "function") {
+    try {
+      const buffer = factory();
+      if (buffer && buffer !== canvas) staging = buffer.getContext("2d");
+    } catch {}
+  }
+  const present = (image) => {
+    ctx2d.drawImage(image, 0, 0, canvas.width, canvas.height);
+    pushTrack?.requestFrame();
+  };
+  const flush = () => {
+    for (const [timer, frame] of pending) {
+      clearTimeout(timer);
+      frame.close();
+    }
+    pending.clear();
+  };
 
   const drawFrame = () => {
     if (stopped) return;
@@ -881,10 +977,38 @@ export function createOffscreenVideoCanvasCapture(
         canvas.width = nextW;
         canvas.height = nextH;
       }
-      ctx2d.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
-      if (pushTrack && typeof pushTrack.requestFrame === "function") {
-        pushTrack.requestFrame();
+      if (!nextW || !nextH) return;
+      if (staging) {
+        const buffer = staging.canvas;
+        const maxFrames = Math.ceil(videoDelayMs / framePeriodMs) + 2;
+        try {
+          if (buffer.width !== nextW || buffer.height !== nextH) {
+            flush();
+            buffer.width = nextW;
+            buffer.height = nextH;
+          }
+          if (maxFrames * nextW * nextH * 4 <= 64 * 1024 * 1024) {
+            if (pending.size >= maxFrames) return;
+            staging.drawImage(videoEl, 0, 0);
+            const copy = new VideoFrame(buffer, { timestamp: Math.round(performance.now() * 1000) });
+            const timer = setTimeout(() => {
+              pending.delete(timer);
+              try {
+                if (!stopped) present(copy);
+              } catch {
+                staging = null;
+                flush();
+              } finally { copy.close(); }
+            }, videoDelayMs);
+            pending.set(timer, copy);
+            return;
+          }
+        } catch {
+          flush();
+          staging = null;
+        }
       }
+      present(videoEl);
     } catch {}
   };
 
@@ -896,11 +1020,19 @@ export function createOffscreenVideoCanvasCapture(
         if (stopped) return;
         const ts = Number(now);
         if (Number.isFinite(ts)) {
-          if (lastRvfcTs !== null && ts - lastRvfcTs < minFrameIntervalMs) {
+          // 用单调时钟的累计截止时间。不能每帧从实际回调时刻重新计时，
+          // 否则 30fps 的 31/36ms 交替回调会丢掉近一半画面。
+          // 容忍显示器刷新引起的提前回调。落后时跳过错过的周期，不突发补帧。
+          const deadline = nextFrameTs ?? ts;
+          const delta = ts + framePeriodMs / 3 - deadline;
+          if (delta < 0) {
             scheduleRvfc();
             return;
           }
-          lastRvfcTs = ts;
+          // 直播 30fps 的回调间隔可能在 20.8–50ms 之间交替。一次迟到不能
+          // 消耗下一帧的名额，否则起录相位不利时每三帧会固定漏掉一帧。
+          // 最多保留一个周期的余量，长停顿直接从当前时刻重新计时。
+          nextFrameTs = (delta >= 2 * framePeriodMs ? ts : deadline) + framePeriodMs;
         }
         drawFrame();
         scheduleRvfc();
@@ -922,6 +1054,8 @@ export function createOffscreenVideoCanvasCapture(
   const cleanup = () => {
     if (stopped) return;
     stopped = true;
+    flush();
+    staging = null;
     if (rvfcId !== null && typeof videoEl.cancelVideoFrameCallback === "function") {
       try {
         videoEl.cancelVideoFrameCallback(rvfcId);
@@ -951,7 +1085,7 @@ export function createOffscreenVideoCanvasCapture(
  * 安全获取录制轨道（根治 Chromium WebCodecs `video.srcObject` 停轨击穿直播流 Bug）：
  * 1. 当 `!isCanvas` 且 `element.srcObject` 为 `MediaStream` 时，严禁调用 `element.captureStream()`
  *    （Chromium 会原样返回同一 `MediaStreamTrackGenerator` 实例，后续 `.stop()` 会直接击穿直播流），
- *    改为对活跃轨道逐一 `.clone()` 并严格校验 `cloned !== orig && cloned.id !== orig.id`；
+ *    生成视频轨优先用独立画布采样，其他轨道逐一 `.clone()` 并严格校验引用和 ID；
  * 2. 若视频轨 `.clone()` 不可用/抛错/返回同 ID 别名，自动回退离屏 2D `<canvas>` 逐帧绘制 + `canvas.captureStream(30)`；
  *    若连离屏画布也不可用，宁可保持 `ownedTracks` 不含原轨，绝不把未克隆的 `srcObject` 轨道标记为可停止；
  * 3. 当走 `element.captureStream()`（MSE `<video>` 或 WASM `<canvas>`）时，仍用 `selectOwnedStoppableTracks`
@@ -967,6 +1101,7 @@ export function acquireSafeRecordingTracks({
   setIntervalFn = setInterval,
   clearIntervalFn = clearInterval,
   preferPushMode = null,
+  videoDelayMs = 0,
 } = {}) {
   const noop = () => {};
   const protectedTracks = collectProtectedTracks({ element, video, enhancedAudioTracks });
@@ -989,7 +1124,7 @@ export function acquireSafeRecordingTracks({
   if (!isCanvas && isMediaStreamLike(element.srcObject)) {
     const liveSrcTracks = extractStreamTracks(element.srcObject).filter(isLiveTrack);
     const liveSrcVideo = liveSrcTracks.filter((t) => t.kind === "video");
-    const liveSrcAudio = liveSrcTracks.filter((t) => t.kind === "audio");
+    const liveSrcAudio = liveSrcTracks.filter(isRecordingAudioTrack);
 
     if (liveSrcVideo.length === 0) {
       return {
@@ -1009,9 +1144,25 @@ export function acquireSafeRecordingTracks({
     const clonedAudioTracks = [];
     const unclonedAudioTracks = [];
 
-    for (const orig of liveSrcVideo) {
-      const cloned = trySafeCloneTrack(orig, protectedTracks);
-      if (cloned) clonedVideoTracks.push(cloned);
+    // WebCodecs 生成轨的 clone 仍共享底层帧源。优先采样已经呈现的画面，
+    // 让编码器只持有画布帧，避免对直播解码施加背压。普通 MediaStream 仍优先克隆。
+    const generated = liveSrcVideo[0].constructor?.name === "MediaStreamTrackGenerator";
+    const effectiveFps = resolveTargetRecordingFps(liveSrcVideo[0], fps);
+    const captureFrames = () => createOffscreenVideoCanvasCapture(element, {
+      // 生成轨的 frameRate 可能只是浏览器估计值，以呈现回调为准，最多推送 30fps。
+      fps: generated ? 30 : effectiveFps,
+      videoDelayMs: generated ? videoDelayMs : 0,
+      createCanvas,
+      setIntervalFn,
+      clearIntervalFn,
+      preferPushMode,
+    });
+    const isolated = generated ? captureFrames() : null;
+    if (!isolated) {
+      for (const orig of liveSrcVideo) {
+        const cloned = trySafeCloneTrack(orig, protectedTracks);
+        if (cloned) clonedVideoTracks.push(cloned);
+      }
     }
     for (const orig of liveSrcAudio) {
       const cloned = trySafeCloneTrack(orig, protectedTracks);
@@ -1039,15 +1190,8 @@ export function acquireSafeRecordingTracks({
       };
     }
 
-    // 1b. 视频轨 clone 失败或返回同 ID 别名 -> 离屏 2D 画布兜底
-    const effectiveFps = resolveTargetRecordingFps(liveSrcVideo[0], fps);
-    const fallback = createOffscreenVideoCanvasCapture(element, {
-      fps: effectiveFps,
-      createCanvas,
-      setIntervalFn,
-      clearIntervalFn,
-      preferPushMode,
-    });
+    // 1b. 生成轨复用上面的采样流，其余轨道在克隆失败时才创建画布。
+    const fallback = generated ? isolated : captureFrames();
     if (fallback && fallback.videoTracks.length > 0) {
       const surfaceTracks = [...fallback.videoTracks, ...clonedAudioTracks, ...unclonedAudioTracks];
       const ownedTracks = selectOwnedStoppableTracks(
@@ -1058,7 +1202,7 @@ export function acquireSafeRecordingTracks({
         ok: true,
         reason: null,
         error: null,
-        strategy: "canvas-fallback",
+        strategy: isolated ? "canvas-sampled" : "canvas-fallback",
         surfaceTracks,
         ownedTracks,
         sourceVideoTrack: liveSrcVideo[0],
@@ -1150,6 +1294,91 @@ export function acquireSafeRecordingTracks({
   };
 }
 
+export function isRecordingAudioTrack(track) {
+  return isLiveTrack(track) && track.kind === "audio" && track.enabled !== false;
+}
+
+/**
+ * WebCodecs 的 audioContext 输出模式下，video.srcObject 可能只有视频，
+ * _audioTrack.track 也可能是未连接的静音轨。只认当前播放器的音量输出。
+ */
+export function getPlayerAudioOutput(player, video) {
+  try {
+    if (!video?.srcObject?.getVideoTracks || video.mediaKeys) return null;
+    const core = player?.getPlayerProxy?.()?._core;
+    if (core?._media !== video || core._mediaStream !== video.srcObject ||
+        core._cfg?.audioOutputMode !== "audioContext") return null;
+    const audio = core._audioTrack;
+    const node = audio?.gainNode;
+    if (!node || !audio.ctx || node.context !== audio.ctx || audio.ctx.state === "closed" ||
+        typeof node.connect !== "function" || typeof node.disconnect !== "function" ||
+        typeof audio.ctx.createMediaStreamDestination !== "function") return null;
+    const silent = video.muted || video.volume === 0 || node.gain?.value === 0 ||
+      audio.ctx.state !== "running";
+    return { node, silent };
+  } catch {
+    // 播放器实现变化或沙箱无法访问时，保留原有其他取音路径。
+    return null;
+  }
+}
+
+/** 仅添加录制分支，既不接管扬声器，也不关闭宿主 AudioContext。 */
+export function acquirePlayerOutputTrack(node, acquired) {
+  let destination;
+  try {
+    destination = node.context.createMediaStreamDestination();
+    const tracks = destination.stream.getAudioTracks();
+    const owned = selectOwnedStoppableTracks(tracks, acquired.protectedTracks);
+    acquired.ownedTracks.push(...owned);
+    const track = owned.find(isRecordingAudioTrack);
+    if (!track) return null;
+    node.connect(destination);
+    const cleanup = acquired.cleanup;
+    acquired.cleanup = () => {
+      try { node.disconnect(destination); } catch {}
+      cleanup();
+    };
+    return track;
+  } catch {
+    if (destination) {
+      try { node.disconnect(destination); } catch {}
+    }
+    return null;
+  }
+}
+
+/**
+ * 仅在同一播放器内存在唯一正在发声的候选 <audio> 时补录。
+ * 不扫描全页、不接管元素的 Web Audio 输出，不停止播放器原轨。
+ */
+export function acquirePlayerAudio(container, acquired) {
+  if (!container?.querySelectorAll) return null;
+  try {
+    const candidates = Array.from(container.querySelectorAll("audio")).filter(
+      (el) => !el.paused && !el.ended && !el.muted && el.volume > 0 && el.readyState >= 2
+    );
+    if (candidates.length !== 1) return null;
+    const el = candidates[0];
+    const guard = acquired.protectedTracks;
+    if (isMediaStreamLike(el.srcObject)) {
+      const source = extractStreamTracks(el.srcObject);
+      addTracksToProtected(source, guard.trackSet, guard.trackIds);
+      const audio = source.filter((t) => isRecordingAudioTrack(t) && !t.muted);
+      if (audio.length !== 1) return null;
+      const clone = trySafeCloneTrack(audio[0], guard);
+      if (clone) acquired.ownedTracks.push(clone);
+      return clone || audio[0];
+    }
+    const stream = (el.captureStream || el.mozCaptureStream)?.call(el);
+    const tracks = extractStreamTracks(stream);
+    acquired.ownedTracks.push(...selectOwnedStoppableTracks(tracks, guard));
+    return tracks.find(isRecordingAudioTrack) || null;
+  } catch {
+    // 跨域、加密或浏览器不支持时保留原画录制。
+    return null;
+  }
+}
+
 /**
  * 规划录制用音视频轨道合并方案（零耦合兼容 F031 `AudioBoost`）：
  * - 视频轨来自播放表面 `captureStream()`
@@ -1164,9 +1393,9 @@ export function planRecordingTracks({
   const isCanvas = surfaceMode === "canvas" || surfaceMode === "wasm-canvas";
   const liveSurface = Array.isArray(surfaceTracks) ? surfaceTracks.filter(isLiveTrack) : [];
   const videoTracks = liveSurface.filter((t) => t.kind === "video");
-  const surfaceAudioTracks = liveSurface.filter((t) => t.kind === "audio");
+  const surfaceAudioTracks = liveSurface.filter(isRecordingAudioTrack);
   const liveEnhancedAudio = Array.isArray(enhancedAudioTracks)
-    ? enhancedAudioTracks.filter((t) => isLiveTrack(t) && (t.kind === undefined || t.kind === "audio"))
+    ? enhancedAudioTracks.filter(isRecordingAudioTrack)
     : [];
 
   if (videoTracks.length === 0) {
@@ -1183,16 +1412,11 @@ export function planRecordingTracks({
     };
   }
 
-  let audioTracks = [];
-  let audioSource = "none";
-
-  if (liveEnhancedAudio.length > 0) {
-    audioTracks = liveEnhancedAudio;
-    audioSource = "enhanced";
-  } else if (surfaceAudioTracks.length > 0) {
-    audioTracks = surfaceAudioTracks;
-    audioSource = "surface";
-  }
+  // MediaRecorder 只使用一路音频。临时 muted 的轨道稍后可能恢复，优先用可用原声。
+  const candidates = [...liveEnhancedAudio, ...surfaceAudioTracks];
+  const audio = candidates.find((t) => !t.muted) || candidates[0];
+  const audioTracks = audio ? [audio] : [];
+  const audioSource = !audio ? "none" : liveEnhancedAudio.includes(audio) ? "enhanced" : "surface";
 
   const hasAudio = audioTracks.length > 0;
   const warnNoAudio = !hasAudio;
