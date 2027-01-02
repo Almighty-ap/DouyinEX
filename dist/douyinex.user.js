@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DouyinEX-抖音直播间增强插件
 // @namespace    https://github.com/Almighty-ap/DouyinEX
-// @version      0.2.6
+// @version      0.2.7
 // @description  抖音直播间增强：直播流解析与PotPlayer/FFmpeg外置播放、自动偏好画质、网页/完全全屏与分级净化、画面比例滤镜/镜像旋转缩放、倍速回看与同步追帧、音量增强与EQ、截图录屏、纯音频线路、滚轮调音量、悬浮弹幕接管/样式/聚合/小尾巴/屏蔽、公屏净化与黑名单、收藏/历史/多预设循环发送、自动抢免费福袋、后台保活、禁下播跳房、自定义快捷键与配置备份
 // @author       DouyinEX
 // @license      MIT
@@ -19802,7 +19802,7 @@ header [data-e2e*="unread" i],
   }
   function renderAboutSection(container, ctx) {
     const ui = ctx.ui;
-    const version = ctx.version || "0.2.6";
+    const version = ctx.version || "0.2.7";
     const activeModules = ctx.registry?.getActiveModules?.() || [];
     const preemptedModules = ctx.registry?.getPreemptedModules?.() || [];
     const currentRoute = ctx.router?.getCurrentRoute?.() || ctx.route || null;
@@ -33696,7 +33696,7 @@ header [data-e2e*="unread" i],
   }
 
   // src/main.js
-  var VERSION = true ? "0.2.6" : "0.2.6";
+  var VERSION = true ? "0.2.7" : "0.2.7";
   try {
     const initialHref = win?.location?.href || (typeof location !== "undefined" ? location.href : "");
     const earlyRoute = parseLiveRoute(initialHref);

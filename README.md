@@ -7,7 +7,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Tampermonkey-✔-499C3B?style=for-the-badge&logo=tampermonkey&logoColor=white" />
-  <img src="https://img.shields.io/badge/version-0.2.6-fe2c55?style=for-the-badge" />
+  <img src="https://img.shields.io/badge/version-0.2.7-fe2c55?style=for-the-badge" />
   <img src="https://img.shields.io/badge/UserScript-ES2020-fe2c55?style=for-the-badge" />
   <img src="https://img.shields.io/badge/抖音直播-live.douyin.com_%7C_www.douyin.com-000000?style=for-the-badge&logo=tiktok&logoColor=white" />
   <img src="https://img.shields.io/badge/License-MIT-2ea44f?style=for-the-badge" />
@@ -72,7 +72,7 @@ v0.2.0 重构了底层架构：使用 `src/core/` 模块注册表（支持 `repl
 - **画面与滤镜**：缩放（1.0x–5.0x）、平移、镜像、顺时针旋转 90°、亮度/对比度/饱和度/色相及滤镜预设，默认保护竖屏比例。
 - **同步时间与延迟监控**：控制栏刷新按钮旁增加同步按钮；在 MSE 缓冲流下，延迟 > 3.0s 可自动以 1.25× 追帧，降至 < 1.0s 恢复 1.0×。
 - **音量增强与均衡器**：基于 Web Audio API，音量增益 100%–400%（最高 +12.0 dB），带防削波压限器和 EQ 预设。
-- **截图与短视频录制**：按直播源原画分辨率截图（可选写入剪贴板或下载）、原生 `MediaRecorder` 录制 WebM 短视频（按分辨率自适应码率与 200 MB 单次录制内存上限自动保存，直播流未暴露独立音频轨时自动提示无声并标注角标）；默认启用 `preserveDrawingBuffer` 以兼容 H.265 WASM 画布，暗场画面不再误弹标签页共享窗（必要时可在面板手动触发）。
+- **截图与短视频录制**：按直播源原画分辨率截图（可选写入剪贴板或下载）、原生 `MediaRecorder` 录制 WebM 短视频（按分辨率自适应码率与 200 MB 单次录制内存上限自动保存，自动尝试独立音频与播放器音频输出，缺少有效音轨时提示无声；也可主动使用「标签页声音录制」并共享当前直播标签页音频）；默认启用 `preserveDrawingBuffer` 以兼容 H.265 WASM 画布，暗场画面不再误弹标签页共享窗（必要时可在面板手动触发）。
 - **简洁模式与净化**：隐藏礼物特效、送礼栏与充值入口、氛围动效、PK 进度条、小黄车、小时榜、未读红点等；支持独立开关隐藏播放器右上角排行榜、礼物展馆、PK 与闪动活动标识（保留主播信息、播放器控件与全屏展开聊天按钮，开关可即时还原）；可选关闭被动登录引导浮窗；开启自动抢福袋时保留福袋入口。
 - **防卡顿后台保活**：防止切标签后台降帧或自动暂停，无合成鼠标/点击事件干扰播放器操作栏与正常交互；识别挂机暂停提示并自动续播，跳过登录/充值及播放器控制栏按钮。
 - **禁止下播自动跳房**：检测到下播跳房倒计时浮层时自动点击取消。
@@ -161,7 +161,7 @@ DouyinEX/
 │   ├── common/              # 环境适配、DOM 工具、设置适配
 │   ├── lib/                 # 纯函数逻辑：流解析、过滤、弹幕轨道/合并/尾缀、音频增益、截帧、画面变换、备份等
 │   └── packages/            # 功能模块目录（Panel、PlaybackControl、VideoVisual、AudioBoost、CameraCapture、ChatOverlayBar 等）
-├── tests/                   # node:test 单元测试（27 个测试文件，291 条用例）
+├── tests/                   # node:test 单元测试（27 个测试文件，314 条用例）
 └── dist/douyinex.user.js    # 构建产物（安装使用的文件）
 ```
 
@@ -199,7 +199,7 @@ node --test tests/core-registry.test.js
 
 ## 已知限制
 
-- **WebCodecs `MediaStream` 限制**：抖音网页端默认使用 WebCodecs FLV Worker 输出 `MediaStream` 时，Chromium 不支持修改 `playbackRate` 且 `video.buffered` 为空；倍速与 ±3s 回看会自动禁用并提示当前为实时流，自动追帧也仅在 MSE 缓冲流生效。此外部分 WebCodecs 房间未向 `video.srcObject` 暴露独立音频轨，音量增强会自动降级直通原声，短视频录制会标注为无声纯画面。
+- **WebCodecs `MediaStream` 限制**：抖音网页端默认使用 WebCodecs FLV Worker 输出 `MediaStream` 时，Chromium 不支持修改 `playbackRate` 且 `video.buffered` 为空；倍速与 ±3s 回看会自动禁用并提示当前为实时流，自动追帧也仅在 MSE 缓冲流生效。此外部分 WebCodecs 房间未向 `video.srcObject` 暴露独立音频轨，音量增强会自动降级直通原声，录制可尝试播放器独立音频或由用户主动授权标签页音频共享；仍无有效音轨则提示无声，实际同步受浏览器、设备与直播源影响。
 - **依赖页面结构**：弹幕接管、画质切换、简洁模式和自动福袋依赖抖音页面组件结构与属性。抖音前端改版可能导致部分功能失效，需要跟进适配。
 - **数据仅存本地**：设置、收藏、黑名单和发送历史保存在本地油猴存储（无 GM 环境回落 `localStorage`），不随账号同步，清缓存或换浏览器会丢失。
 - **发送类功能需要登录**：未登录或输入框不可用时，`+1`、循环发送和收藏发送会提示失败。完全全屏下评论区被隐藏时，`+1` 会尝试走播放器底部自带输入条发送。
@@ -212,7 +212,13 @@ node --test tests/core-registry.test.js
 
 ## 更新日志
 
-### v0.2.6（2027-01-01）
+### v0.2.7（2027-01-02）
+
+- **修复**：
+  - **播放器右上角榜单与活动标识开关（[#6](https://github.com/Almighty-ap/DouyinEX/issues/6)）**：独立开关关闭时不再受简洁模式或隐藏 PK/活动开关覆盖，恢复右上角原生显示，同时保留原有其他区域净化。
+  - **直播录制无声、画面慢放与音画不同步**：适配独立音频元素及 WebCodecs 播放器的独立 Web Audio 输出；改进录制画面采样与时序。普通录制无声时可主动选择「标签页声音录制」，共享当前直播标签页的音频；可信测量时仅对录制画面做相对延时调整，不改变宿主播放速度。
+- **验证情况**：314/314 单元测试通过，构建与脚本语法检查通过；本地 Edge/Tampermonkey 实测与合成素材导出测试完成，维护者已复验录制修复。设备与直播源差异仍可能影响同步及可用音轨。
+
 
 - **修复**：
   - **播放器操作栏不定期自行弹出又隐藏（[#5](https://github.com/Almighty-ap/DouyinEX/issues/5)）**：
