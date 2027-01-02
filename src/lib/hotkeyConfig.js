@@ -368,19 +368,23 @@ const CLEAN_DYNAMIC_BG_CSS = `
 `.trim();
 
 const CLEAN_PK_AND_ACTIVITY_CSS = `
-[data-e2e="exhibition-banner"],
 [data-e2e="yellowCart-container"],
 [data-e2e*="cart" i],
-[data-e2e="hour-rank-entrance"],
-[data-e2e*="pk-bar" i],
-[data-e2e*="pk-progress" i],
-[data-e2e*="activity-banner" i],
 #EcmoCardLayout,
 #PKLayout,
 #PkProgressLayout,
 #__living_right_panel_id,
-iframe[data-container-id^="@annie/"],
 .tab-microgame {
+  display: none !important;
+}
+
+/* 播放器右上角 #room_info_bar / #HeaderRightLayout 内的榜单、展馆、PK 与活动标识交由 hidePlayerTopRightBadges 独立控制 */
+[data-e2e="exhibition-banner"]:not(#room_info_bar *, #HeaderRightLayout *),
+[data-e2e="hour-rank-entrance"]:not(#room_info_bar *, #HeaderRightLayout *),
+[data-e2e*="pk-bar" i]:not(#room_info_bar *, #HeaderRightLayout *),
+[data-e2e*="pk-progress" i]:not(#room_info_bar *, #HeaderRightLayout *),
+[data-e2e*="activity-banner" i]:not(#room_info_bar *, #HeaderRightLayout *),
+iframe[data-container-id^="@annie/"]:not(#room_info_bar *, #HeaderRightLayout *) {
   display: none !important;
 }
 `.trim();
@@ -446,7 +450,8 @@ header [data-e2e*="unread" i],
 /**
  * 构造 CleanPurify 净化样式（纯函数）：
  * - `simpleMode` 总开关协同启用底部礼物栏隐藏（`#BottomLayout` / `[data-e2e="gifts-container"]`）、
- *   礼物特效屏蔽、PK/活动/小黄车屏蔽，以及（仅当 `autoLottery=false` 时）整块隐藏 `#ShortTouchLayout`（BUG-1 修复）
+ *   礼物特效屏蔽、非顶栏区域 PK/活动/小黄车屏蔽，以及（仅当 `autoLottery=false` 时）整块隐藏 `#ShortTouchLayout`（BUG-1 修复）
+ * - `hidePlayerTopRightBadges` 严格独立控制播放器右上角榜单/PK/活动标识（不受 `simpleMode` / `hidePkAndActivity` 掩盖）
  * - 全部子开关（含 `hideGiftBar`）均支持在 `simpleMode=false` 下独立开启
  * - 礼物特效固定走 `visibility: hidden !important; pointer-events: none !important;`（绝不产生 `display: none`）
  */
@@ -476,7 +481,7 @@ export function buildCleanPurifyCss(settings = {}) {
   if (simpleMode || hidePkAndActivity) {
     chunks.push(CLEAN_PK_AND_ACTIVITY_CSS);
   }
-  if (simpleMode || hidePkAndActivity || hidePlayerTopRightBadges) {
+  if (hidePlayerTopRightBadges) {
     chunks.push(CLEAN_PLAYER_TOP_RIGHT_BADGES_CSS);
   }
   // BUG-1 修复：开启 autoLottery 时绝不整块隐藏 #ShortTouchLayout，保留福袋入口可见可点击

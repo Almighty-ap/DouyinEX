@@ -711,9 +711,19 @@ test("Issue #6: buildCleanPurifyCss 支持独立开关 hidePlayerTopRightBadges�
     "iframe 包装槽规则必须排除含按钮/链接/SVG/受保护控件的混合槽位"
   );
 
-  // 与 hidePkAndActivity / simpleMode 协同生效
-  assert.ok(buildCleanPurifyCss({ hidePkAndActivity: true }).includes('[data-e2e="game-rank-entrance"]'));
-  assert.ok(buildCleanPurifyCss({ simpleMode: true }).includes('iframe[src*="live_pc_indicator_container"]'));
+  // 独立解耦：仅开 hidePkAndActivity / simpleMode（hidePlayerTopRightBadges=false）时，绝不生成右上角顶栏徽章隐藏规则
+  const onlyPkAct = buildCleanPurifyCss({ hidePkAndActivity: true, hidePlayerTopRightBadges: false });
+  assert.equal(onlyPkAct.includes('[data-e2e="game-rank-entrance"]'), false);
+  assert.equal(onlyPkAct.includes('iframe[src*="live_pc_indicator_container"]'), false);
+  assert.equal(onlyPkAct.includes(`[${PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR}="1"]`), false);
+  assert.ok(onlyPkAct.includes('#EcmoCardLayout'), "hidePkAndActivity 仍应保留非顶栏区域的小黄车/活动屏蔽");
+
+  const onlySimple = buildCleanPurifyCss({ simpleMode: true, hidePlayerTopRightBadges: false });
+  assert.equal(onlySimple.includes('[data-e2e="game-rank-entrance"]'), false);
+  assert.equal(onlySimple.includes('iframe[src*="live_pc_indicator_container"]'), false);
+  assert.equal(onlySimple.includes(`[${PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR}="1"]`), false);
+  assert.ok(onlySimple.includes("#BottomLayout"), "simpleMode 仍应保留底部礼物栏屏蔽");
+  assert.ok(onlySimple.includes("#EcmoCardLayout"), "simpleMode 仍应保留小黄车屏蔽");
 });
 
 test("Issue #6: syncPlayerTopRightBadges 精准隐藏右上角榜单/展馆/活动 iframe/PK 标识并严格保护主播信息与常规控件，支持即时恢复与动态更新", () => {
@@ -971,4 +981,316 @@ test("Issue #6 同槽混合边界回归：活动徽章与分享/举报/在线人
     assert.equal(hidden.getAttribute(PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR), null);
   }
   assert.equal(hiddenSet.size, 0);
+});
+
+test("Issue #6 独立开关 8 种组合全矩阵：hidePlayerTopRightBadges 独占控制播放器右上角标识，关闭时即使 simpleMode/hidePkAndActivity 开启也绝不掩盖或残留 CSS/标记", () => {
+  const combos = [];
+  for (const simpleMode of [false, true]) {
+    for (const hidePkAndActivity of [false, true]) {
+      for (const hidePlayerTopRightBadges of [false, true]) {
+        combos.push({ simpleMode, hidePkAndActivity, hidePlayerTopRightBadges });
+      }
+    }
+  }
+  assert.equal(combos.length, 8);
+
+  // 1. 纯 CSS 8 组合矩阵验证
+  for (const cfg of combos) {
+    const css = buildCleanPurifyCss(cfg);
+    const label = `simple=${cfg.simpleMode},pk=${cfg.hidePkAndActivity},topRight=${cfg.hidePlayerTopRightBadges}`;
+    const hasTopRightRules =
+      css.includes('#room_info_bar [data-e2e="game-rank-entrance"]') &&
+      css.includes('iframe[src*="live_pc_indicator_container"]') &&
+      css.includes(`[${PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR}="1"]`);
+
+    assert.equal(
+      hasTopRightRules,
+      cfg.hidePlayerTopRightBadges,
+      `[${label}] 顶栏右上角隐藏规则必须且仅在 hidePlayerTopRightBadges=true 时生成`
+    );
+
+    const otherPurifyOn = cfg.simpleMode || cfg.hidePkAndActivity;
+    assert.equal(
+      css.includes("#EcmoCardLayout"),
+      otherPurifyOn,
+      `[${label}] 非顶栏区域的小黄车/PK 净化规则必须仅由 simpleMode/hidePkAndActivity 控制`
+    );
+
+    if (otherPurifyOn && !cfg.hidePlayerTopRightBadges) {
+      // 旧 CLEAN_PK_AND_ACTIVITY_CSS 中可能与右上角重名的选择器必须严格排除 #room_info_bar 与 #HeaderRightLayout
+      for (const sel of [
+        '[data-e2e="exhibition-banner"]',
+        '[data-e2e="hour-rank-entrance"]',
+        '[data-e2e*="activity-banner" i]',
+        'iframe[data-container-id^="@annie/"]',
+        '[data-e2e*="pk-bar" i]',
+        '[data-e2e*="pk-progress" i]',
+      ]) {
+        const expectedScoped = `${sel}:not(#room_info_bar *, #HeaderRightLayout *)`;
+        assert.ok(
+          css.includes(expectedScoped),
+          `[${label}] 缺少作用域豁免：${expectedScoped}`
+        );
+      }
+    }
+  }
+
+  // 2. 运行时 mountCleanPurify 8 组合矩阵 + 同槽保护 + 非顶栏小黄车独立性验证
+  const leftGroup = createEl("div", {}, [
+    createEl("div", { "data-e2e": "rooom-info-bar-anchor", text: "测试主播" }),
+  ]);
+  const hourBadge = createEl("div", { "data-e2e": "hour-rank-entrance", text: "小时榜 100+" });
+  const gameBadge = createEl("div", { "data-e2e": "game-rank-entrance", text: "游戏主播热度 第2名" });
+  const exhibBadge = createEl("div", { "data-e2e": "exhibition-banner" }, [
+    createEl("iframe", {
+      src: "https://lf-normal-gr-sourcecdn.bytegecko.com/obj/byte-gurd-source-gr/webcast/mono/h5/live_pc_indicator_container_douyin/index.html",
+    }),
+  ]);
+  const nestedShare = createEl("button", { "aria-label": "分享直播间", text: "分享" });
+  const nestedPk = createEl("div", { text: "PK连胜 3连胜" });
+  const mixedSlot = createEl("div", { class: "mixed" }, [nestedPk, nestedShare]);
+  const rightGroup = createEl("div", {}, [hourBadge, gameBadge, exhibBadge, mixedSlot]);
+  const roomInfoBar = createEl("div", { id: "room_info_bar" }, [leftGroup, rightGroup]);
+  const yellowCart = createEl("div", { "data-e2e": "yellowCart-container", text: "全部商品" });
+
+  const appliedStyles = new Map();
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    head: {},
+    body: null,
+    getElementById: (id) => (id === "room_info_bar" ? roomInfoBar : null),
+    querySelectorAll: (sel) => (sel.includes("yellowCart-container") ? [yellowCart] : []),
+    addEventListener: () => {},
+  };
+
+  const storage = createStorage({
+    backend: createMemoryBackend(),
+    schema: cleanPurifyModule.settings,
+  });
+  const ac = new AbortController();
+  const cleanups = [];
+
+  try {
+    mountCleanPurify({
+      signal: ac.signal,
+      getSettings: () => storage.getSettings(),
+      setSetting: (k, v) => storage.setSetting(k, v),
+      onSettingChange: (fn) => storage.onSettingChange(fn),
+      onCleanup: (fn) => cleanups.push(fn),
+      setInterval: () => 0,
+      waitFor: async () => null,
+      styles: {
+        applyStyle: (_head, id, css) => appliedStyles.set(id, css),
+        removeStyle: (_head, id) => appliedStyles.delete(id),
+      },
+    });
+
+    for (const cfg of combos) {
+      storage.setSettings(cfg);
+      const label = `simple=${cfg.simpleMode},pk=${cfg.hidePkAndActivity},topRight=${cfg.hidePlayerTopRightBadges}`;
+      const expectedAttr = cfg.hidePlayerTopRightBadges ? "1" : null;
+
+      for (const target of [hourBadge, gameBadge, exhibBadge, nestedPk]) {
+        assert.equal(
+          target.getAttribute(PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR),
+          expectedAttr,
+          `[${label}] 右上角目标节点隐藏属性应严格跟随 hidePlayerTopRightBadges`
+        );
+      }
+      assert.equal(mixedSlot.getAttribute(PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR), null, `[${label}] 混合外槽不得隐藏`);
+      assert.equal(nestedShare.getAttribute(PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR), null, `[${label}] 同槽分享按钮不得隐藏`);
+      assert.equal(leftGroup.getAttribute(PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR), null, `[${label}] 主播区不得隐藏`);
+
+      // 非顶栏小黄车仍由 simpleMode || hidePkAndActivity 独立控制
+      const wantCartHidden = cfg.simpleMode || cfg.hidePkAndActivity;
+      assert.equal(
+        yellowCart.style.display === "none",
+        wantCartHidden,
+        `[${label}] 非顶栏小黄车隐藏状态应保持既有语义`
+      );
+    }
+  } finally {
+    ac.abort();
+    while (cleanups.length) cleanups.pop()();
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  }
+});
+
+test("Issue #6 旧配置升级/持久化、动态 DOM、全屏重挂与路由卸载清理回归", () => {
+  // 1. 模拟 v0.2.5 老用户升级：已有 simpleMode=true, hidePkAndActivity=true，无 hidePlayerTopRightBadges 键
+  const v025Backend = createMemoryBackend({
+    "dyex:meta": { schemaVersion: 2 },
+    "dyex:settings": {
+      schemaVersion: 2,
+      simpleMode: true,
+      hidePkAndActivity: true,
+    },
+  });
+  const upgradedStorage = createStorage({
+    backend: v025Backend,
+    schema: cleanPurifyModule.settings,
+  });
+  assert.equal(upgradedStorage.getSettings().simpleMode, true);
+  assert.equal(upgradedStorage.getSettings().hidePkAndActivity, true);
+  assert.equal(
+    upgradedStorage.getSettings().hidePlayerTopRightBadges,
+    false,
+    "旧配置升级后新开关默认应为 false，不隐式强制隐藏"
+  );
+
+  // 2. 模拟 v1 更早配置迁移到 v2
+  const v1Backend = createMemoryBackend({
+    settings: { simpleMode: true, hideGiftBar: true },
+  });
+  const migratedStorage = createStorage({
+    backend: v1Backend,
+    schema: cleanPurifyModule.settings,
+  });
+  assert.equal(migratedStorage.getSettings().simpleMode, true);
+  assert.equal(migratedStorage.getSettings().hidePlayerTopRightBadges, false);
+
+  // 3. 动态 DOM + 全屏重挂 + 双向实时切换 + 刷新持久化 + 路由卸载清理
+  const makeRoomBar = () => {
+    const left = createEl("div", {}, [
+      createEl("div", { "data-e2e": "rooom-info-bar-anchor", text: "主播B" }),
+    ]);
+    const badge = createEl("div", { "data-e2e": "game-rank-entrance", text: "游戏主播热度 第1名" });
+    const right = createEl("div", {}, [badge]);
+    const bar = createEl("div", { id: "room_info_bar" }, [left, right]);
+    return { bar, left, right, badge };
+  };
+
+  let curDom = makeRoomBar();
+  const appliedStyles = new Map();
+  let fsCb = null;
+  let intervalCb = null;
+  const observers = [];
+
+  class FakeMutationObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.target = null;
+      this.disconnected = false;
+      observers.push(this);
+    }
+    observe(target) {
+      this.target = target;
+      this.disconnected = false;
+    }
+    disconnect() {
+      this.disconnected = true;
+    }
+    trigger() {
+      if (!this.disconnected) this.cb([]);
+    }
+  }
+
+  const prevDoc = globalThis.document;
+  const prevMO = globalThis.MutationObserver;
+  globalThis.MutationObserver = FakeMutationObserver;
+  globalThis.document = {
+    head: {},
+    body: null,
+    getElementById: (id) => (id === "room_info_bar" ? curDom.bar : null),
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+  };
+
+  const ac = new AbortController();
+  const cleanups = [];
+
+  try {
+    mountCleanPurify({
+      signal: ac.signal,
+      getSettings: () => upgradedStorage.getSettings(),
+      setSetting: (k, v) => upgradedStorage.setSetting(k, v),
+      onSettingChange: (fn) => upgradedStorage.onSettingChange(fn),
+      onCleanup: (fn) => cleanups.push(fn),
+      setInterval: (fn) => {
+        intervalCb = fn;
+        return 1;
+      },
+      waitFor: async () => null,
+      player: {
+        onFullscreenChange: (fn) => {
+          fsCb = fn;
+          return () => {
+            fsCb = null;
+          };
+        },
+      },
+      styles: {
+        applyStyle: (_head, id, css) => appliedStyles.set(id, css),
+        removeStyle: (_head, id) => appliedStyles.delete(id),
+      },
+    });
+
+    // 初始：simpleMode=true, hidePkAndActivity=true, hidePlayerTopRightBadges=false
+    // 右上角徽章必须可见（无隐藏属性、不挂观察者、CSS 不含顶栏徽章规则）
+    assert.equal(curDom.badge.getAttribute(PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR), null);
+    assert.equal(observers.length, 0);
+    assert.equal(appliedStyles.get("dyex-clean-purify")?.includes('game-rank-entrance'), false);
+
+    // 实时开启新开关：立即隐藏并挂载局部观察者
+    upgradedStorage.setSetting("hidePlayerTopRightBadges", true);
+    assert.equal(curDom.badge.getAttribute(PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR), "1");
+    assert.ok(appliedStyles.get("dyex-clean-purify")?.includes('game-rank-entrance'));
+    assert.equal(observers.length, 1);
+    assert.equal(observers[0].target, curDom.bar);
+    assert.equal(observers[0].disconnected, false);
+
+    // 动态 DOM 新增活动标识 + 受保护控件
+    const dynActivity = createEl("div", { text: "解锁七彩祥云 1.4/20" });
+    const dynShare = createEl("button", { text: "分享" });
+    dynActivity.parentElement = curDom.right;
+    dynShare.parentElement = curDom.right;
+    curDom.right.children.push(dynActivity, dynShare);
+    observers[0].trigger();
+    assert.equal(dynActivity.getAttribute(PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR), "1");
+    assert.equal(dynShare.getAttribute(PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR), null);
+
+    // 模拟全屏重建 #room_info_bar：onFullscreenChange 立即重绑并隐藏新节点
+    const fsDom = makeRoomBar();
+    curDom = fsDom;
+    fsCb?.(true);
+    assert.equal(fsDom.badge.getAttribute(PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR), "1");
+    assert.equal(observers[0].disconnected, true);
+    assert.equal(observers[1].target, fsDom.bar);
+
+    // 实时关闭新开关（仍保持 simpleMode=true, hidePkAndActivity=true）：立即恢复显示、清属性、断观察者、清顶栏 CSS
+    upgradedStorage.setSetting("hidePlayerTopRightBadges", false);
+    assert.equal(fsDom.badge.getAttribute(PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR), null);
+    assert.equal(observers[1].disconnected, true);
+    assert.equal(appliedStyles.get("dyex-clean-purify")?.includes('game-rank-entrance'), false);
+    assert.ok(appliedStyles.get("dyex-clean-purify")?.includes("#BottomLayout"), "其他净化样式仍保持生效");
+
+    // 关闭态下再触发全屏变化与 1200ms 轮询：绝不可重新隐藏
+    fsCb?.(false);
+    intervalCb?.();
+    assert.equal(fsDom.badge.getAttribute(PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR), null);
+
+    // 模拟刷新持久化：重新开启后构造新 storage 实例读取同一 backend
+    upgradedStorage.setSetting("hidePlayerTopRightBadges", true);
+    assert.equal(fsDom.badge.getAttribute(PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR), "1");
+    const reloadedStorage = createStorage({
+      backend: v025Backend,
+      schema: cleanPurifyModule.settings,
+    });
+    assert.equal(reloadedStorage.getSettings().hidePlayerTopRightBadges, true);
+    assert.equal(reloadedStorage.getSettings().simpleMode, true);
+    assert.equal(reloadedStorage.getSettings().hidePkAndActivity, true);
+
+    // 模拟切房 / 路由卸载清理：清空全部属性、样式与观察者
+    ac.abort();
+    while (cleanups.length) cleanups.pop()();
+    assert.equal(fsDom.badge.getAttribute(PLAYER_TOP_RIGHT_BADGE_HIDDEN_ATTR), null);
+    assert.equal(appliedStyles.has("dyex-clean-purify"), false);
+    assert.ok(observers.every((o) => o.disconnected), "卸载后必须断开全部 MutationObserver");
+  } finally {
+    if (prevMO === undefined) delete globalThis.MutationObserver;
+    else globalThis.MutationObserver = prevMO;
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  }
 });

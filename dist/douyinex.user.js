@@ -16938,19 +16938,23 @@ body,
 }
 `.trim();
   var CLEAN_PK_AND_ACTIVITY_CSS = `
-[data-e2e="exhibition-banner"],
 [data-e2e="yellowCart-container"],
 [data-e2e*="cart" i],
-[data-e2e="hour-rank-entrance"],
-[data-e2e*="pk-bar" i],
-[data-e2e*="pk-progress" i],
-[data-e2e*="activity-banner" i],
 #EcmoCardLayout,
 #PKLayout,
 #PkProgressLayout,
 #__living_right_panel_id,
-iframe[data-container-id^="@annie/"],
 .tab-microgame {
+  display: none !important;
+}
+
+/* \u64AD\u653E\u5668\u53F3\u4E0A\u89D2 #room_info_bar / #HeaderRightLayout \u5185\u7684\u699C\u5355\u3001\u5C55\u9986\u3001PK \u4E0E\u6D3B\u52A8\u6807\u8BC6\u4EA4\u7531 hidePlayerTopRightBadges \u72EC\u7ACB\u63A7\u5236 */
+[data-e2e="exhibition-banner"]:not(#room_info_bar *, #HeaderRightLayout *),
+[data-e2e="hour-rank-entrance"]:not(#room_info_bar *, #HeaderRightLayout *),
+[data-e2e*="pk-bar" i]:not(#room_info_bar *, #HeaderRightLayout *),
+[data-e2e*="pk-progress" i]:not(#room_info_bar *, #HeaderRightLayout *),
+[data-e2e*="activity-banner" i]:not(#room_info_bar *, #HeaderRightLayout *),
+iframe[data-container-id^="@annie/"]:not(#room_info_bar *, #HeaderRightLayout *) {
   display: none !important;
 }
 `.trim();
@@ -17027,7 +17031,7 @@ header [data-e2e*="unread" i],
     if (simpleMode || hidePkAndActivity) {
       chunks.push(CLEAN_PK_AND_ACTIVITY_CSS);
     }
-    if (simpleMode || hidePkAndActivity || hidePlayerTopRightBadges) {
+    if (hidePlayerTopRightBadges) {
       chunks.push(CLEAN_PLAYER_TOP_RIGHT_BADGES_CSS);
     }
     if (simpleMode && !autoLottery) {
@@ -18050,7 +18054,7 @@ header [data-e2e*="unread" i],
       topRightObserver = null;
       observedRoomInfoBarEl = null;
     };
-    const shouldHideTopRightBadges = (s) => !!(s.simpleMode || s.hidePkAndActivity || s.hidePlayerTopRightBadges);
+    const shouldHideTopRightBadges = (s) => !!s.hidePlayerTopRightBadges;
     const refreshPlayerTopRightBadges = () => {
       const s = ctx.getSettings();
       const enabled = shouldHideTopRightBadges(s);
@@ -18331,12 +18335,12 @@ header [data-e2e*="unread" i],
           ui.createSwitchRow({
             key: "hidePkAndActivity",
             label: "\u9690\u85CF PK \u6761\u3001\u5C0F\u9EC4\u8F66\u4E0E\u6D3B\u52A8\u63A8\u5E7F",
-            desc: "\u5C4F\u853D PK \u8FDB\u5EA6\u6761\u3001\u5C0F\u9EC4\u8F66\u5546\u54C1\u5361\u7247\u3001\u5C0F\u65F6\u699C\u4E0E\u975E\u798F\u888B\u6D3B\u52A8\u6A2A\u5E45"
+            desc: "\u5C4F\u853D PK \u8FDB\u5EA6\u6761\u3001\u5C0F\u9EC4\u8F66\u5546\u54C1\u5361\u7247\u4E0E\u975E\u798F\u888B\u6D3B\u52A8\u6A2A\u5E45\uFF08\u64AD\u653E\u5668\u53F3\u4E0A\u89D2\u6807\u8BC6\u7531\u4E0B\u65B9\u72EC\u7ACB\u5F00\u5173\u63A7\u5236\uFF09"
           }),
           ui.createSwitchRow({
             key: "hidePlayerTopRightBadges",
             label: "\u9690\u85CF\u64AD\u653E\u5668\u53F3\u4E0A\u89D2\u699C\u5355\u4E0E\u6D3B\u52A8\u6807\u8BC6",
-            desc: "\u9690\u85CF\u64AD\u653E\u5668\u53F3\u4E0A\u89D2\u5C0F\u65F6\u699C\u3001\u54C1\u7C7B\u699C\u3001\u793C\u7269\u5C55\u9986\u3001PK \u4E0E\u95EA\u52A8\u6D3B\u52A8\u56FE\u6807\uFF0C\u4FDD\u7559\u4E3B\u64AD\u4FE1\u606F\u4E0E\u64AD\u653E\u5668\u63A7\u4EF6"
+            desc: "\u72EC\u7ACB\u63A7\u5236\u64AD\u653E\u5668\u53F3\u4E0A\u89D2\u5C0F\u65F6\u699C\u3001\u54C1\u7C7B\u699C\u3001\u793C\u7269\u5C55\u9986\u3001PK \u4E0E\u95EA\u52A8\u6D3B\u52A8\u56FE\u6807\uFF0C\u5173\u95ED\u5373\u65F6\u6062\u590D\u4E14\u4E0D\u53D7\u7B80\u6D01\u6A21\u5F0F\u8986\u76D6"
           }),
           ui.createSwitchRow({
             key: "hideTopNavNotice",

@@ -305,8 +305,7 @@ export function mountCleanPurify(ctx) {
     observedRoomInfoBarEl = null;
   };
 
-  const shouldHideTopRightBadges = (s) =>
-    !!(s.simpleMode || s.hidePkAndActivity || s.hidePlayerTopRightBadges);
+  const shouldHideTopRightBadges = (s) => !!s.hidePlayerTopRightBadges;
 
   const refreshPlayerTopRightBadges = () => {
     const s = ctx.getSettings();

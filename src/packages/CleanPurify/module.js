@@ -67,12 +67,12 @@ export default defineModule({
         ui.createSwitchRow({
           key: "hidePkAndActivity",
           label: "隐藏 PK 条、小黄车与活动推广",
-          desc: "屏蔽 PK 进度条、小黄车商品卡片、小时榜与非福袋活动横幅",
+          desc: "屏蔽 PK 进度条、小黄车商品卡片与非福袋活动横幅（播放器右上角标识由下方独立开关控制）",
         }),
         ui.createSwitchRow({
           key: "hidePlayerTopRightBadges",
           label: "隐藏播放器右上角榜单与活动标识",
-          desc: "隐藏播放器右上角小时榜、品类榜、礼物展馆、PK 与闪动活动图标，保留主播信息与播放器控件",
+          desc: "独立控制播放器右上角小时榜、品类榜、礼物展馆、PK 与闪动活动图标，关闭即时恢复且不受简洁模式覆盖",
         }),
         ui.createSwitchRow({
           key: "hideTopNavNotice",
